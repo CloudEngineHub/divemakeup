@@ -17,35 +17,29 @@
 
 <p>
   <strong>Dilo una vez y mira cómo sucede.</strong><br />
-  Tutor visual de escritorio en tiempo real y compañero controlable de AI Computer Use de código abierto y multiplataforma — 100 % Pure Go + MyGo GPU nativa (~30 MB RAM, sin Electron).
+  Un compañero de IA de código abierto para tu escritorio. Ve tu pantalla y te indica el camino o lo hace por ti.<br />
+  <sub>macOS · Windows · Linux · nativo en Go puro, unos 30 MB de RAM, sin Electron</sub>
 </p>
 
 <p>
-  <a href="https://dive.makeup/es"><img src="https://img.shields.io/badge/Sitio%20web-dive.makeup-1B5CFF?style=flat-square&labelColor=ECEAE4" alt="Sitio web" /></a>
-  <a href="https://github.com/web-casa/divemakeup/releases"><img src="https://img.shields.io/github/v/release/web-casa/divemakeup?style=flat-square&label=Versi%C3%B3n&labelColor=ECEAE4&color=1B5CFF" alt="Última versión" /></a>
-  <a href="https://github.com/web-casa/divemakeup/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/web-casa/divemakeup/ci.yml?branch=main&style=flat-square&label=CI&labelColor=ECEAE4&color=0F6B3E" alt="Estado de CI" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-141821?style=flat-square&labelColor=ECEAE4" alt="Licencia Apache-2.0" /></a>
+  <a href="https://dive.makeup/es"><img src="https://img.shields.io/badge/Sitio%20web-dive.makeup-121418?style=flat-square&labelColor=f6f5f2" alt="Sitio web" /></a>
+  <a href="https://github.com/web-casa/divemakeup/releases"><img src="https://img.shields.io/github/v/release/web-casa/divemakeup?style=flat-square&label=Versi%C3%B3n&labelColor=f6f5f2&color=121418" alt="Última versión" /></a>
+  <a href="https://github.com/web-casa/divemakeup/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/web-casa/divemakeup/ci.yml?branch=main&style=flat-square&label=CI&labelColor=f6f5f2" alt="Estado de CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-121418?style=flat-square&labelColor=f6f5f2" alt="Licencia Apache-2.0" /></a>
 </p>
 
 <p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-<p>
-  <a href="#galería">Galería</a> ·
-  <a href="#por-qué-dive-makeup">Ventajas</a> ·
+  <a href="#basta-con-decirlo">Basta con decirlo</a> ·
+  <a href="#dos-formas-de-ayudar">Dos formas de ayudar</a> ·
   <a href="#descargas">Descargas</a> ·
   <a href="#inicio-rápido">Inicio rápido</a> ·
-  <a href="#seguridad-y-arquitectura">Arquitectura</a> ·
-  <a href="https://dive.makeup/es/skills">Catálogo de Skills</a>
+  <a href="https://dive.makeup/es">Sitio web</a> ·
+  <a href="https://dive.makeup/es/skills">Skills</a>
 </p>
 
-<br />
-
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme/es/hero-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/readme/es/hero-light.png" />
-  <img src="./docs/assets/readme/es/hero-light.png" width="100%" alt="Interfaz Deep/Shallow Water y Xiaoqian de Dive Makeup v0.10.0" />
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme/es/hero-dark.webp" />
+  <img src="./docs/assets/readme/es/hero-light.webp" width="100%" alt="La isla flotante escuchando, pensando y actuando, junto a los ajustes rápidos" />
 </picture>
 
 </div>
@@ -53,88 +47,60 @@
 > [!NOTE]
 > **Solo canales oficiales**: **[dive.makeup](https://dive.makeup)** y **[github.com/web-casa/divemakeup](https://github.com/web-casa/divemakeup)** son las únicas fuentes oficiales. Dominios como `divemakeup.cn` o `divemakeup.com` **no** están afiliados. Verifica siempre `SHA256SUMS.txt`.
 
----
+## Basta con decirlo
 
-## Novedades de v0.10.0
+| Tú dices | Él hace |
+| :--- | :--- |
+| «Dile a Lucía que el martes a las 10 me va bien» | Abre el correo y redacta la respuesta. Enviarla es cosa tuya. |
+| «Busca un vídeo para trasplantar una monstera» | Abre el navegador, lo busca y lo reproduce |
+| «Reserva fisio el jueves a las 15:30» | Elige la hora, rellena los datos y **pregunta antes de pagar** |
+| «Mete los recibos de Descargas en una carpeta» | Crea la carpeta y los mueve |
+| «La letra es muy pequeña. ¿Cómo la agrando?» | Rodea el control en pantalla. Lo arrastras tú. |
+| «Borra las capturas antiguas de Descargas» | Las busca y selecciona, y **pregunta antes de borrar** |
 
-- **Temas duales Deep/Shallow Water y mascota Xiaoqian** — Ahorro energético de `0fps` en reposo, nuevos iconos de app y bandeja, onboarding con capas de superficie marina y 3 escenas vectoriales de práctica.
-- **Quick Settings de 4 tarjetas en un solo scroll** — Selector de idioma desplegable, **Response Style** efectivo, preset **DeepSeek · Flash** y conservación de credenciales personalizadas en Keychain.
-- **KV-Cache Append-Only + Reflector System-1/2 con mismo prefijo** — Evaluación de caja negra en SO real **Windows 11** Core 5 en `Skydive-Arena`: **`GLM-5.4` `443.0`**, **`DeepSeek-V4.1-Flash` `416.6` (media de 2 ejecuciones `342.1`)** y **`MiniMax-M4` `319.2`**.
-- **Voz a acción ultrarrápida, CUA de largo recorrido y correcciones** — SoM de 48 elementos, pasos dinámicos `15→25` con reanudación en un clic, MCP Observe `WindowLock` acotado (`#34`), correcciones `#28`/`#32`–`#37` y [`SECURITY.md`](./SECURITY.md).
+<sub>Ejemplos en el modo «IA Auto», el predeterminado en las descargas directas. El resultado depende del modelo y de lo que haya en pantalla.</sub>
 
-Consulta **[`CHANGELOG.md`](./CHANGELOG.md)** o **[GitHub Releases](https://github.com/web-casa/divemakeup/releases)** para el historial completo.
+## Dos formas de ayudar
 
----
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme/es/ways-dark.webp" />
+  <img src="./docs/assets/readme/es/ways-light.webp" width="100%" alt="La elección del primer arranque junto al modo guía marcando errores en un cartel de práctica" />
+</picture>
 
-## Galería
+- **Hazlo por mí**: hace clic y escribe por ti. Salvo en «Auto total», pregunta antes en órdenes de terminal, pagos y borrados.
+- **Solo muéstrame**: rodea el punto y explica cada paso; el ratón y el teclado siguen en tus manos. 13 skills de escritorio firmadas para practicar.
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/task-panel-showcase.png" width="100%" alt="Isla flotante en 3 estados y panel de tareas unificado" />
-      <br /><sub><strong>Isla flotante y panel de tareas unificado</strong><br />Reposo · Onda de voz · Paso en curso · Repetir y Deshacer sin LLM</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/macos-real-desktop.png" width="100%" alt="Centro de control de 3 pestañas en macOS" />
-      <br /><sub><strong>Centro de control de 3 pestañas (macOS)</strong><br />Plataforma activa y voz al frente, enrutamiento avanzado desplegable</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/onboarding-models.png" width="100%" alt="Guía de 3 pasos y configuración IA 2+2" />
-      <br /><sub><strong>Guía de 3 pasos y configuración 2+2</strong><br />Plataformas multimodelo, puentes CLI, 5 motores locales y claves API</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/macos-dark-desktop.png" width="100%" alt="Modo oscuro cerámica obsidiana en macOS" />
-      <br /><sub><strong>Modo oscuro cerámica obsidiana (macOS)</strong><br />Superficie mate con azul cobalto Klein y contraste WCAG AA completo</sub>
-    </td>
-  </tr>
-</table>
+## Para delegar con tranquilidad
+
+- **Solo ve la pantalla que autorizas.** Las claves API se guardan en el almacén de credenciales del sistema.
+- **Cuatro modos de seguridad:** Auto total (no pregunta nunca; pensado para máquinas virtuales), IA Auto, Aprobación y Solo lectura. Las aprobaciones salen en una ventana de un proceso aparte.
+- **Para cuando quieras:** pulsa `Esc`, una tecla o haz clic y recuperas el control en menos de 15 ms.
+- **Deshacer y repetir:** las acciones reversibles se deshacen con un clic sin llamar a un modelo, y la última tarea se puede reproducir paso a paso.
 
 <details>
-<summary><strong>Ver más pantallas (Skills de escritorio, 5 motores locales, aprobación aislada y Replay)</strong></summary>
+<summary><strong>Arquitectura de seguridad y registros de diseño</strong></summary>
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/skills-practice.png" width="100%" alt="13 Desktop Skills oficiales" />
-      <br /><sub><strong>13 Desktop Skills oficiales</strong> — Guías visuales firmadas con Ed25519</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/control-center-local-engine.png" width="100%" alt="Motor local de 5 backends" />
-      <br /><sub><strong>Motor local de 5 backends</strong> — <code>llama-server</code> integrado, Ollama, LM Studio, Lemonade y oMLX</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/isolated-approval.png" width="100%" alt="Ventana de aprobación aislada" />
-      <br /><sub><strong>Aprobación aislada</strong> — Proceso independiente + clic físico armado de 350ms</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/es/replay-timeline.png" width="100%" alt="Línea de tiempo Replay nativa" />
-      <br /><sub><strong>Replay nativo GPU</strong> — Auditoría paso a paso con datos censurados</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="./docs/assets/readme/en/architecture.svg" width="100%" alt="Arquitectura multiproceso de defensa en profundidad" />
+</p>
+
+- [Benchmark Skydive-Arena](docs/SKYDIVE_ARENA_BENCHMARK.md) · [Sistema de diseño](docs/DESIGN.md) · [Changelog](CHANGELOG.md) · [Hoja de ruta](docs/ROADMAP.md) · [QA y E2E](qa/README.md)
+- [ADR-0001](docs/adr/0001-architecture-baseline.md) · [ADR-0002](docs/adr/0002-m1-readonly-boundaries.md) · [ADR-0003](docs/adr/0003-m15-controlled-execution.md) · [ADR-0004](docs/adr/0004-unified-launcher-roleui-ipc.md) · [ADR-0005](docs/adr/0005-m15-optional-accessibility-boundaries.md) · [ADR-0006](docs/adr/0006-cli-subscription-bridge-trust-boundary.md)
+- [Privacidad](https://dive.makeup/es/privacy) · [Apache-2.0](LICENSE)
+
+[Política de seguridad](./SECURITY.md)
 
 </details>
 
----
+## Elige tu modelo
 
-## Por qué Dive Makeup
+- **En la nube, con voz en directo:** Qwen, Gemini, OpenAI, Doubao, MOSS y otros. Plataformas como OpenRouter u OpenCode Go dan varios modelos con una sola clave.
+- **Local y gratis:** el `llama-server` integrado, u Ollama, LM Studio, Lemonade y oMLX.
+- **Suscripciones que ya tienes:** conecta CLI como Codex, OpenCode o Claude Code (solo guía, sin acciones).
+- **Para otros agentes:** un servidor MCP 2.0 por `stdio` o HTTP.
 
-| Dimensión | Dive Makeup `v0.10.0` | Asistentes cerrados |
-| :--- | :--- | :--- |
-| **Plataformas** | **macOS 14+**, **Windows 10/11**, **Linux (Wayland y X11)** (`arm64` / `amd64`) | Un solo SO / versión más reciente |
-| **Consumo** | **100 % Pure Go + MyGo GPU** (~30 MB RAM, `CGO_ENABLED=0`) | Motor web pesado |
-| **Modelos** | **BYOK + bóveda de 12 plataformas + 5 motores locales gratuitos + puentes CLI** (`Qwen3.8-Omni-Flash-Realtime`, `Qwen4-Max`, `Gemini 4 Live`, `OpenAI Realtime 2.1`, `GPT-6.3 Astra`, `Claude Sonnet 5.6`, `GLM-5.4`, `DeepSeek-V4.1-Flash`, `MOSS Nex-N2.6`, Ollama, etc.) | Bloqueado a un proveedor |
-| **Seguridad** | **4 niveles de seguridad**, proceso de aprobación aislado, control inmediato `&lt;15ms` y **Deshacer sin LLM** | Permisos opacos |
-| **Ecosistema** | **13 Skills visuales firmadas** ([`dive.makeup/es/skills`](https://dive.makeup/es/skills)) + **MCP 2.0** | Plugins cerrados |
-| **Licencia** | **`Apache-2.0`** | Propietario |
-
----
-
-## Benchmark `Skydive-Arena` en SO real
+<details>
+<summary><strong>Medido en Windows 11 real: el benchmark Skydive-Arena</strong></summary>
 
 Evaluado de extremo a extremo en un escritorio real **Windows 11 LTSC 2024 (`26100.1742`)** mediante capturas puras, `SendInput` nativo y `SafetyBroker` (**cero inyección DOM/CDP**, upstream `MiG-NJU/MiniSkydive` @ `ff8065f`):
 
@@ -152,15 +118,7 @@ Evaluado de extremo a extremo en un escritorio real **Windows 11 LTSC 2024 (`261
 
 <sub>En visión discreta (`0.1–0.5 Hz`), supera en Core 5 a los CUAs en tiempo real `Open-Skydive` (`292.0`) y `Freefall` (`335.2`). Informe completo, capturas y reproducción con `dive-eval`: **[`docs/SKYDIVE_ARENA_BENCHMARK.md`](./docs/SKYDIVE_ARENA_BENCHMARK.md)**.</sub>
 
----
-
-## Cómo funciona
-
-<p align="center">
-  <img src="./docs/assets/readme/en/workflow.svg" width="100%" alt="Flujo seguro en cuatro pasos" />
-</p>
-
----
+</details>
 
 ## Descargas
 
@@ -172,7 +130,7 @@ Descarga instaladores verificados en **[GitHub Releases](https://github.com/web-
 | **Windows 10/11** | `amd64`, `arm64` | `-portable.zip`, `.msix` | DXGI, mapeo HDR y UIA ([política de firma](docs/CODE_SIGNING_POLICY.md)) |
 | **Linux** | `amd64`, `arm64` | `.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`, AUR `divemakeup-bin` | Wayland Portal/PipeWire y X11 (`purego`, `CGO_ENABLED=0`) |
 
----
+Cambios de cada versión: [CHANGELOG](./CHANGELOG.md) · [Releases](https://github.com/web-casa/divemakeup/releases)
 
 ## Inicio rápido
 
@@ -200,22 +158,13 @@ go build -o bin/ ./cmd/...
 
 ---
 
-## Seguridad y arquitectura
+<div align="center">
 
-<p align="center">
-  <img src="./docs/assets/readme/en/architecture.svg" width="100%" alt="Arquitectura multiproceso de defensa en profundidad" />
+<p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
 </p>
 
-<details>
-<summary><strong>Documentos de diseño (ADR) y cumplimiento</strong></summary>
-
-- [Benchmark Skydive-Arena](docs/SKYDIVE_ARENA_BENCHMARK.md) · [Sistema de diseño](docs/DESIGN.md) · [Changelog](CHANGELOG.md) · [Hoja de ruta](docs/ROADMAP.md) · [QA y E2E](qa/README.md)
-- [ADR-0001](docs/adr/0001-architecture-baseline.md) · [ADR-0002](docs/adr/0002-m1-readonly-boundaries.md) · [ADR-0003](docs/adr/0003-m15-controlled-execution.md) · [ADR-0004](docs/adr/0004-unified-launcher-roleui-ipc.md) · [ADR-0005](docs/adr/0005-m15-optional-accessibility-boundaries.md) · [ADR-0006](docs/adr/0006-cli-subscription-bridge-trust-boundary.md)
-- [Privacidad](https://dive.makeup/es/privacy) · [Apache-2.0](LICENSE)
-
-</details>
-
----
+</div>
 
 <p align="center">
   <sub>Código abierto <a href="LICENSE">Apache-2.0</a> · Proyecto independiente, sin afiliación con OpenAI ni Skydive.</sub>
