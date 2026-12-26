@@ -75,29 +75,29 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
   ] as const;
 
   return (
-    <header className="sticky top-0 z-40 border-b border-[#bddfe4]/85 bg-[#e6f5f7]/88 backdrop-blur-xl dark:border-[#1c5469]/90 dark:bg-[#063a50]/88">
+    <header className="sticky top-0 z-40 border-b border-[#e5e3dd]/85 bg-[#fafaf8]/88 backdrop-blur-xl dark:border-[#2c3037]/90 dark:bg-[#101113]/88">
       <div className="mx-auto flex h-17 max-w-[1160px] items-center justify-between gap-4 px-5 sm:px-6">
         <Link
           href={meta.href}
           onClick={closeMobile}
           className="flex shrink-0 items-center gap-2.5 whitespace-nowrap"
         >
-          <BrandLogo className="h-9 w-9 shrink-0 drop-shadow-[0_4px_10px_rgba(7,90,112,0.16)]" />
-          <span className="text-[17px] font-semibold tracking-tight text-[#063a50] dark:text-[#ffffff]">
+          <BrandLogo className="h-9 w-9 shrink-0 drop-shadow-[0_4px_10px_rgba(11,107,125,0.16)]" />
+          <span className="text-[17px] font-semibold tracking-tight text-[#15181d] dark:text-[#ffffff]">
             Dive Makeup
           </span>
         </Link>
 
         <nav
           aria-label={copy.navigationLabel}
-          className="hidden items-center gap-6 text-[14px] font-medium text-[#2f5d6b] lg:flex dark:text-[#b9dae1]"
+          className="hidden items-center gap-6 text-[14px] font-medium text-[#4d535d] lg:flex dark:text-[#b3b8c0]"
         >
           {desktopSectionItems.map((item) =>
             activePage === 'home' ? (
               <a
                 key={item.key}
                 href={item.hash}
-                className="whitespace-nowrap transition hover:text-[#063a50] dark:hover:text-[#ffffff]"
+                className="whitespace-nowrap transition hover:text-[#15181d] dark:hover:text-[#ffffff]"
               >
                 {item.label}
               </a>
@@ -105,7 +105,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
               <Link
                 key={item.key}
                 href={sectionHref(item.hash)}
-                className="whitespace-nowrap transition hover:text-[#063a50] dark:hover:text-[#ffffff]"
+                className="whitespace-nowrap transition hover:text-[#15181d] dark:hover:text-[#ffffff]"
               >
                 {item.label}
               </Link>
@@ -115,15 +115,15 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             href={meta.skillsHref}
             className={
               activePage === 'skills'
-                ? 'whitespace-nowrap font-semibold text-[#075a70] dark:text-[#a4ebef]'
-                : 'whitespace-nowrap transition hover:text-[#063a50] dark:hover:text-[#ffffff]'
+                ? 'whitespace-nowrap font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]'
+                : 'whitespace-nowrap transition hover:text-[#15181d] dark:hover:text-[#ffffff]'
             }
           >
             {copy.nav.skills}
           </Link>
           <Link
             href={meta.docsHref}
-            className="whitespace-nowrap transition hover:text-[#063a50] dark:hover:text-[#ffffff]"
+            className="whitespace-nowrap transition hover:text-[#15181d] dark:hover:text-[#ffffff]"
           >
             {copy.nav.docs}
           </Link>
@@ -143,18 +143,18 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
               onClick={() => setLangMenuOpen((prev) => !prev)}
               aria-expanded={langMenuOpen}
               aria-label={copy.languageLabel}
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#bddfe4] bg-[#f4fcfd] px-2.5 text-[13px] font-medium text-[#1f4e5e] shadow-[inset_0_1px_0_rgba(255,255,255,0.92)] transition hover:border-[#075a70]/45 hover:text-[#063a50] sm:px-3 dark:border-[#24637a] dark:bg-[#0b4a61] dark:text-[#d3eff2] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] dark:hover:border-[#a4ebef]/60 dark:hover:text-white"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#e5e3dd] bg-[#ffffff] px-2.5 text-[13px] font-medium text-[#343a43] shadow-[inset_0_1px_0_rgba(255,255,255,0.92)] transition hover:border-[#0b6b7d]/45 hover:text-[#15181d] sm:px-3 dark:border-[#383d45] dark:bg-[#191b1f] dark:text-[#d6d9de] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] dark:hover:border-[#6ecfdd]/60 dark:hover:text-white"
             >
-              <GlobalIcon size={15} className="text-[#075a70] dark:text-[#a4ebef]" />
+              <GlobalIcon size={15} className="text-[#0b6b7d] dark:text-[#6ecfdd]" />
               <span>{meta.shortLabel}</span>
               <AltArrowDownIcon
                 size={13}
-                className={`text-[#3f6a78] transition-transform dark:text-[#9cc3cc] ${langMenuOpen ? 'rotate-180' : ''}`}
+                className={`text-[#5d636d] transition-transform dark:text-[#969ba5] ${langMenuOpen ? 'rotate-180' : ''}`}
               />
             </button>
 
             {langMenuOpen && (
-              <div className="absolute right-0 mt-2 w-44 overflow-hidden rounded-2xl border border-[#bddfe4] bg-[#f4fcfd]/98 p-1.5 shadow-[0_22px_50px_-16px_rgba(6,58,80,0.22)] backdrop-blur-xl dark:border-[#24637a] dark:bg-[#0b4a61]/98 dark:shadow-[0_24px_54px_-14px_rgba(0,0,0,0.7)]">
+              <div className="absolute right-0 mt-2 w-44 overflow-hidden rounded-2xl border border-[#e5e3dd] bg-[#ffffff]/98 p-1.5 shadow-[0_22px_50px_-16px_rgba(21,24,29,0.22)] backdrop-blur-xl dark:border-[#383d45] dark:bg-[#191b1f]/98 dark:shadow-[0_24px_54px_-14px_rgba(0,0,0,0.7)]">
                 {SITE_LOCALES.map((code) => {
                   const item = SITE_LOCALE_META[code];
                   const active = code === locale;
@@ -168,8 +168,8 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
                       }}
                       className={`flex items-center justify-between rounded-xl px-3 py-2 text-[13px] transition ${
                         active
-                          ? 'bg-[#d3eff2] font-semibold text-[#075a70] dark:bg-[#17566c] dark:text-[#a4ebef]'
-                          : 'text-[#1f4e5e] hover:bg-[#e6f5f7] hover:text-[#063a50] dark:text-[#b9dae1] dark:hover:bg-[#17566c] dark:hover:text-white'
+                          ? 'bg-[#e4f1f3] font-semibold text-[#0b6b7d] dark:bg-[#22252a] dark:text-[#6ecfdd]'
+                          : 'text-[#343a43] hover:bg-[#fafaf8] hover:text-[#15181d] dark:text-[#b3b8c0] dark:hover:bg-[#22252a] dark:hover:text-white'
                       }`}
                     >
                       <span>{item.nativeLabel}</span>
@@ -185,7 +185,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             href={latestReleaseUrl}
             target="_blank"
             rel="noreferrer"
-            className="hidden h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-[#075a70] px-3.5 text-[13px] font-semibold text-white shadow-[0_8px_20px_-8px_rgba(7,90,112,0.55)] transition hover:bg-[#064b5e] sm:inline-flex sm:px-4 dark:bg-[#157a8c] dark:hover:bg-[#1b8a9e]"
+            className="hidden h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-[#0b6b7d] px-3.5 text-[13px] font-semibold text-white shadow-[0_8px_20px_-8px_rgba(11,107,125,0.55)] transition hover:bg-[#085564] sm:inline-flex sm:px-4 dark:bg-[#10788a] dark:hover:bg-[#13889c]"
           >
             <span>{copy.nav.getApp}</span>
             <span className="hidden h-5 w-5 items-center justify-center rounded-full bg-white/18 sm:flex">
@@ -202,7 +202,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             aria-expanded={mobileOpen}
             aria-controls="site-mobile-nav"
             aria-label={mobileOpen ? copy.closeMenuLabel : copy.openMenuLabel}
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#bddfe4] bg-[#f4fcfd] text-[#1f4e5e] transition hover:border-[#075a70]/45 hover:text-[#063a50] lg:hidden dark:border-[#24637a] dark:bg-[#0b4a61] dark:text-[#d3eff2] dark:hover:text-white"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#e5e3dd] bg-[#ffffff] text-[#343a43] transition hover:border-[#0b6b7d]/45 hover:text-[#15181d] lg:hidden dark:border-[#383d45] dark:bg-[#191b1f] dark:text-[#d6d9de] dark:hover:text-white"
           >
             {mobileOpen ? <CloseCircleIcon size={19} /> : <HamburgerMenuIcon size={18} />}
           </button>
@@ -214,7 +214,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
         <nav
           id="site-mobile-nav"
           aria-label={copy.navigationLabel}
-          className="border-t border-[#bddfe4] bg-[#f4fcfd]/98 px-5 pt-4 pb-6 shadow-[0_24px_48px_-24px_rgba(6,58,80,0.2)] backdrop-blur-xl lg:hidden dark:border-[#1c5469] dark:bg-[#063a50]/98"
+          className="border-t border-[#e5e3dd] bg-[#ffffff]/98 px-5 pt-4 pb-6 shadow-[0_24px_48px_-24px_rgba(21,24,29,0.2)] backdrop-blur-xl lg:hidden dark:border-[#2c3037] dark:bg-[#101113]/98"
         >
           <div className="flex flex-col">
             {desktopSectionItems.map((item) =>
@@ -223,7 +223,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
                   key={item.key}
                   href={item.hash}
                   onClick={closeMobile}
-                  className="block rounded-xl px-2 py-2.5 text-[15.5px] font-medium text-[#063a50] transition hover:bg-[#e6f5f7] dark:text-[#ffffff] dark:hover:bg-[#17566c]"
+                  className="block rounded-xl px-2 py-2.5 text-[15.5px] font-medium text-[#15181d] transition hover:bg-[#fafaf8] dark:text-[#ffffff] dark:hover:bg-[#22252a]"
                 >
                   {item.label}
                 </a>
@@ -232,7 +232,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
                   key={item.key}
                   href={sectionHref(item.hash)}
                   onClick={closeMobile}
-                  className="block rounded-xl px-2 py-2.5 text-[15.5px] font-medium text-[#063a50] transition hover:bg-[#e6f5f7] dark:text-[#ffffff] dark:hover:bg-[#17566c]"
+                  className="block rounded-xl px-2 py-2.5 text-[15.5px] font-medium text-[#15181d] transition hover:bg-[#fafaf8] dark:text-[#ffffff] dark:hover:bg-[#22252a]"
                 >
                   {item.label}
                 </Link>
@@ -241,10 +241,10 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             <Link
               href={meta.skillsHref}
               onClick={closeMobile}
-              className={`block rounded-xl px-2 py-2.5 text-[15.5px] font-medium transition hover:bg-[#e6f5f7] dark:hover:bg-[#17566c] ${
+              className={`block rounded-xl px-2 py-2.5 text-[15.5px] font-medium transition hover:bg-[#fafaf8] dark:hover:bg-[#22252a] ${
                 activePage === 'skills'
-                  ? 'font-semibold text-[#075a70] dark:text-[#a4ebef]'
-                  : 'text-[#063a50] dark:text-[#ffffff]'
+                  ? 'font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]'
+                  : 'text-[#15181d] dark:text-[#ffffff]'
               }`}
             >
               {copy.nav.skills}
@@ -252,20 +252,20 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             <Link
               href={meta.docsHref}
               onClick={closeMobile}
-              className="block rounded-xl px-2 py-2.5 text-[15.5px] font-medium text-[#063a50] transition hover:bg-[#e6f5f7] dark:text-[#ffffff] dark:hover:bg-[#17566c]"
+              className="block rounded-xl px-2 py-2.5 text-[15.5px] font-medium text-[#15181d] transition hover:bg-[#fafaf8] dark:text-[#ffffff] dark:hover:bg-[#22252a]"
             >
               {copy.nav.docs}
             </Link>
           </div>
 
-          <div className="my-3 border-t border-[#bddfe4] dark:border-[#1c5469]" />
+          <div className="my-3 border-t border-[#e5e3dd] dark:border-[#2c3037]" />
 
-          <div className="flex flex-col gap-0.5 text-[14px] text-[#2f5d6b] dark:text-[#b9dae1]">
+          <div className="flex flex-col gap-0.5 text-[14px] text-[#4d535d] dark:text-[#b3b8c0]">
             <Link
               href={meta.privacyHref}
               onClick={closeMobile}
-              className={`block rounded-xl px-2 py-2 transition hover:bg-[#e6f5f7] hover:text-[#063a50] dark:hover:bg-[#17566c] dark:hover:text-white ${
-                activePage === 'privacy' ? 'font-semibold text-[#075a70] dark:text-[#a4ebef]' : ''
+              className={`block rounded-xl px-2 py-2 transition hover:bg-[#fafaf8] hover:text-[#15181d] dark:hover:bg-[#22252a] dark:hover:text-white ${
+                activePage === 'privacy' ? 'font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]' : ''
               }`}
             >
               {copy.footer.privacy}
@@ -273,8 +273,8 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             <Link
               href={meta.supportHref}
               onClick={closeMobile}
-              className={`block rounded-xl px-2 py-2 transition hover:bg-[#e6f5f7] hover:text-[#063a50] dark:hover:bg-[#17566c] dark:hover:text-white ${
-                activePage === 'support' ? 'font-semibold text-[#075a70] dark:text-[#a4ebef]' : ''
+              className={`block rounded-xl px-2 py-2 transition hover:bg-[#fafaf8] hover:text-[#15181d] dark:hover:bg-[#22252a] dark:hover:text-white ${
+                activePage === 'support' ? 'font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]' : ''
               }`}
             >
               {copy.footer.support}
@@ -284,7 +284,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
               target="_blank"
               rel="noreferrer"
               onClick={closeMobile}
-              className="block rounded-xl px-2 py-2 transition hover:bg-[#e6f5f7] hover:text-[#063a50] dark:hover:bg-[#17566c] dark:hover:text-white"
+              className="block rounded-xl px-2 py-2 transition hover:bg-[#fafaf8] hover:text-[#15181d] dark:hover:bg-[#22252a] dark:hover:text-white"
             >
               GitHub
             </a>
@@ -295,7 +295,7 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             target="_blank"
             rel="noreferrer"
             onClick={closeMobile}
-            className="mt-4 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[#075a70] px-4 text-[14px] font-semibold text-white transition hover:bg-[#064b5e] sm:hidden"
+            className="mt-4 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[#0b6b7d] px-4 text-[14px] font-semibold text-white transition hover:bg-[#085564] sm:hidden"
           >
             <span>{copy.nav.getApp}</span>
             <ArrowRightUpIcon size={14} />

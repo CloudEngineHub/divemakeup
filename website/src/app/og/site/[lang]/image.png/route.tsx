@@ -36,8 +36,8 @@ export async function GET(
           flexDirection: 'column',
           justifyContent: 'space-between',
           padding: '64px 72px',
-          background: 'linear-gradient(145deg, #eef9fa 0%, #e6f5f7 58%, #dff2f5 100%)',
-          color: '#063a50',
+          background: 'linear-gradient(145deg, #f7f6f3 0%, #fafaf8 58%, #f2f1ed 100%)',
+          color: '#15181d',
           fontFamily: useZhCopy ? 'CJKFallback, sans-serif' : 'sans-serif',
         }}
       >
@@ -46,20 +46,20 @@ export async function GET(
             <svg width="64" height="64" viewBox="0 0 512 512" fill="none">
               <path
                 d="M 138.50 40.00 L 373.50 40.00 C 430.63 40.00 472.00 81.37 472.00 138.50 L 472.00 373.50 C 472.00 430.63 430.63 472.00 373.50 472.00 L 138.50 472.00 C 81.37 472.00 40.00 430.63 40.00 373.50 L 40.00 138.50 C 40.00 81.37 81.37 40.00 138.50 40.00 Z"
-                fill="#f4fcfd"
-                stroke="#bddfe4"
+                fill="#ffffff"
+                stroke="#e5e3dd"
                 strokeWidth="12"
               />
               <path
                 d="M 251.95 357.72 A 114.00 114.00 0 1 1 357.72 251.95"
-                stroke="#075a70"
+                stroke="#0b6b7d"
                 strokeWidth="28"
                 strokeLinecap="round"
                 fill="none"
               />
               <path
                 d="M 267.11 252.38 A 11.50 11.50 0 0 0 252.38 267.11 L 293.31 380.02 A 11.50 11.50 0 0 0 314.21 381.61 L 336.03 341.61 A 14.00 14.00 0 0 1 341.61 336.03 L 381.61 314.21 A 11.50 11.50 0 0 0 380.02 293.31 Z"
-                fill="#075a70"
+                fill="#0b6b7d"
               />
             </svg>
             <div
@@ -69,16 +69,16 @@ export async function GET(
                 gap: '10px',
                 padding: '9px 20px',
                 borderRadius: '999px',
-                background: '#f4fcfd',
-                border: '1.5px solid #bddfe4',
+                background: '#ffffff',
+                border: '1.5px solid #e5e3dd',
                 fontSize: '20px',
                 fontWeight: 600,
-                color: '#063a50',
+                color: '#15181d',
               }}
             >
               <span>Apache-2.0</span>
               <span style={{ color: '#9BA3B4' }}>·</span>
-              <span style={{ color: '#075a70' }}>v{latestVersion}</span>
+              <span style={{ color: '#0b6b7d' }}>v{latestVersion}</span>
               <span style={{ color: '#9BA3B4' }}>·</span>
               <span>dive.makeup</span>
             </div>
@@ -89,7 +89,7 @@ export async function GET(
               display: 'flex',
               padding: '8px 18px',
               borderRadius: '999px',
-              background: '#075a70',
+              background: '#0b6b7d',
               color: '#FFFFFF',
               fontSize: '18px',
               fontWeight: 600,
@@ -100,7 +100,7 @@ export async function GET(
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-          <div style={{ fontSize: '68px', fontWeight: 800, letterSpacing: '-0.03em', lineHeight: 1.06, color: '#063a50' }}>
+          <div style={{ fontSize: '68px', fontWeight: 800, letterSpacing: '-0.03em', lineHeight: 1.06, color: '#15181d' }}>
             Dive Makeup
           </div>
           <div style={{ fontSize: '30px', fontWeight: 500, color: '#4A5262', lineHeight: 1.38, maxWidth: '980px' }}>
@@ -123,12 +123,12 @@ export async function GET(
                 flexDirection: 'column',
                 padding: '16px 24px',
                 borderRadius: '18px',
-                background: '#f4fcfd',
-                border: '1.5px solid #bddfe4',
+                background: '#ffffff',
+                border: '1.5px solid #e5e3dd',
               }}
             >
-              <div style={{ fontSize: '22px', fontWeight: 700, color: '#075a70' }}>{item.label}</div>
-              <div style={{ fontSize: '16px', color: '#2a5566', marginTop: '4px' }}>{item.sub}</div>
+              <div style={{ fontSize: '22px', fontWeight: 700, color: '#0b6b7d' }}>{item.label}</div>
+              <div style={{ fontSize: '16px', color: '#474d57', marginTop: '4px' }}>{item.sub}</div>
             </div>
           ))}
         </div>

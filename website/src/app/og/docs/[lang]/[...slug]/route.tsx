@@ -48,8 +48,8 @@ export async function GET(
         title: page.data.title,
         description: page.data.description,
         site: `${appName} · dive.makeup`,
-        primaryColor: '#075a70',
-        primaryTextColor: '#f4fcfd',
+        primaryColor: '#0b6b7d',
+        primaryTextColor: '#ffffff',
         fonts: [
           {
             name: 'CJKFallback',
@@ -66,8 +66,8 @@ export async function GET(
       title: enFallback?.data.title ?? appName,
       description: enFallback?.data.description,
       site: `${appName} · dive.makeup`,
-      primaryColor: '#075a70',
-      primaryTextColor: '#f4fcfd',
+      primaryColor: '#0b6b7d',
+      primaryTextColor: '#ffffff',
     });
   }
 
@@ -75,8 +75,8 @@ export async function GET(
     title: page.data.title,
     description: page.data.description,
     site: `${appName} · dive.makeup`,
-    primaryColor: '#075a70',
-    primaryTextColor: '#f4fcfd',
+    primaryColor: '#0b6b7d',
+    primaryTextColor: '#ffffff',
   });
 }
 

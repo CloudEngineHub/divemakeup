@@ -28,7 +28,7 @@ export function ComplianceShell({
       : undefined);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#e6f5f7] text-[#063a50] selection:bg-[#075a70]/18 selection:text-[#063a50] dark:bg-[#063a50] dark:text-[#ffffff] dark:selection:bg-[#a4ebef]/30 dark:selection:text-white">
+    <div className="flex min-h-screen flex-col bg-[#fafaf8] text-[#15181d] selection:bg-[#0b6b7d]/18 selection:text-[#15181d] dark:bg-[#101113] dark:text-[#ffffff] dark:selection:bg-[#6ecfdd]/30 dark:selection:text-white">
       <SiteHeader
         locale={locale}
         activePage={activePage}

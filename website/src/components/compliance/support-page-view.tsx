@@ -29,28 +29,28 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
   return (
     <ComplianceShell locale={locale} activePage="support">
       {/* Ceramic Hero Band */}
-      <section className="ceramic-hero-surface border-b border-[#bddfe4] px-5 pt-12 pb-12 sm:px-6 sm:pt-16 sm:pb-14 dark:border-[#1c5469]">
+      <section className="ceramic-hero-surface border-b border-[#e5e3dd] px-5 pt-12 pb-12 sm:px-6 sm:pt-16 sm:pb-14 dark:border-[#2c3037]">
         <div className="mx-auto max-w-[1040px]">
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#d3eff2] px-3 py-1 text-[12px] font-semibold text-[#075a70] dark:bg-[#17566c] dark:text-[#a4ebef]">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#e4f1f3] px-3 py-1 text-[12px] font-semibold text-[#0b6b7d] dark:bg-[#22252a] dark:text-[#6ecfdd]">
               <DevicesIcon size={15} />
               <span>{copy.badge}</span>
             </span>
-            <span className="inline-flex items-center rounded-full border border-[#bddfe4] bg-[#f4fcfd]/90 px-3 py-1 font-mono text-[11.5px] font-medium text-[#2a5566] tabular-nums dark:border-[#1c5469] dark:bg-[#0b4a61]/90 dark:text-[#b9dae1]">
+            <span className="inline-flex items-center rounded-full border border-[#e5e3dd] bg-[#ffffff]/90 px-3 py-1 font-mono text-[11.5px] font-medium text-[#474d57] tabular-nums dark:border-[#2c3037] dark:bg-[#191b1f]/90 dark:text-[#b3b8c0]">
               Dive Makeup v{latestVersion} · Apache-2.0
             </span>
           </div>
 
-          <h1 className="mt-5 text-[clamp(2.2rem,5vw,3.5rem)] leading-[1.08] font-semibold tracking-[-0.035em] text-[#063a50] dark:text-[#ffffff]">
+          <h1 className="mt-5 text-[clamp(2.2rem,5vw,3.5rem)] leading-[1.08] font-semibold tracking-[-0.035em] text-[#15181d] dark:text-[#ffffff]">
             {copy.title}
           </h1>
 
-          <p className="mt-4 max-w-3xl text-[16.5px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
+          <p className="mt-4 max-w-3xl text-[16.5px] leading-[1.7] text-[#474d57] dark:text-[#b3b8c0]">
             {copy.subtitle}
           </p>
 
           {copy.localeNotice && (
-            <div className="ceramic-card mt-5 rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed text-[#2a5566] dark:text-[#b9dae1]">
+            <div className="ceramic-card mt-5 rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed text-[#474d57] dark:text-[#b3b8c0]">
               {copy.localeNotice}
             </div>
           )}
@@ -61,26 +61,26 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
               href={issuesUrl}
               target="_blank"
               rel="noreferrer"
-              className="ceramic-card group flex flex-col justify-between rounded-3xl p-5 transition hover:border-[#075a70]/45 dark:hover:border-[#a4ebef]/60"
+              className="ceramic-card group flex flex-col justify-between rounded-3xl p-5 transition hover:border-[#0b6b7d]/45 dark:hover:border-[#6ecfdd]/60"
             >
               <div>
                 <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11px] font-semibold text-[#075a70] dark:text-[#a4ebef]">
+                  <span className="font-mono text-[11px] font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]">
                     {copy.channels.issues.badge}
                   </span>
                   <BugMinimalisticIcon
                     size={18}
-                    className="text-[#075a70] dark:text-[#a4ebef]"
+                    className="text-[#0b6b7d] dark:text-[#6ecfdd]"
                   />
                 </div>
-                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#063a50] dark:text-[#ffffff]">
+                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#15181d] dark:text-[#ffffff]">
                   {copy.channels.issues.title}
                 </h2>
-                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#2a5566] dark:text-[#b9dae1]">
+                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#474d57] dark:text-[#b3b8c0]">
                   {copy.channels.issues.body}
                 </p>
               </div>
-              <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-semibold text-[#075a70] dark:text-[#a4ebef]">
+              <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]">
                 <span>{copy.channels.issues.cta}</span>
                 <ArrowRightUpIcon
                   size={13}
@@ -93,23 +93,23 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
               href={discussionsUrl}
               target="_blank"
               rel="noreferrer"
-              className="ceramic-card group flex flex-col justify-between rounded-3xl p-5 transition hover:border-[#075a70]/45 dark:hover:border-[#a4ebef]/60"
+              className="ceramic-card group flex flex-col justify-between rounded-3xl p-5 transition hover:border-[#0b6b7d]/45 dark:hover:border-[#6ecfdd]/60"
             >
               <div>
                 <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11px] font-semibold text-[#3f6a78] dark:text-[#9cc3cc]">
+                  <span className="font-mono text-[11px] font-semibold text-[#5d636d] dark:text-[#969ba5]">
                     {copy.channels.discussions.badge}
                   </span>
-                  <GlobalIcon size={18} className="text-[#075a70] dark:text-[#a4ebef]" />
+                  <GlobalIcon size={18} className="text-[#0b6b7d] dark:text-[#6ecfdd]" />
                 </div>
-                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#063a50] dark:text-[#ffffff]">
+                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#15181d] dark:text-[#ffffff]">
                   {copy.channels.discussions.title}
                 </h2>
-                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#2a5566] dark:text-[#b9dae1]">
+                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#474d57] dark:text-[#b3b8c0]">
                   {copy.channels.discussions.body}
                 </p>
               </div>
-              <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-semibold text-[#063a50] group-hover:text-[#075a70] dark:text-[#ffffff] dark:group-hover:text-[#a4ebef]">
+              <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-semibold text-[#15181d] group-hover:text-[#0b6b7d] dark:text-[#ffffff] dark:group-hover:text-[#6ecfdd]">
                 <span>{copy.channels.discussions.cta}</span>
                 <ArrowRightUpIcon size={13} />
               </span>
@@ -117,26 +117,26 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
 
             <Link
               href={meta.docsHref}
-              className="ceramic-card group flex flex-col justify-between rounded-3xl p-5 transition hover:border-[#075a70]/45 dark:hover:border-[#a4ebef]/60"
+              className="ceramic-card group flex flex-col justify-between rounded-3xl p-5 transition hover:border-[#0b6b7d]/45 dark:hover:border-[#6ecfdd]/60"
             >
               <div>
                 <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11px] font-semibold text-[#3f6a78] dark:text-[#9cc3cc]">
+                  <span className="font-mono text-[11px] font-semibold text-[#5d636d] dark:text-[#969ba5]">
                     {copy.channels.docs.badge}
                   </span>
                   <BookBookmarkIcon
                     size={18}
-                    className="text-[#075a70] dark:text-[#a4ebef]"
+                    className="text-[#0b6b7d] dark:text-[#6ecfdd]"
                   />
                 </div>
-                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#063a50] dark:text-[#ffffff]">
+                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#15181d] dark:text-[#ffffff]">
                   {copy.channels.docs.title}
                 </h2>
-                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#2a5566] dark:text-[#b9dae1]">
+                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#474d57] dark:text-[#b3b8c0]">
                   {copy.channels.docs.body}
                 </p>
               </div>
-              <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-semibold text-[#063a50] group-hover:text-[#075a70] dark:text-[#ffffff] dark:group-hover:text-[#a4ebef]">
+              <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-semibold text-[#15181d] group-hover:text-[#0b6b7d] dark:text-[#ffffff] dark:group-hover:text-[#6ecfdd]">
                 <span>{copy.channels.docs.cta}</span>
                 <ArrowRightUpIcon size={13} />
               </span>
@@ -144,26 +144,26 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
 
             <a
               href={`mailto:${supportEmail}`}
-              className="group flex flex-col justify-between rounded-3xl border border-[#a9d3da] bg-[#eef9fa] p-5 transition hover:border-[#075a70]/45 dark:border-[#24637a] dark:bg-[#125069] dark:hover:border-[#a4ebef]/60"
+              className="group flex flex-col justify-between rounded-3xl border border-[#d6d3cb] bg-[#f7f6f3] p-5 transition hover:border-[#0b6b7d]/45 dark:border-[#383d45] dark:bg-[#1f2227] dark:hover:border-[#6ecfdd]/60"
             >
               <div>
                 <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11px] font-semibold text-[#2a5566] dark:text-[#b9dae1]">
+                  <span className="font-mono text-[11px] font-semibold text-[#474d57] dark:text-[#b3b8c0]">
                     {copy.channels.email.badge}
                   </span>
                   <ShieldCheckIcon
                     size={18}
-                    className="text-[#063a50] dark:text-[#ffffff]"
+                    className="text-[#15181d] dark:text-[#ffffff]"
                   />
                 </div>
-                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#063a50] dark:text-[#ffffff]">
+                <h2 className="mt-2.5 text-[16.5px] font-semibold text-[#15181d] dark:text-[#ffffff]">
                   {copy.channels.email.title}
                 </h2>
-                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#2a5566] dark:text-[#b9dae1]">
+                <p className="mt-1.5 text-[13px] leading-[1.6] text-[#474d57] dark:text-[#b3b8c0]">
                   {copy.channels.email.body}
                 </p>
               </div>
-              <span className="mt-4 inline-flex items-center gap-1 font-mono text-[12.5px] font-semibold text-[#063a50] group-hover:text-[#075a70] dark:text-[#ffffff] dark:group-hover:text-[#a4ebef]">
+              <span className="mt-4 inline-flex items-center gap-1 font-mono text-[12.5px] font-semibold text-[#15181d] group-hover:text-[#0b6b7d] dark:text-[#ffffff] dark:group-hover:text-[#6ecfdd]">
                 <span>{copy.channels.email.cta}</span>
                 <ArrowRightUpIcon size={13} />
               </span>
@@ -176,10 +176,10 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
       <div className="mx-auto max-w-[1040px] space-y-14 px-5 py-14 sm:px-6 sm:py-16">
         {/* Quick Troubleshooting by OS */}
         <section id="troubleshooting" className="scroll-mt-24">
-          <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[#063a50] sm:text-[28px] dark:text-[#ffffff]">
+          <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[#15181d] sm:text-[28px] dark:text-[#ffffff]">
             {copy.troubleshootingHeading}
           </h2>
-          <p className="mt-2.5 max-w-3xl text-[15.5px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
+          <p className="mt-2.5 max-w-3xl text-[15.5px] leading-[1.7] text-[#474d57] dark:text-[#b3b8c0]">
             {copy.troubleshootingSubtitle}
           </p>
 
@@ -190,26 +190,26 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
                 id={card.id}
                 className="ceramic-card rounded-3xl p-6 sm:p-7"
               >
-                <span className="inline-flex rounded-full bg-[#d3eff2] px-3 py-1 font-mono text-[11.5px] font-semibold text-[#075a70] dark:bg-[#17566c] dark:text-[#a4ebef]">
+                <span className="inline-flex rounded-full bg-[#e4f1f3] px-3 py-1 font-mono text-[11.5px] font-semibold text-[#0b6b7d] dark:bg-[#22252a] dark:text-[#6ecfdd]">
                   {card.badge}
                 </span>
-                <h3 className="mt-3 text-[19px] font-semibold tracking-tight text-[#063a50] dark:text-[#ffffff]">
+                <h3 className="mt-3 text-[19px] font-semibold tracking-tight text-[#15181d] dark:text-[#ffffff]">
                   {card.title}
                 </h3>
                 <ol className="mt-4 space-y-2.5">
                   {card.steps.map((step, idx) => (
                     <li
                       key={step}
-                      className="flex items-start gap-3 text-[14.5px] leading-[1.65] text-[#2a5566] dark:text-[#b9dae1]"
+                      className="flex items-start gap-3 text-[14.5px] leading-[1.65] text-[#474d57] dark:text-[#b3b8c0]"
                     >
-                      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#d3eff2] font-mono text-[11px] font-semibold text-[#075a70] tabular-nums dark:bg-[#17566c] dark:text-[#a4ebef]">
+                      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#e4f1f3] font-mono text-[11px] font-semibold text-[#0b6b7d] tabular-nums dark:bg-[#22252a] dark:text-[#6ecfdd]">
                         {idx + 1}
                       </span>
                       <span>{step}</span>
                     </li>
                   ))}
                 </ol>
-                <div className="mt-4 rounded-2xl bg-[#eaf7f9] px-4 py-3 text-[13.5px] leading-relaxed text-[#2a5566] dark:bg-[#052f42] dark:text-[#b9dae1]">
+                <div className="mt-4 rounded-2xl bg-[#f7f6f3] px-4 py-3 text-[13.5px] leading-relaxed text-[#474d57] dark:bg-[#0c0d0f] dark:text-[#b3b8c0]">
                   {card.tip}
                 </div>
               </div>
@@ -220,49 +220,49 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
         {/* Local LLM Engine Ports */}
         <section id="local-engines" className="scroll-mt-24">
           <div className="flex items-center gap-2.5">
-            <CpuBoltIcon size={24} className="text-[#075a70] dark:text-[#a4ebef]" />
-            <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[#063a50] sm:text-[28px] dark:text-[#ffffff]">
+            <CpuBoltIcon size={24} className="text-[#0b6b7d] dark:text-[#6ecfdd]" />
+            <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[#15181d] sm:text-[28px] dark:text-[#ffffff]">
               {copy.localPorts.heading}
             </h2>
           </div>
-          <p className="mt-2.5 max-w-3xl text-[15.5px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
+          <p className="mt-2.5 max-w-3xl text-[15.5px] leading-[1.7] text-[#474d57] dark:text-[#b3b8c0]">
             {copy.localPorts.intro}
           </p>
 
           <div className="ceramic-card mt-6 overflow-x-auto rounded-[24px]">
             <table className="w-full min-w-[720px] border-collapse text-left text-[13.5px]">
               <thead>
-                <tr className="border-b border-[#bddfe4] bg-[#dff2f5] dark:border-[#1c5469] dark:bg-[#052f42]">
-                  <th className="px-4 py-3.5 font-semibold text-[#063a50] dark:text-[#ffffff]">
+                <tr className="border-b border-[#e5e3dd] bg-[#f2f1ed] dark:border-[#2c3037] dark:bg-[#0c0d0f]">
+                  <th className="px-4 py-3.5 font-semibold text-[#15181d] dark:text-[#ffffff]">
                     {copy.localPorts.columns.backend}
                   </th>
-                  <th className="px-4 py-3.5 font-semibold text-[#075a70] dark:text-[#a4ebef]">
+                  <th className="px-4 py-3.5 font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]">
                     {copy.localPorts.columns.port}
                   </th>
-                  <th className="px-4 py-3.5 font-semibold text-[#2a5566] dark:text-[#b9dae1]">
+                  <th className="px-4 py-3.5 font-semibold text-[#474d57] dark:text-[#b3b8c0]">
                     {copy.localPorts.columns.verify}
                   </th>
-                  <th className="px-4 py-3.5 font-semibold text-[#2a5566] dark:text-[#b9dae1]">
+                  <th className="px-4 py-3.5 font-semibold text-[#474d57] dark:text-[#b3b8c0]">
                     {copy.localPorts.columns.notes}
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#bddfe4]/70 dark:divide-[#1c5469]">
+              <tbody className="divide-y divide-[#e5e3dd]/70 dark:divide-[#2c3037]">
                 {copy.localPorts.rows.map((row) => (
                   <tr
                     key={row.backend}
-                    className="align-top transition hover:bg-[#eaf7f9]/70 dark:hover:bg-[#17566c]/70"
+                    className="align-top transition hover:bg-[#f7f6f3]/70 dark:hover:bg-[#22252a]/70"
                   >
-                    <td className="px-4 py-3.5 font-semibold text-[#063a50] dark:text-[#ffffff]">
+                    <td className="px-4 py-3.5 font-semibold text-[#15181d] dark:text-[#ffffff]">
                       {row.backend}
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-[12.5px] font-medium text-[#075a70] tabular-nums dark:text-[#a4ebef]">
+                    <td className="px-4 py-3.5 font-mono text-[12.5px] font-medium text-[#0b6b7d] tabular-nums dark:text-[#6ecfdd]">
                       {row.port}
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-[12px] text-[#063a50]/85 dark:text-[#d3eff2]">
+                    <td className="px-4 py-3.5 font-mono text-[12px] text-[#15181d]/85 dark:text-[#d6d9de]">
                       {row.verifyCmd}
                     </td>
-                    <td className="px-4 py-3.5 text-[#2a5566] dark:text-[#b9dae1]">
+                    <td className="px-4 py-3.5 text-[#474d57] dark:text-[#b3b8c0]">
                       {row.notes}
                     </td>
                   </tr>
@@ -282,10 +282,10 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
               </span>
             </div>
 
-            <h2 className="mt-3.5 text-[22px] font-semibold tracking-[-0.025em] text-[#063a50] sm:text-[26px] dark:text-amber-100">
+            <h2 className="mt-3.5 text-[22px] font-semibold tracking-[-0.025em] text-[#15181d] sm:text-[26px] dark:text-amber-100">
               {copy.security.heading}
             </h2>
-            <p className="mt-2.5 max-w-3xl text-[14.5px] leading-[1.7] text-[#2a5566] dark:text-[#d3eff2]">
+            <p className="mt-2.5 max-w-3xl text-[14.5px] leading-[1.7] text-[#474d57] dark:text-[#d6d9de]">
               {copy.security.body}
             </p>
 
@@ -293,7 +293,7 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
               {copy.security.bullets.map((bullet) => (
                 <li
                   key={bullet}
-                  className="flex items-start gap-2.5 text-[14px] leading-[1.65] text-[#2a5566] dark:text-[#d3eff2]"
+                  className="flex items-start gap-2.5 text-[14px] leading-[1.65] text-[#474d57] dark:text-[#d6d9de]"
                 >
                   <CheckCircleIcon
                     size={16}
@@ -309,14 +309,14 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
                 href={securityAdvisoryUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-2 rounded-full bg-[#063a50] px-5 py-2.5 text-[13.5px] font-semibold text-[#f4fcfd] transition hover:bg-[#262d3c] dark:bg-[#ffffff] dark:text-[#063a50] dark:hover:bg-white"
+                className="inline-flex items-center gap-2 rounded-full bg-[#15181d] px-5 py-2.5 text-[13.5px] font-semibold text-[#ffffff] transition hover:bg-[#262d3c] dark:bg-[#ffffff] dark:text-[#101113] dark:hover:bg-white"
               >
                 <span>{copy.security.advisoryCta}</span>
                 <ArrowRightUpIcon size={14} />
               </a>
               <a
                 href={`mailto:${securityEmail}`}
-                className="inline-flex items-center gap-2 rounded-full border border-[#a9d3da] bg-[#f4fcfd] px-5 py-2.5 font-mono text-[13px] font-semibold text-[#063a50] transition hover:border-[#075a70]/45 hover:bg-[#fafeff] dark:border-[#24637a] dark:bg-[#17566c] dark:text-[#ffffff] dark:hover:border-[#a4ebef]/60"
+                className="inline-flex items-center gap-2 rounded-full border border-[#d6d3cb] bg-[#ffffff] px-5 py-2.5 font-mono text-[13px] font-semibold text-[#15181d] transition hover:border-[#0b6b7d]/45 hover:bg-[#ffffff] dark:border-[#383d45] dark:bg-[#22252a] dark:text-[#ffffff] dark:hover:border-[#6ecfdd]/60"
               >
                 <span>{copy.security.emailCta}</span>
                 <ArrowRightUpIcon size={14} />
@@ -327,50 +327,50 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
 
         {/* Version & Platform Support Matrix */}
         <section id="platform-matrix" className="scroll-mt-24">
-          <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[#063a50] sm:text-[28px] dark:text-[#ffffff]">
+          <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[#15181d] sm:text-[28px] dark:text-[#ffffff]">
             {copy.matrix.heading}
           </h2>
-          <p className="mt-2.5 max-w-3xl text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
+          <p className="mt-2.5 max-w-3xl text-[15px] leading-[1.7] text-[#474d57] dark:text-[#b3b8c0]">
             {copy.matrix.intro}
           </p>
 
           <div className="ceramic-card mt-6 overflow-x-auto rounded-[24px]">
             <table className="w-full min-w-[740px] border-collapse text-left text-[13.5px]">
               <thead>
-                <tr className="border-b border-[#bddfe4] bg-[#dff2f5] dark:border-[#1c5469] dark:bg-[#052f42]">
-                  <th className="px-4 py-3.5 font-semibold text-[#063a50] dark:text-[#ffffff]">
+                <tr className="border-b border-[#e5e3dd] bg-[#f2f1ed] dark:border-[#2c3037] dark:bg-[#0c0d0f]">
+                  <th className="px-4 py-3.5 font-semibold text-[#15181d] dark:text-[#ffffff]">
                     {copy.matrix.columns.platform}
                   </th>
-                  <th className="px-4 py-3.5 font-semibold text-[#2a5566] dark:text-[#b9dae1]">
+                  <th className="px-4 py-3.5 font-semibold text-[#474d57] dark:text-[#b3b8c0]">
                     {copy.matrix.columns.arch}
                   </th>
-                  <th className="px-4 py-3.5 font-semibold text-[#2a5566] dark:text-[#b9dae1]">
+                  <th className="px-4 py-3.5 font-semibold text-[#474d57] dark:text-[#b3b8c0]">
                     {copy.matrix.columns.channels}
                   </th>
-                  <th className="px-4 py-3.5 font-semibold text-[#075a70] dark:text-[#a4ebef]">
+                  <th className="px-4 py-3.5 font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]">
                     {copy.matrix.columns.status}
                   </th>
-                  <th className="px-4 py-3.5 font-semibold text-[#2a5566] dark:text-[#b9dae1]">
+                  <th className="px-4 py-3.5 font-semibold text-[#474d57] dark:text-[#b3b8c0]">
                     {copy.matrix.columns.permissions}
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#bddfe4]/70 dark:divide-[#1c5469]">
+              <tbody className="divide-y divide-[#e5e3dd]/70 dark:divide-[#2c3037]">
                 {copy.matrix.rows.map((row) => (
                   <tr key={row.platform} className="align-top">
-                    <td className="px-4 py-3.5 font-semibold text-[#063a50] dark:text-[#ffffff]">
+                    <td className="px-4 py-3.5 font-semibold text-[#15181d] dark:text-[#ffffff]">
                       {row.platform}
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-[12px] text-[#2a5566] dark:text-[#b9dae1]">
+                    <td className="px-4 py-3.5 font-mono text-[12px] text-[#474d57] dark:text-[#b3b8c0]">
                       {row.arch}
                     </td>
-                    <td className="px-4 py-3.5 text-[#063a50]/85 dark:text-[#d3eff2]">
+                    <td className="px-4 py-3.5 text-[#15181d]/85 dark:text-[#d6d9de]">
                       {row.channels}
                     </td>
-                    <td className="px-4 py-3.5 font-semibold text-[#075a70] dark:text-[#a4ebef]">
+                    <td className="px-4 py-3.5 font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]">
                       {row.status}
                     </td>
-                    <td className="px-4 py-3.5 text-[#2a5566] dark:text-[#b9dae1]">
+                    <td className="px-4 py-3.5 text-[#474d57] dark:text-[#b3b8c0]">
                       {row.permissions}
                     </td>
                   </tr>
@@ -379,14 +379,14 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
             </table>
           </div>
 
-          <p className="ceramic-tray mt-4 rounded-2xl px-4 py-3 text-[13px] leading-relaxed text-[#2a5566] dark:text-[#b9dae1]">
+          <p className="ceramic-tray mt-4 rounded-2xl px-4 py-3 text-[13px] leading-relaxed text-[#474d57] dark:text-[#b3b8c0]">
             {copy.matrix.footprintFootnote}
           </p>
         </section>
 
         {/* Privacy Cross-Link Banner */}
         <section>
-          <div className="flex flex-col items-start justify-between gap-5 rounded-[28px] bg-[#075a70] p-6 text-white sm:flex-row sm:items-center sm:p-8 dark:bg-[#0f6d82]">
+          <div className="flex flex-col items-start justify-between gap-5 rounded-[28px] bg-[#0b6b7d] p-6 text-white sm:flex-row sm:items-center sm:p-8 dark:bg-[#0d6373]">
             <div className="max-w-2xl">
               <h2 className="text-[20px] font-semibold tracking-tight text-white sm:text-[22px]">
                 {copy.privacyBanner.title}
@@ -397,7 +397,7 @@ export function SupportPageView({ locale }: { locale: SiteLocale }) {
             </div>
             <Link
               href={meta.privacyHref}
-              className="inline-flex shrink-0 items-center gap-2 rounded-full bg-[#f4fcfd] px-5 py-2.5 text-[13.5px] font-semibold text-[#063a50] transition hover:bg-white"
+              className="inline-flex shrink-0 items-center gap-2 rounded-full bg-[#ffffff] px-5 py-2.5 text-[13.5px] font-semibold text-[#15181d] transition hover:bg-white"
             >
               <span>{copy.privacyBanner.cta}</span>
               <ArrowRightUpIcon size={14} />

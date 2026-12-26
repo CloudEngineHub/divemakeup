@@ -108,7 +108,7 @@ export function SkillHeroActions({
       <button
         type="button"
         onClick={() => copyText('id', slug)}
-        className="inline-flex h-12 items-center gap-2 rounded-full bg-[#075a70] px-6 text-[14.5px] font-semibold text-white transition hover:bg-[#064b5e] dark:bg-[#157a8c] dark:hover:bg-[#1b8a9e]"
+        className="inline-flex h-12 items-center gap-2 rounded-full bg-[#0b6b7d] px-6 text-[14.5px] font-semibold text-white transition hover:bg-[#085564] dark:bg-[#10788a] dark:hover:bg-[#13889c]"
       >
         {isCopied ? <CopyCheckIcon size={17} /> : <CopyIcon size={17} />}
         <span>{isCopied ? copiedSkillIdLabel : copySkillIdLabel}</span>
@@ -117,7 +117,7 @@ export function SkillHeroActions({
       <a
         href={skillMdHref}
         download={`${slug}-SKILL.md`}
-        className="inline-flex h-12 items-center gap-2 rounded-full border border-[#a9d3da] bg-[#f4fcfd] px-6 text-[14.5px] font-semibold text-[#063a50] transition hover:border-[#075a70]/45 hover:bg-[#fafeff] dark:border-[#24637a] dark:bg-[#17566c] dark:text-[#ffffff] dark:hover:border-[#a4ebef]/60"
+        className="inline-flex h-12 items-center gap-2 rounded-full border border-[#d6d3cb] bg-[#ffffff] px-6 text-[14.5px] font-semibold text-[#15181d] transition hover:border-[#0b6b7d]/45 hover:bg-[#ffffff] dark:border-[#383d45] dark:bg-[#22252a] dark:text-[#ffffff] dark:hover:border-[#6ecfdd]/60"
       >
         <DownloadMinimalisticIcon size={17} />
         <span>{downloadSkillLabel}</span>
@@ -127,7 +127,7 @@ export function SkillHeroActions({
         href={skillMdHref}
         target="_blank"
         rel="noreferrer"
-        className="inline-flex h-12 items-center gap-1 rounded-full px-3 text-[14px] font-semibold text-[#2a5566] transition hover:text-[#075a70] dark:text-[#b9dae1] dark:hover:text-[#a4ebef]"
+        className="inline-flex h-12 items-center gap-1 rounded-full px-3 text-[14px] font-semibold text-[#474d57] transition hover:text-[#0b6b7d] dark:text-[#b3b8c0] dark:hover:text-[#6ecfdd]"
       >
         <span>{viewRawLabel}</span>
         <ArrowRightUpIcon size={14} />
@@ -153,19 +153,19 @@ export function SkillTriggerPromptBox({
   return (
     <div className="ceramic-card mt-5 rounded-[20px] p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[13.5px] font-semibold text-[#075a70] dark:text-[#a4ebef]">
+        <span className="text-[13.5px] font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]">
           {label}
         </span>
         <button
           type="button"
           onClick={() => copyText('prompt', prompt)}
-          className="inline-flex items-center gap-1.5 rounded-full bg-[#eaf7f9] px-3 py-1 text-[13.5px] font-medium text-[#063a50] transition hover:bg-[#dff2f5] dark:bg-[#052f42] dark:text-[#ffffff] dark:hover:bg-[#17566c]"
+          className="inline-flex items-center gap-1.5 rounded-full bg-[#f7f6f3] px-3 py-1 text-[13.5px] font-medium text-[#15181d] transition hover:bg-[#f2f1ed] dark:bg-[#0c0d0f] dark:text-[#ffffff] dark:hover:bg-[#22252a]"
         >
           {isCopied ? <CopyCheckIcon size={14} /> : <CopyIcon size={14} />}
           <span>{isCopied ? copiedPromptLabel : copyPromptLabel}</span>
         </button>
       </div>
-      <p className="mt-2.5 text-[15.5px] leading-[1.6] font-medium text-[#063a50] dark:text-[#ffffff]">
+      <p className="mt-2.5 text-[15.5px] leading-[1.6] font-medium text-[#15181d] dark:text-[#ffffff]">
         “{prompt}”
       </p>
     </div>
@@ -238,16 +238,16 @@ export function SkillWalkthroughAndInstall({
       <section className="mx-auto max-w-[1120px] px-5 py-16 sm:px-6">
         <div className="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl">
-            <h2 className="text-[clamp(1.85rem,3.6vw,2.6rem)] leading-[1.12] font-semibold tracking-[-0.03em] text-[#063a50] dark:text-[#ffffff]">
+            <h2 className="text-[clamp(1.85rem,3.6vw,2.6rem)] leading-[1.12] font-semibold tracking-[-0.03em] text-[#15181d] dark:text-[#ffffff]">
               {labels.walkthroughHeading}
             </h2>
-            <p className="mt-3 text-[15.5px] leading-[1.65] text-[#2a5566] dark:text-[#b9dae1]">
+            <p className="mt-3 text-[15.5px] leading-[1.65] text-[#474d57] dark:text-[#b3b8c0]">
               {labels.walkthroughSubtitle}
             </p>
           </div>
 
           <div className="flex flex-col items-start gap-2 sm:items-end">
-            <span className="text-[13.5px] font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+            <span className="text-[13.5px] font-medium text-[#5d636d] dark:text-[#969ba5]">
               {labels.osHintLabel}
             </span>
             <div
@@ -265,8 +265,8 @@ export function SkillWalkthroughAndInstall({
                     aria-pressed={active}
                     className={`rounded-full px-4 py-1.5 text-[14px] font-semibold transition ${
                       active
-                        ? 'bg-[#075a70] text-white shadow-xs dark:bg-[#157a8c]'
-                        : 'text-[#2a5566] hover:text-[#063a50] dark:text-[#b9dae1] dark:hover:text-[#ffffff]'
+                        ? 'bg-[#0b6b7d] text-white shadow-xs dark:bg-[#10788a]'
+                        : 'text-[#474d57] hover:text-[#15181d] dark:text-[#b3b8c0] dark:hover:text-[#ffffff]'
                     }`}
                   >
                     {OS_LABELS[code] ?? code}
@@ -287,51 +287,51 @@ export function SkillWalkthroughAndInstall({
             return (
               <li
                 key={step.id}
-                className="ceramic-card rounded-[24px] p-6 transition hover:border-[#075a70]/35 sm:p-7 dark:hover:border-[#a4ebef]/45"
+                className="ceramic-card rounded-[24px] p-6 transition hover:border-[#0b6b7d]/35 sm:p-7 dark:hover:border-[#6ecfdd]/45"
               >
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex items-start gap-4">
                     <span
                       aria-label={stepAria}
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#075a70] text-[15px] font-semibold text-white tabular-nums dark:bg-[#157a8c]"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0b6b7d] text-[15px] font-semibold text-white tabular-nums dark:bg-[#10788a]"
                     >
                       {stepNum}
                     </span>
                     <div>
-                      <h3 className="text-[19px] leading-[1.3] font-semibold tracking-[-0.015em] text-[#063a50] dark:text-[#ffffff]">
+                      <h3 className="text-[19px] leading-[1.3] font-semibold tracking-[-0.015em] text-[#15181d] dark:text-[#ffffff]">
                         {step.title}
                       </h3>
                     </div>
                   </div>
 
-                  <span className="inline-flex shrink-0 items-center rounded-full bg-[#d3eff2] px-3.5 py-1 text-[13.5px] font-medium text-[#075a70] dark:bg-[#17566c] dark:text-[#a4ebef]">
+                  <span className="inline-flex shrink-0 items-center rounded-full bg-[#e4f1f3] px-3.5 py-1 text-[13.5px] font-medium text-[#0b6b7d] dark:bg-[#22252a] dark:text-[#6ecfdd]">
                     {labels.cueKindLabels[step.cueKind]}
                   </span>
                 </div>
 
-                <p className="mt-4 text-[15.5px] leading-[1.7] text-[#2a5566] sm:pl-13 dark:text-[#b9dae1]">
+                <p className="mt-4 text-[15.5px] leading-[1.7] text-[#474d57] sm:pl-13 dark:text-[#b3b8c0]">
                   {step.instruction}
                 </p>
 
                 {shortcut && (
-                  <div className="mt-4 flex flex-wrap items-center gap-2 text-[14px] text-[#2a5566] sm:pl-13 dark:text-[#b9dae1]">
-                    <span className="font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                  <div className="mt-4 flex flex-wrap items-center gap-2 text-[14px] text-[#474d57] sm:pl-13 dark:text-[#b3b8c0]">
+                    <span className="font-medium text-[#5d636d] dark:text-[#969ba5]">
                       {labels.shortcutLabel}:
                     </span>
-                    <kbd className="rounded-lg border border-[#bddfe4] bg-[#eaf7f9] px-2.5 py-1 font-mono text-[13.5px] font-semibold text-[#063a50] dark:border-[#1c5469] dark:bg-[#052f42] dark:text-[#ffffff]">
+                    <kbd className="rounded-lg border border-[#e5e3dd] bg-[#f7f6f3] px-2.5 py-1 font-mono text-[13.5px] font-semibold text-[#15181d] dark:border-[#2c3037] dark:bg-[#0c0d0f] dark:text-[#ffffff]">
                       {shortcut}
                     </kbd>
                   </div>
                 )}
 
-                <div className="mt-5 grid gap-3 border-t border-[#bddfe4]/80 pt-4 text-[14px] leading-[1.6] text-[#2a5566] sm:grid-cols-2 sm:pl-13 dark:border-[#1c5469] dark:text-[#b9dae1]">
+                <div className="mt-5 grid gap-3 border-t border-[#e5e3dd]/80 pt-4 text-[14px] leading-[1.6] text-[#474d57] sm:grid-cols-2 sm:pl-13 dark:border-[#2c3037] dark:text-[#b3b8c0]">
                   <div className="flex items-start gap-2">
                     <EyeScanIcon
                       size={16}
-                      className="mt-0.5 shrink-0 text-[#075a70] dark:text-[#a4ebef]"
+                      className="mt-0.5 shrink-0 text-[#0b6b7d] dark:text-[#6ecfdd]"
                     />
                     <span>
-                      <strong className="font-semibold text-[#063a50] dark:text-[#ffffff]">
+                      <strong className="font-semibold text-[#15181d] dark:text-[#ffffff]">
                         {labels.visualCueLabel}:{' '}
                       </strong>
                       {step.cueLabel}
@@ -343,7 +343,7 @@ export function SkillWalkthroughAndInstall({
                       className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400"
                     />
                     <span>
-                      <strong className="font-semibold text-[#063a50] dark:text-[#ffffff]">
+                      <strong className="font-semibold text-[#15181d] dark:text-[#ffffff]">
                         {labels.verifyLabel}:{' '}
                       </strong>
                       {step.verifyHint}
@@ -361,13 +361,13 @@ export function SkillWalkthroughAndInstall({
         <div className="ceramic-tray mx-auto max-w-[1120px] rounded-[36px] p-7 sm:p-11">
           <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
             <div>
-              <h2 className="text-[clamp(1.85rem,3.6vw,2.55rem)] leading-[1.12] font-semibold tracking-[-0.03em] text-[#063a50] dark:text-[#ffffff]">
+              <h2 className="text-[clamp(1.85rem,3.6vw,2.55rem)] leading-[1.12] font-semibold tracking-[-0.03em] text-[#15181d] dark:text-[#ffffff]">
                 {labels.installHeading}
               </h2>
             </div>
 
             <div
-              className="inline-flex w-fit max-w-full flex-wrap rounded-full border border-[#bddfe4] bg-[#f4fcfd] p-1 dark:border-[#1c5469] dark:bg-[#0b4a61]"
+              className="inline-flex w-fit max-w-full flex-wrap rounded-full border border-[#e5e3dd] bg-[#ffffff] p-1 dark:border-[#2c3037] dark:bg-[#191b1f]"
               role="tablist"
               aria-label={labels.installHeading}
             >
@@ -378,8 +378,8 @@ export function SkillWalkthroughAndInstall({
                 onClick={() => setInstallTab('app')}
                 className={`rounded-full px-5 py-2 text-[14px] font-semibold transition ${
                   installTab === 'app'
-                    ? 'bg-[#063a50] text-[#f4fcfd] dark:bg-[#ffffff] dark:text-[#063a50]'
-                    : 'text-[#2a5566] hover:text-[#063a50] dark:text-[#b9dae1] dark:hover:text-[#ffffff]'
+                    ? 'bg-[#15181d] text-[#ffffff] dark:bg-[#ffffff] dark:text-[#101113]'
+                    : 'text-[#474d57] hover:text-[#15181d] dark:text-[#b3b8c0] dark:hover:text-[#ffffff]'
                 }`}
               >
                 {labels.installTabApp}
@@ -391,8 +391,8 @@ export function SkillWalkthroughAndInstall({
                 onClick={() => setInstallTab('manual')}
                 className={`rounded-full px-5 py-2 text-[14px] font-semibold transition ${
                   installTab === 'manual'
-                    ? 'bg-[#063a50] text-[#f4fcfd] dark:bg-[#ffffff] dark:text-[#063a50]'
-                    : 'text-[#2a5566] hover:text-[#063a50] dark:text-[#b9dae1] dark:hover:text-[#ffffff]'
+                    ? 'bg-[#15181d] text-[#ffffff] dark:bg-[#ffffff] dark:text-[#101113]'
+                    : 'text-[#474d57] hover:text-[#15181d] dark:text-[#b3b8c0] dark:hover:text-[#ffffff]'
                 }`}
               >
                 {labels.installTabManual}
@@ -426,15 +426,15 @@ export function SkillWalkthroughAndInstall({
                     <span
                       className={`flex h-8 w-8 items-center justify-center rounded-full text-[14px] font-semibold tabular-nums ${
                         idx === 0
-                          ? 'bg-[#075a70] text-white dark:bg-[#157a8c]'
+                          ? 'bg-[#0b6b7d] text-white dark:bg-[#10788a]'
                           : idx === 1
-                            ? 'bg-[#063a50] text-[#f4fcfd] dark:bg-[#ffffff] dark:text-[#063a50]'
+                            ? 'bg-[#15181d] text-[#ffffff] dark:bg-[#ffffff] dark:text-[#101113]'
                             : 'bg-emerald-600 text-white dark:bg-emerald-500'
                       }`}
                     >
                       {idx + 1}
                     </span>
-                    <p className="mt-4 text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
+                    <p className="mt-4 text-[15px] leading-[1.7] text-[#474d57] dark:text-[#b3b8c0]">
                       {text}
                     </p>
                   </div>
@@ -444,7 +444,7 @@ export function SkillWalkthroughAndInstall({
           ) : (
             <div className="ceramic-card mt-7 rounded-[24px] p-6 sm:p-7">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                <p className="max-w-2xl text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
+                <p className="max-w-2xl text-[15px] leading-[1.7] text-[#474d57] dark:text-[#b3b8c0]">
                   {labels.manualInstallIntro}
                 </p>
                 <div className="ceramic-tray inline-flex w-fit shrink-0 rounded-full p-1">
@@ -458,8 +458,8 @@ export function SkillWalkthroughAndInstall({
                         aria-pressed={active}
                         className={`rounded-full px-3.5 py-1.5 text-[13.5px] font-semibold transition ${
                           active
-                            ? 'bg-[#075a70] text-white shadow-xs dark:bg-[#157a8c]'
-                            : 'text-[#2a5566] hover:text-[#063a50] dark:text-[#b9dae1] dark:hover:text-[#ffffff]'
+                            ? 'bg-[#0b6b7d] text-white shadow-xs dark:bg-[#10788a]'
+                            : 'text-[#474d57] hover:text-[#15181d] dark:text-[#b3b8c0] dark:hover:text-[#ffffff]'
                         }`}
                       >
                         {OS_LABELS[code] ?? code}
@@ -471,17 +471,17 @@ export function SkillWalkthroughAndInstall({
 
               <div className="mt-6 space-y-4">
                 <div>
-                  <span className="text-[14px] font-semibold text-[#063a50] dark:text-[#ffffff]">
+                  <span className="text-[14px] font-semibold text-[#15181d] dark:text-[#ffffff]">
                     {labels.manualInstallPathLabel} ({OS_LABELS[selectedOs] ?? selectedOs})
                   </span>
-                  <div className="mt-2 flex flex-col gap-3 rounded-2xl border border-[#bddfe4] bg-[#eaf7f9] p-4 sm:flex-row sm:items-center sm:justify-between dark:border-[#1c5469] dark:bg-[#052f42]">
-                    <code className="overflow-x-auto font-mono text-[13.5px] break-all text-[#063a50] dark:text-[#ffffff]">
+                  <div className="mt-2 flex flex-col gap-3 rounded-2xl border border-[#e5e3dd] bg-[#f7f6f3] p-4 sm:flex-row sm:items-center sm:justify-between dark:border-[#2c3037] dark:bg-[#0c0d0f]">
+                    <code className="overflow-x-auto font-mono text-[13.5px] break-all text-[#15181d] dark:text-[#ffffff]">
                       {manualDir}
                     </code>
                     <button
                       type="button"
                       onClick={() => copyText('dir', manualDir)}
-                      className="inline-flex w-fit shrink-0 items-center gap-1.5 rounded-full border border-[#a9d3da] bg-[#f4fcfd] px-4 py-1.5 text-[13.5px] font-semibold text-[#063a50] transition hover:border-[#075a70]/45 hover:bg-[#fafeff] dark:border-[#24637a] dark:bg-[#17566c] dark:text-[#ffffff] dark:hover:border-[#a4ebef]/60"
+                      className="inline-flex w-fit shrink-0 items-center gap-1.5 rounded-full border border-[#d6d3cb] bg-[#ffffff] px-4 py-1.5 text-[13.5px] font-semibold text-[#15181d] transition hover:border-[#0b6b7d]/45 hover:bg-[#ffffff] dark:border-[#383d45] dark:bg-[#22252a] dark:text-[#ffffff] dark:hover:border-[#6ecfdd]/60"
                     >
                       {copiedKey === 'dir' ? (
                         <CopyCheckIcon size={15} />
@@ -499,13 +499,13 @@ export function SkillWalkthroughAndInstall({
 
                 <div>
                   <div className="flex items-center justify-between gap-3">
-                    <span className="text-[14px] font-semibold text-[#063a50] dark:text-[#ffffff]">
+                    <span className="text-[14px] font-semibold text-[#15181d] dark:text-[#ffffff]">
                       {selectedOs === 'windows' ? 'PowerShell' : 'Shell'}
                     </span>
                     <button
                       type="button"
                       onClick={() => copyText('cmd', manualCmd)}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-[#063a50] px-4 py-1.5 text-[13.5px] font-semibold text-[#f4fcfd] transition hover:bg-[#262d3c] dark:bg-[#ffffff] dark:text-[#063a50] dark:hover:bg-white"
+                      className="inline-flex items-center gap-1.5 rounded-full bg-[#15181d] px-4 py-1.5 text-[13.5px] font-semibold text-[#ffffff] transition hover:bg-[#262d3c] dark:bg-[#ffffff] dark:text-[#101113] dark:hover:bg-white"
                     >
                       {copiedKey === 'cmd' ? (
                         <CopyCheckIcon size={15} />
@@ -519,7 +519,7 @@ export function SkillWalkthroughAndInstall({
                       </span>
                     </button>
                   </div>
-                  <pre className="mt-2 overflow-x-auto rounded-2xl border border-[#262d3c] bg-[#063a50] p-4 font-mono text-[13.5px] leading-[1.6] text-[#f2f4f8] dark:bg-[#0d1017]">
+                  <pre className="mt-2 overflow-x-auto rounded-2xl border border-[#262d3c] bg-[#15181d] p-4 font-mono text-[13.5px] leading-[1.6] text-[#f2f4f8] dark:bg-[#0d1017]">
                     <code>{manualCmd}</code>
                   </pre>
                 </div>
@@ -532,13 +532,13 @@ export function SkillWalkthroughAndInstall({
               href={latestReleaseUrl}
               target="_blank"
               rel="noreferrer"
-              className="rounded-full bg-[#075a70] px-7 py-3 text-[14.5px] font-semibold text-white transition hover:bg-[#064b5e] dark:bg-[#157a8c] dark:hover:bg-[#1b8a9e]"
+              className="rounded-full bg-[#0b6b7d] px-7 py-3 text-[14.5px] font-semibold text-white transition hover:bg-[#085564] dark:bg-[#10788a] dark:hover:bg-[#13889c]"
             >
               {getAppLabel}
             </a>
             <Link
               href={docsHref}
-              className="rounded-full border border-[#a9d3da] bg-[#f4fcfd] px-7 py-3 text-[14.5px] font-semibold text-[#063a50] transition hover:border-[#075a70]/45 hover:bg-[#fafeff] dark:border-[#24637a] dark:bg-[#17566c] dark:text-[#ffffff] dark:hover:border-[#a4ebef]/60"
+              className="rounded-full border border-[#d6d3cb] bg-[#ffffff] px-7 py-3 text-[14.5px] font-semibold text-[#15181d] transition hover:border-[#0b6b7d]/45 hover:bg-[#ffffff] dark:border-[#383d45] dark:bg-[#22252a] dark:text-[#ffffff] dark:hover:border-[#6ecfdd]/60"
             >
               {docsLabel}
             </Link>
@@ -596,19 +596,19 @@ export function SkillAuditAccordion({
   };
 
   return (
-    <div className="mt-8 divide-y divide-[#bddfe4] border-y border-[#bddfe4] dark:divide-[#1c5469] dark:border-[#1c5469]">
+    <div className="mt-8 divide-y divide-[#e5e3dd] border-y border-[#e5e3dd] dark:divide-[#2c3037] dark:border-[#2c3037]">
       {/* Expandable 1: Cryptographic Verification & Manifest */}
       <div className="py-5">
         <button
           type="button"
           onClick={() => toggle(0)}
           aria-expanded={openIdx === 0}
-          className="flex w-full items-center justify-between gap-4 py-1 text-left text-[16px] font-semibold text-[#063a50] dark:text-[#ffffff]"
+          className="flex w-full items-center justify-between gap-4 py-1 text-left text-[16px] font-semibold text-[#15181d] dark:text-[#ffffff]"
         >
           <span>{labels.auditAccordionTitle}</span>
           <AltArrowDownIcon
             size={18}
-            className={`shrink-0 text-[#3f6a78] transition-transform dark:text-[#9cc3cc] ${
+            className={`shrink-0 text-[#5d636d] transition-transform dark:text-[#969ba5] ${
               openIdx === 0 ? 'rotate-180' : ''
             }`}
           />
@@ -616,61 +616,61 @@ export function SkillAuditAccordion({
 
         {openIdx === 0 && (
           <div className="mt-4 space-y-4">
-            <dl className="ceramic-card divide-y divide-[#bddfe4]/70 rounded-2xl px-5 py-1 text-[14px] dark:divide-[#1c5469]">
+            <dl className="ceramic-card divide-y divide-[#e5e3dd]/70 rounded-2xl px-5 py-1 text-[14px] dark:divide-[#2c3037]">
               <div className="flex flex-col gap-1 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-                <dt className="shrink-0 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                <dt className="shrink-0 font-medium text-[#5d636d] dark:text-[#969ba5]">
                   {labels.licenseLabel}
                 </dt>
-                <dd className="font-mono text-[13.5px] font-medium text-[#063a50] dark:text-[#ffffff]">
+                <dd className="font-mono text-[13.5px] font-medium text-[#15181d] dark:text-[#ffffff]">
                   {license}
                 </dd>
               </div>
               <div className="flex flex-col gap-1 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-                <dt className="shrink-0 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                <dt className="shrink-0 font-medium text-[#5d636d] dark:text-[#969ba5]">
                   {labels.executionModeLabel}
                 </dt>
-                <dd className="font-medium text-[#063a50] dark:text-[#ffffff]">
+                <dd className="font-medium text-[#15181d] dark:text-[#ffffff]">
                   {labels.readOnlyValue}
                 </dd>
               </div>
               <div className="flex flex-col gap-1 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-                <dt className="shrink-0 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                <dt className="shrink-0 font-medium text-[#5d636d] dark:text-[#969ba5]">
                   {labels.riskCeilingLabel}
                 </dt>
-                <dd className="font-mono text-[13.5px] font-medium text-[#063a50] dark:text-[#ffffff]">
+                <dd className="font-mono text-[13.5px] font-medium text-[#15181d] dark:text-[#ffffff]">
                   {riskCeiling}
                 </dd>
               </div>
               <div className="flex flex-col gap-1 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-                <dt className="shrink-0 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                <dt className="shrink-0 font-medium text-[#5d636d] dark:text-[#969ba5]">
                   {labels.keyIdLabel}
                 </dt>
-                <dd className="font-mono text-[13.5px] font-medium text-[#063a50] dark:text-[#ffffff]">
+                <dd className="font-mono text-[13.5px] font-medium text-[#15181d] dark:text-[#ffffff]">
                   {keyId}
                 </dd>
               </div>
               <div className="flex flex-col gap-1 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-                <dt className="shrink-0 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                <dt className="shrink-0 font-medium text-[#5d636d] dark:text-[#969ba5]">
                   {labels.seqLabel}
                 </dt>
-                <dd className="font-mono text-[13.5px] font-medium text-[#063a50] tabular-nums dark:text-[#ffffff]">
+                <dd className="font-mono text-[13.5px] font-medium text-[#15181d] tabular-nums dark:text-[#ffffff]">
                   #{releaseSeq}
                 </dd>
               </div>
               <div className="flex flex-col gap-1 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-                <dt className="shrink-0 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                <dt className="shrink-0 font-medium text-[#5d636d] dark:text-[#969ba5]">
                   manifest {labels.sha256Label}
                 </dt>
-                <dd className="font-mono text-[13.5px] font-medium break-all text-[#075a70] sm:text-right dark:text-[#a4ebef]">
+                <dd className="font-mono text-[13.5px] font-medium break-all text-[#0b6b7d] sm:text-right dark:text-[#6ecfdd]">
                   {manifestSha256}
                 </dd>
               </div>
               {skillSha256 && (
                 <div className="flex flex-col gap-1 py-3 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
-                  <dt className="shrink-0 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
+                  <dt className="shrink-0 font-medium text-[#5d636d] dark:text-[#969ba5]">
                     SKILL.md {labels.sha256Label}
                   </dt>
-                  <dd className="font-mono text-[13.5px] font-medium break-all text-[#075a70] sm:text-right dark:text-[#a4ebef]">
+                  <dd className="font-mono text-[13.5px] font-medium break-all text-[#0b6b7d] sm:text-right dark:text-[#6ecfdd]">
                     {skillSha256}
                   </dd>
                 </div>
@@ -682,7 +682,7 @@ export function SkillAuditAccordion({
                 href={manifestHref}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 font-semibold text-[#063a50] transition hover:text-[#075a70] dark:text-[#ffffff] dark:hover:text-[#a4ebef]"
+                className="inline-flex items-center gap-1 font-semibold text-[#15181d] transition hover:text-[#0b6b7d] dark:text-[#ffffff] dark:hover:text-[#6ecfdd]"
               >
                 <span>{labels.manifestLinkLabel}</span>
                 <ArrowRightUpIcon size={14} />
@@ -691,7 +691,7 @@ export function SkillAuditAccordion({
                 href="/skills/v1/release.json"
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 font-mono text-[13.5px] font-medium text-[#2a5566] transition hover:text-[#075a70] dark:text-[#b9dae1] dark:hover:text-[#a4ebef]"
+                className="inline-flex items-center gap-1 font-mono text-[13.5px] font-medium text-[#474d57] transition hover:text-[#0b6b7d] dark:text-[#b3b8c0] dark:hover:text-[#6ecfdd]"
               >
                 <span>release.json</span>
                 <ArrowRightUpIcon size={14} />
@@ -707,12 +707,12 @@ export function SkillAuditAccordion({
           type="button"
           onClick={() => toggle(1)}
           aria-expanded={openIdx === 1}
-          className="flex w-full items-center justify-between gap-4 py-1 text-left text-[16px] font-semibold text-[#063a50] dark:text-[#ffffff]"
+          className="flex w-full items-center justify-between gap-4 py-1 text-left text-[16px] font-semibold text-[#15181d] dark:text-[#ffffff]"
         >
           <span>{labels.rawSourceAccordionTitle}</span>
           <AltArrowDownIcon
             size={18}
-            className={`shrink-0 text-[#3f6a78] transition-transform dark:text-[#9cc3cc] ${
+            className={`shrink-0 text-[#5d636d] transition-transform dark:text-[#969ba5] ${
               openIdx === 1 ? 'rotate-180' : ''
             }`}
           />
@@ -725,7 +725,7 @@ export function SkillAuditAccordion({
                 href={skillMdHref}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 text-[14px] font-semibold text-[#075a70] hover:underline dark:text-[#a4ebef]"
+                className="inline-flex items-center gap-1 text-[14px] font-semibold text-[#0b6b7d] hover:underline dark:text-[#6ecfdd]"
               >
                 <span>{labels.viewRawLabel}</span>
                 <ArrowRightUpIcon size={14} />
@@ -734,7 +734,7 @@ export function SkillAuditAccordion({
               <button
                 type="button"
                 onClick={() => copyText('source', rawMarkdown)}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#063a50] px-4 py-1.5 text-[13.5px] font-semibold text-[#f4fcfd] transition hover:bg-[#262d3c] dark:bg-[#ffffff] dark:text-[#063a50] dark:hover:bg-white"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#15181d] px-4 py-1.5 text-[13.5px] font-semibold text-[#ffffff] transition hover:bg-[#262d3c] dark:bg-[#ffffff] dark:text-[#101113] dark:hover:bg-white"
               >
                 {copiedKey === 'source' ? (
                   <CopyCheckIcon size={15} />
@@ -747,7 +747,7 @@ export function SkillAuditAccordion({
               </button>
             </div>
 
-            <pre className="max-h-[460px] overflow-auto rounded-2xl border border-[#262d3c] bg-[#063a50] p-5 font-mono text-[13.5px] leading-[1.6] text-[#f2f4f8] dark:bg-[#0d1017]">
+            <pre className="max-h-[460px] overflow-auto rounded-2xl border border-[#262d3c] bg-[#15181d] p-5 font-mono text-[13.5px] leading-[1.6] text-[#f2f4f8] dark:bg-[#0d1017]">
               <code>{rawMarkdown}</code>
             </pre>
           </div>
