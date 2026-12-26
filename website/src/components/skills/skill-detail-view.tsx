@@ -119,15 +119,15 @@ export function SkillDetailView({
       />
 
       {/* Breadcrumb + Sculpted Ceramic Detail Hero */}
-      <section className="ceramic-hero-surface border-b border-[#d5d1c8] px-5 pt-10 pb-12 sm:px-6 sm:pt-14 sm:pb-14 dark:border-[#262d3c]">
+      <section className="ceramic-hero-surface border-b border-[#bddfe4] px-5 pt-10 pb-12 sm:px-6 sm:pt-14 sm:pb-14 dark:border-[#1c5469]">
         <div className="mx-auto max-w-[1120px]">
           <nav
             aria-label="Breadcrumb"
-            className="flex flex-wrap items-center gap-2 text-[14px] text-[#687080] dark:text-[#848ea3]"
+            className="flex flex-wrap items-center gap-2 text-[14px] text-[#3f6a78] dark:text-[#9cc3cc]"
           >
             <Link
               href={meta.href}
-              className="transition hover:text-[#141821] dark:hover:text-[#f2f4f8]"
+              className="transition hover:text-[#063a50] dark:hover:text-[#ffffff]"
             >
               {detailCopy.homeLabel}
             </Link>
@@ -136,19 +136,19 @@ export function SkillDetailView({
             </span>
             <Link
               href={meta.skillsHref}
-              className="transition hover:text-[#141821] dark:hover:text-[#f2f4f8]"
+              className="transition hover:text-[#063a50] dark:hover:text-[#ffffff]"
             >
               {detailCopy.skillsLabel}
             </Link>
             <span aria-hidden="true" className="text-[#c5c0b6] dark:text-[#3a4354]">
               /
             </span>
-            <span className="font-medium text-[#141821] dark:text-[#f2f4f8]">{detail.title}</span>
+            <span className="font-medium text-[#063a50] dark:text-[#ffffff]">{detail.title}</span>
           </nav>
 
           {/* Eyebrow metadata */}
-          <div className="mt-8 flex flex-wrap items-center gap-x-3 gap-y-2 text-[14px] font-medium text-[#4e5666] dark:text-[#9ba4b5]">
-            <span className="font-semibold text-[#1b5cff] dark:text-[#7aa8ff]">
+          <div className="mt-8 flex flex-wrap items-center gap-x-3 gap-y-2 text-[14px] font-medium text-[#2a5566] dark:text-[#b9dae1]">
+            <span className="font-semibold text-[#075a70] dark:text-[#a4ebef]">
               {detail.appLabel}
             </span>
             <span aria-hidden="true" className="text-[#c5c0b6] dark:text-[#3a4354]">
@@ -160,7 +160,7 @@ export function SkillDetailView({
                 className={`h-2 w-2 rounded-full ${
                   isStarter
                     ? 'bg-emerald-500 dark:bg-emerald-400'
-                    : 'bg-[#1b5cff] dark:bg-[#5b8eff]'
+                    : 'bg-[#075a70] dark:bg-[#a4ebef]'
                 }`}
               />
               <span>{sourceBadge}</span>
@@ -175,11 +175,11 @@ export function SkillDetailView({
             <span className="tabular-nums">v{detail.version}</span>
           </div>
 
-          <h1 className="mt-4 max-w-4xl text-[clamp(2.1rem,4.6vw,3.35rem)] leading-[1.08] font-semibold tracking-[-0.035em] text-[#141821] dark:text-[#f2f4f8]">
+          <h1 className="mt-4 max-w-4xl text-[clamp(2.1rem,4.6vw,3.35rem)] leading-[1.08] font-semibold tracking-[-0.035em] text-[#063a50] dark:text-[#ffffff]">
             {detail.title}
           </h1>
 
-          <p className="mt-5 max-w-3xl text-[17px] leading-[1.7] text-[#4e5666] dark:text-[#9ba4b5]">
+          <p className="mt-5 max-w-3xl text-[17px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
             {detail.summary}
           </p>
 
@@ -194,7 +194,7 @@ export function SkillDetailView({
             />
           </div>
 
-          <p className="mt-5 max-w-3xl text-[14px] leading-[1.65] text-[#687080] dark:text-[#848ea3]">
+          <p className="mt-5 max-w-3xl text-[14px] leading-[1.65] text-[#3f6a78] dark:text-[#9cc3cc]">
             {detailCopy.englishPayloadNote}
           </p>
         </div>
@@ -205,10 +205,10 @@ export function SkillDetailView({
         <div className="ceramic-tray grid gap-8 rounded-[28px] p-7 sm:p-8 lg:grid-cols-2 lg:gap-10">
           {/* Left: When to use + Trigger Quote + Compatibility */}
           <div>
-            <h2 className="text-[20px] font-semibold tracking-[-0.02em] text-[#141821] dark:text-[#f2f4f8]">
+            <h2 className="text-[20px] font-semibold tracking-[-0.02em] text-[#063a50] dark:text-[#ffffff]">
               {detailCopy.whenToUseHeading}
             </h2>
-            <p className="mt-3 text-[15px] leading-[1.7] text-[#4e5666] dark:text-[#9ba4b5]">
+            <p className="mt-3 text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
               {detail.whenToUse}
             </p>
 
@@ -221,8 +221,8 @@ export function SkillDetailView({
               />
             )}
 
-            <p className="mt-5 text-[14px] leading-[1.65] text-[#4e5666] dark:text-[#9ba4b5]">
-              <strong className="font-semibold text-[#141821] dark:text-[#f2f4f8]">
+            <p className="mt-5 text-[14px] leading-[1.65] text-[#2a5566] dark:text-[#b9dae1]">
+              <strong className="font-semibold text-[#063a50] dark:text-[#ffffff]">
                 {detailCopy.compatibilityLabel}:{' '}
               </strong>
               {detail.compatibility}
@@ -232,14 +232,14 @@ export function SkillDetailView({
           {/* Right: Prerequisites + Configurable Parameters */}
           <div className="space-y-7">
             <div>
-              <h2 className="text-[20px] font-semibold tracking-[-0.02em] text-[#141821] dark:text-[#f2f4f8]">
+              <h2 className="text-[20px] font-semibold tracking-[-0.02em] text-[#063a50] dark:text-[#ffffff]">
                 {detailCopy.prerequisitesHeading}
               </h2>
               <ul className="mt-4 space-y-3">
                 {detail.prerequisites.map((item, idx) => (
                   <li
                     key={idx}
-                    className="flex items-start gap-2.5 text-[15px] leading-[1.65] text-[#4e5666] dark:text-[#9ba4b5]"
+                    className="flex items-start gap-2.5 text-[15px] leading-[1.65] text-[#2a5566] dark:text-[#b9dae1]"
                   >
                     <CheckCircleIcon
                       size={18}
@@ -252,8 +252,8 @@ export function SkillDetailView({
             </div>
 
             {detail.parameters.length > 0 && (
-              <div className="border-t border-[#d5d1c8] pt-6 dark:border-[#262d3c]">
-                <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[#141821] dark:text-[#f2f4f8]">
+              <div className="border-t border-[#bddfe4] pt-6 dark:border-[#1c5469]">
+                <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[#063a50] dark:text-[#ffffff]">
                   {detailCopy.parametersHeading}
                 </h2>
                 <div className="mt-4 space-y-3">
@@ -263,32 +263,32 @@ export function SkillDetailView({
                       className="ceramic-card rounded-[20px] p-4"
                     >
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <code className="font-mono text-[14.5px] font-semibold text-[#141821] dark:text-[#f2f4f8]">
+                        <code className="font-mono text-[14.5px] font-semibold text-[#063a50] dark:text-[#ffffff]">
                           {param.name}
                         </code>
                         {param.defaultValue && (
-                          <span className="text-[14px] text-[#687080] dark:text-[#848ea3]">
+                          <span className="text-[14px] text-[#3f6a78] dark:text-[#9cc3cc]">
                             {detailCopy.defaultValueLabel}:{' '}
-                            <strong className="font-mono font-semibold text-[#1b5cff] dark:text-[#7aa8ff]">
+                            <strong className="font-mono font-semibold text-[#075a70] dark:text-[#a4ebef]">
                               {param.defaultValue}
                             </strong>
                           </span>
                         )}
                       </div>
                       {param.description && (
-                        <p className="mt-1.5 text-[14.5px] leading-[1.6] text-[#4e5666] dark:text-[#9ba4b5]">
+                        <p className="mt-1.5 text-[14.5px] leading-[1.6] text-[#2a5566] dark:text-[#b9dae1]">
                           {param.description}
                         </p>
                       )}
                       {param.allowedValues.length > 0 && (
                         <div className="mt-3 flex flex-wrap items-center gap-2 text-[14px]">
-                          <span className="text-[#687080] dark:text-[#848ea3]">
+                          <span className="text-[#3f6a78] dark:text-[#9cc3cc]">
                             {detailCopy.allowedValuesLabel}:
                           </span>
                           {param.allowedValues.map((val) => (
                             <span
                               key={val}
-                              className="rounded-full bg-[#efede7] px-3 py-0.5 font-mono text-[13.5px] font-medium text-[#141821] dark:bg-[#151923] dark:text-[#f2f4f8]"
+                              className="rounded-full bg-[#eaf7f9] px-3 py-0.5 font-mono text-[13.5px] font-medium text-[#063a50] dark:bg-[#052f42] dark:text-[#ffffff]"
                             >
                               {val}
                             </span>
@@ -341,7 +341,7 @@ export function SkillDetailView({
       {/* Safety & Source Audit Accordion */}
       <section className="px-5 py-16 sm:px-6">
         <div className="mx-auto max-w-[860px]">
-          <h2 className="text-[clamp(1.75rem,3.4vw,2.4rem)] font-semibold tracking-[-0.03em] text-[#141821] dark:text-[#f2f4f8]">
+          <h2 className="text-[clamp(1.75rem,3.4vw,2.4rem)] font-semibold tracking-[-0.03em] text-[#063a50] dark:text-[#ffffff]">
             {detailCopy.safetyHeading}
           </h2>
 
@@ -349,11 +349,11 @@ export function SkillDetailView({
             {detailCopy.safetyBullets.map((bullet, idx) => (
               <li
                 key={idx}
-                className="flex items-start gap-3 text-[15px] leading-[1.7] text-[#4e5666] dark:text-[#9ba4b5]"
+                className="flex items-start gap-3 text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]"
               >
                 <ShieldCheckIcon
                   size={19}
-                  className="mt-0.5 shrink-0 text-[#1b5cff] dark:text-[#7aa8ff]"
+                  className="mt-0.5 shrink-0 text-[#075a70] dark:text-[#a4ebef]"
                 />
                 <span>{bullet}</span>
               </li>
@@ -392,12 +392,12 @@ export function SkillDetailView({
       {/* Related Skills Grid */}
       <section className="mx-auto max-w-[1120px] px-5 pt-4 pb-20 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <h2 className="text-[clamp(1.65rem,3.2vw,2.2rem)] font-semibold tracking-[-0.03em] text-[#141821] dark:text-[#f2f4f8]">
+          <h2 className="text-[clamp(1.65rem,3.2vw,2.2rem)] font-semibold tracking-[-0.03em] text-[#063a50] dark:text-[#ffffff]">
             {detailCopy.relatedHeading}
           </h2>
           <Link
             href={meta.skillsHref}
-            className="inline-flex items-center gap-1.5 text-[14.5px] font-semibold text-[#1b5cff] transition hover:underline dark:text-[#7aa8ff]"
+            className="inline-flex items-center gap-1.5 text-[14.5px] font-semibold text-[#075a70] transition hover:underline dark:text-[#a4ebef]"
           >
             <ArrowLeftIcon size={15} />
             <span>{detailCopy.browseAllLabel}</span>
@@ -411,39 +411,39 @@ export function SkillDetailView({
               <Link
                 key={item.name}
                 href={item.detailHref}
-                className="ceramic-card group flex flex-col justify-between rounded-[24px] p-6 transition duration-200 hover:border-[#1b5cff]/45 hover:bg-[#fcfbf9] hover:shadow-[0_20px_50px_-28px_rgba(27,92,255,0.22)] dark:hover:border-[#5b8eff]/60 dark:hover:bg-[#222836]"
+                className="ceramic-card group flex flex-col justify-between rounded-[24px] p-6 transition duration-200 hover:border-[#075a70]/45 hover:bg-[#fafeff] hover:shadow-[0_20px_50px_-28px_rgba(7,90,112,0.22)] dark:hover:border-[#a4ebef]/60 dark:hover:bg-[#17566c]"
               >
                 <div>
                   <div className="flex flex-wrap items-baseline justify-between gap-2 text-[13.5px]">
-                    <span className="font-semibold text-[#1b5cff] dark:text-[#7aa8ff]">
+                    <span className="font-semibold text-[#075a70] dark:text-[#a4ebef]">
                       {item.appLabel}
                     </span>
-                    <span className="font-medium text-[#687080] dark:text-[#848ea3]">
+                    <span className="font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
                       {formatOsText(item.os)}
                     </span>
                   </div>
-                  <h3 className="mt-3 text-[18.5px] leading-[1.3] font-semibold tracking-[-0.02em] text-[#141821] transition group-hover:text-[#1b5cff] dark:text-[#f2f4f8] dark:group-hover:text-[#7aa8ff]">
+                  <h3 className="mt-3 text-[18.5px] leading-[1.3] font-semibold tracking-[-0.02em] text-[#063a50] transition group-hover:text-[#075a70] dark:text-[#ffffff] dark:group-hover:text-[#a4ebef]">
                     {item.title}
                   </h3>
-                  <p className="mt-2.5 text-[14.5px] leading-[1.65] text-[#4e5666] dark:text-[#9ba4b5]">
+                  <p className="mt-2.5 text-[14.5px] leading-[1.65] text-[#2a5566] dark:text-[#b9dae1]">
                     {item.summary}
                   </p>
                 </div>
 
-                <div className="mt-6 flex items-center justify-between gap-3 border-t border-[#d5d1c8] pt-4 text-[13.5px] dark:border-[#262d3c]">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-[#687080] dark:text-[#848ea3]">
+                <div className="mt-6 flex items-center justify-between gap-3 border-t border-[#bddfe4] pt-4 text-[13.5px] dark:border-[#1c5469]">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
                     <span
                       aria-hidden="true"
                       className={`h-2 w-2 rounded-full ${
                         relStarter
                           ? 'bg-emerald-500 dark:bg-emerald-400'
-                          : 'bg-[#1b5cff] dark:bg-[#5b8eff]'
+                          : 'bg-[#075a70] dark:bg-[#a4ebef]'
                       }`}
                     />
                     <span>{relStarter ? copy.sourceStarterBadge : copy.sourceCatalogBadge}</span>
                   </span>
 
-                  <span className="inline-flex items-center gap-1 font-semibold text-[#141821] transition group-hover:text-[#1b5cff] dark:text-[#f2f4f8] dark:group-hover:text-[#7aa8ff]">
+                  <span className="inline-flex items-center gap-1 font-semibold text-[#063a50] transition group-hover:text-[#075a70] dark:text-[#ffffff] dark:group-hover:text-[#a4ebef]">
                     <span>{copy.viewDetailsLabel}</span>
                     <ArrowRightIcon
                       size={14}

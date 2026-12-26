@@ -29,19 +29,19 @@ export function SkillsPageView({ locale }: { locale: SiteLocale }) {
   return (
     <ComplianceShell locale={locale} activePage="skills">
       {/* Section 1 — Sculpted Ceramic Hero */}
-      <section className="ceramic-hero-surface border-b border-[#d5d1c8] px-5 pt-14 pb-10 sm:px-6 sm:pt-20 sm:pb-12 dark:border-[#262d3c]">
+      <section className="ceramic-hero-surface border-b border-[#bddfe4] px-5 pt-14 pb-10 sm:px-6 sm:pt-20 sm:pb-12 dark:border-[#1c5469]">
         <div className="mx-auto max-w-5xl text-center">
-          <h1 className="text-balance text-[clamp(2.35rem,5.4vw,4.35rem)] leading-[1.08] font-semibold tracking-[-0.035em] text-[#141821] dark:text-[#f2f4f8]">
+          <h1 className="text-balance text-[clamp(2.35rem,5.4vw,4.35rem)] leading-[1.08] font-semibold tracking-[-0.035em] text-[#063a50] dark:text-[#ffffff]">
             {copy.heroLine1}
             <br />
-            <span className="text-[#1b5cff] dark:text-[#7aa8ff]">{copy.heroLine2}</span>
+            <span className="text-[#075a70] dark:text-[#a4ebef]">{copy.heroLine2}</span>
           </h1>
 
-          <p className="mx-auto mt-5 max-w-2xl text-balance text-[16.5px] leading-[1.65] text-[#4e5666] sm:text-[17.5px] dark:text-[#9ba4b5]">
+          <p className="mx-auto mt-5 max-w-2xl text-balance text-[16.5px] leading-[1.65] text-[#2a5566] sm:text-[17.5px] dark:text-[#b9dae1]">
             {copy.subtitle}
           </p>
 
-          <p className="mt-5 text-[14px] font-medium text-[#687080] dark:text-[#848ea3]">
+          <p className="mt-5 text-[14px] font-medium text-[#3f6a78] dark:text-[#9cc3cc]">
             {copy.heroMeta(total, starterCount, catalogCount)}
           </p>
         </div>
@@ -80,35 +80,35 @@ export function SkillsPageView({ locale }: { locale: SiteLocale }) {
         <div className="mx-auto max-w-[1120px] space-y-6">
           <div className="ceramic-tray rounded-[36px] p-8 sm:p-12">
             <div className="text-center">
-              <h2 className="text-[clamp(1.85rem,3.8vw,2.75rem)] leading-[1.1] font-semibold tracking-[-0.03em] text-[#141821] dark:text-[#f2f4f8]">
+              <h2 className="text-[clamp(1.85rem,3.8vw,2.75rem)] leading-[1.1] font-semibold tracking-[-0.03em] text-[#063a50] dark:text-[#ffffff]">
                 {copy.installTitle}
               </h2>
-              <p className="mx-auto mt-3 max-w-xl text-[15.5px] leading-[1.65] text-[#4e5666] dark:text-[#9ba4b5]">
+              <p className="mx-auto mt-3 max-w-xl text-[15.5px] leading-[1.65] text-[#2a5566] dark:text-[#b9dae1]">
                 {copy.installSubtitle}
               </p>
             </div>
 
             <div className="mt-9 grid gap-6 md:grid-cols-2">
               <div className="ceramic-card rounded-[24px] p-7">
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#1b5cff] text-[14px] font-semibold text-white dark:bg-[#2563eb]">
+                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#075a70] text-[14px] font-semibold text-white dark:bg-[#157a8c]">
                   1
                 </div>
-                <h3 className="mt-4 text-[18.5px] font-semibold text-[#141821] dark:text-[#f2f4f8]">
+                <h3 className="mt-4 text-[18.5px] font-semibold text-[#063a50] dark:text-[#ffffff]">
                   {copy.installStep1Title}
                 </h3>
-                <p className="mt-2 text-[15px] leading-[1.7] text-[#4e5666] dark:text-[#9ba4b5]">
+                <p className="mt-2 text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
                   {copy.installStep1Body}
                 </p>
               </div>
 
               <div className="ceramic-card rounded-[24px] p-7">
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#141821] text-[14px] font-semibold text-[#f8f7f4] dark:bg-[#f2f4f8] dark:text-[#12151c]">
+                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#063a50] text-[14px] font-semibold text-[#f4fcfd] dark:bg-[#ffffff] dark:text-[#063a50]">
                   2
                 </div>
-                <h3 className="mt-4 text-[18.5px] font-semibold text-[#141821] dark:text-[#f2f4f8]">
+                <h3 className="mt-4 text-[18.5px] font-semibold text-[#063a50] dark:text-[#ffffff]">
                   {copy.installStep2Title}
                 </h3>
-                <p className="mt-2 text-[15px] leading-[1.7] text-[#4e5666] dark:text-[#9ba4b5]">
+                <p className="mt-2 text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
                   {copy.installStep2Body}
                 </p>
               </div>
@@ -119,13 +119,13 @@ export function SkillsPageView({ locale }: { locale: SiteLocale }) {
                 href={latestReleaseUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="rounded-full bg-[#1b5cff] px-7 py-3 text-[14.5px] font-semibold text-white transition hover:bg-[#1449d6] dark:bg-[#2563eb] dark:hover:bg-[#3b76ff]"
+                className="rounded-full bg-[#075a70] px-7 py-3 text-[14.5px] font-semibold text-white transition hover:bg-[#064b5e] dark:bg-[#157a8c] dark:hover:bg-[#1b8a9e]"
               >
                 {copy.getAppLabel}
               </a>
               <Link
                 href={meta.docsHref}
-                className="rounded-full border border-[#cfc9be] bg-[#f8f7f4] px-7 py-3 text-[14.5px] font-semibold text-[#141821] transition hover:border-[#1b5cff]/45 hover:bg-[#fcfbf9] dark:border-[#2e3647] dark:bg-[#222836] dark:text-[#f2f4f8] dark:hover:border-[#5b8eff]/60"
+                className="rounded-full border border-[#a9d3da] bg-[#f4fcfd] px-7 py-3 text-[14.5px] font-semibold text-[#063a50] transition hover:border-[#075a70]/45 hover:bg-[#fafeff] dark:border-[#24637a] dark:bg-[#17566c] dark:text-[#ffffff] dark:hover:border-[#a4ebef]/60"
               >
                 {copy.docsLabel}
               </Link>
@@ -135,14 +135,14 @@ export function SkillsPageView({ locale }: { locale: SiteLocale }) {
           {/* Author & Submit Community Skill Card */}
           <div className="ceramic-card flex flex-col gap-6 rounded-[28px] p-7 sm:p-9 lg:flex-row lg:items-center lg:justify-between">
             <div className="max-w-2xl">
-              <div className="inline-flex items-center gap-2 text-[14px] font-semibold text-[#1b5cff] dark:text-[#7aa8ff]">
+              <div className="inline-flex items-center gap-2 text-[14px] font-semibold text-[#075a70] dark:text-[#a4ebef]">
                 <CodeFileIcon size={18} />
                 <span>SKILL.md · Apache-2.0</span>
               </div>
-              <h3 className="mt-2.5 text-[22px] leading-[1.25] font-semibold tracking-[-0.025em] text-[#141821] dark:text-[#f2f4f8]">
+              <h3 className="mt-2.5 text-[22px] leading-[1.25] font-semibold tracking-[-0.025em] text-[#063a50] dark:text-[#ffffff]">
                 {copy.contributeTitle}
               </h3>
-              <p className="mt-2.5 text-[15px] leading-[1.7] text-[#4e5666] dark:text-[#9ba4b5]">
+              <p className="mt-2.5 text-[15px] leading-[1.7] text-[#2a5566] dark:text-[#b9dae1]">
                 {copy.contributeBody}
               </p>
             </div>
@@ -150,7 +150,7 @@ export function SkillsPageView({ locale }: { locale: SiteLocale }) {
             <div className="flex shrink-0 flex-wrap items-center gap-3">
               <Link
                 href={authoringDocsHref}
-                className="inline-flex items-center rounded-full bg-[#141821] px-6 py-2.5 text-[14px] font-semibold text-[#f8f7f4] transition hover:bg-[#262d3c] dark:bg-[#f2f4f8] dark:text-[#12151c] dark:hover:bg-white"
+                className="inline-flex items-center rounded-full bg-[#063a50] px-6 py-2.5 text-[14px] font-semibold text-[#f4fcfd] transition hover:bg-[#262d3c] dark:bg-[#ffffff] dark:text-[#063a50] dark:hover:bg-white"
               >
                 {copy.contributeDocsLabel}
               </Link>
@@ -158,7 +158,7 @@ export function SkillsPageView({ locale }: { locale: SiteLocale }) {
                 href={catalogGithubUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-full border border-[#cfc9be] bg-[#f8f7f4] px-6 py-2.5 text-[14px] font-semibold text-[#141821] transition hover:border-[#1b5cff]/45 hover:bg-[#fcfbf9] dark:border-[#2e3647] dark:bg-[#222836] dark:text-[#f2f4f8] dark:hover:border-[#5b8eff]/60"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#a9d3da] bg-[#f4fcfd] px-6 py-2.5 text-[14px] font-semibold text-[#063a50] transition hover:border-[#075a70]/45 hover:bg-[#fafeff] dark:border-[#24637a] dark:bg-[#17566c] dark:text-[#ffffff] dark:hover:border-[#a4ebef]/60"
               >
                 <span>{copy.contributeGithubLabel}</span>
                 <ArrowRightUpIcon size={14} />
@@ -171,10 +171,10 @@ export function SkillsPageView({ locale }: { locale: SiteLocale }) {
       {/* Section 4 — Verification & Registry Details Accordion */}
       <section className="px-5 py-16 sm:px-6">
         <div className="mx-auto max-w-[820px]">
-          <h2 className="text-center text-[clamp(1.75rem,3.4vw,2.45rem)] font-semibold tracking-[-0.03em] text-[#141821] dark:text-[#f2f4f8]">
+          <h2 className="text-center text-[clamp(1.75rem,3.4vw,2.45rem)] font-semibold tracking-[-0.03em] text-[#063a50] dark:text-[#ffffff]">
             {copy.verifySectionTitle}
           </h2>
-          <p className="mt-3 text-center text-[15.5px] leading-[1.65] text-[#4e5666] dark:text-[#9ba4b5]">
+          <p className="mt-3 text-center text-[15.5px] leading-[1.65] text-[#2a5566] dark:text-[#b9dae1]">
             {copy.verifySectionSubtitle}
           </p>
 

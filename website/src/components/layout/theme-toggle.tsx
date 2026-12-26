@@ -52,7 +52,7 @@ export function SiteThemeToggle({ toDarkLabel, toLightLabel }: SiteThemeTogglePr
       onClick={handleToggle}
       aria-label={isDark ? toLightLabel : toDarkLabel}
       title={isDark ? toLightLabel : toDarkLabel}
-      className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#d3cfc6] bg-[#f8f7f4] text-[#464e5e] shadow-[inset_0_1px_0_rgba(255,255,255,0.92)] transition hover:border-[#1b5cff]/45 hover:text-[#1b5cff] dark:border-[#2e3647] dark:bg-[#1b202b] dark:text-[#a5aec0] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] dark:hover:border-[#5b8eff]/60 dark:hover:text-[#7aa8ff]"
+      className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#bddfe4] bg-[#f4fcfd] text-[#1f4e5e] shadow-[inset_0_1px_0_rgba(255,255,255,0.92)] transition hover:border-[#075a70]/45 hover:text-[#075a70] dark:border-[#24637a] dark:bg-[#0b4a61] dark:text-[#b9dae1] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] dark:hover:border-[#a4ebef]/60 dark:hover:text-[#a4ebef]"
     >
       <Sun2Icon size={16} className="hidden dark:block" />
       <MoonStarsIcon size={16} className="block dark:hidden" />

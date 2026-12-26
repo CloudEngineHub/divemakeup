@@ -26,26 +26,26 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
     localeHrefBuilder ? localeHrefBuilder(code) : getDefaultLocaleHref(code, activePage);
 
   return (
-    <footer className="border-t border-[#d5d1c8] bg-[#e5e2da]/75 px-5 py-12 sm:px-6 dark:border-[#242b3a] dark:bg-[#0f1218]">
+    <footer className="border-t border-[#bddfe4] bg-[#dff2f5]/75 px-5 py-12 sm:px-6 dark:border-[#1c5469] dark:bg-[#03212f]">
       <div className="mx-auto max-w-[1120px]">
         <div className="flex flex-col items-start justify-between gap-6 sm:flex-row sm:items-center">
           <Link href={meta.href} className="flex items-center gap-2.5">
-            <BrandLogo className="h-8 w-8 shrink-0 drop-shadow-[0_3px_8px_rgba(27,92,255,0.16)]" />
-            <span className="text-[15px] font-semibold text-[#141821] dark:text-[#f2f4f8]">
+            <BrandLogo className="h-8 w-8 shrink-0 drop-shadow-[0_3px_8px_rgba(7,90,112,0.16)]" />
+            <span className="text-[15px] font-semibold text-[#063a50] dark:text-[#ffffff]">
               Dive Makeup v{latestVersion}
             </span>
           </Link>
 
-          <div className="flex flex-wrap items-center gap-5 text-[13.5px] font-medium text-[#4e5666] dark:text-[#9ba4b5]">
-            <Link href={meta.docsHref} className="transition hover:text-[#141821] dark:hover:text-white">
+          <div className="flex flex-wrap items-center gap-5 text-[13.5px] font-medium text-[#2a5566] dark:text-[#b9dae1]">
+            <Link href={meta.docsHref} className="transition hover:text-[#063a50] dark:hover:text-white">
               {copy.footer.docs}
             </Link>
             <Link
               href={meta.skillsHref}
               className={
                 activePage === 'skills'
-                  ? 'font-semibold text-[#1b5cff] dark:text-[#7aa8ff]'
-                  : 'transition hover:text-[#141821] dark:hover:text-white'
+                  ? 'font-semibold text-[#075a70] dark:text-[#a4ebef]'
+                  : 'transition hover:text-[#063a50] dark:hover:text-white'
               }
             >
               {copy.footer.skills}
@@ -54,8 +54,8 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
               href={meta.privacyHref}
               className={
                 activePage === 'privacy'
-                  ? 'font-semibold text-[#1b5cff] dark:text-[#7aa8ff]'
-                  : 'transition hover:text-[#141821] dark:hover:text-white'
+                  ? 'font-semibold text-[#075a70] dark:text-[#a4ebef]'
+                  : 'transition hover:text-[#063a50] dark:hover:text-white'
               }
             >
               {copy.footer.privacy}
@@ -64,8 +64,8 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
               href={meta.supportHref}
               className={
                 activePage === 'support'
-                  ? 'font-semibold text-[#1b5cff] dark:text-[#7aa8ff]'
-                  : 'transition hover:text-[#141821] dark:hover:text-white'
+                  ? 'font-semibold text-[#075a70] dark:text-[#a4ebef]'
+                  : 'transition hover:text-[#063a50] dark:hover:text-white'
               }
             >
               {copy.footer.support}
@@ -74,7 +74,7 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
               href={latestReleaseUrl}
               target="_blank"
               rel="noreferrer"
-              className="transition hover:text-[#141821] dark:hover:text-white"
+              className="transition hover:text-[#063a50] dark:hover:text-white"
             >
               {copy.footer.releases}
             </a>
@@ -82,7 +82,7 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
               href={repoUrl}
               target="_blank"
               rel="noreferrer"
-              className="transition hover:text-[#141821] dark:hover:text-white"
+              className="transition hover:text-[#063a50] dark:hover:text-white"
             >
               GitHub
             </a>
@@ -136,7 +136,7 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
           </a>
         </div>
 
-        <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-[#d3cfc6] pt-5 text-[12.5px] dark:border-[#232938]">
+        <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-[#bddfe4] pt-5 text-[12.5px] dark:border-[#17566c]">
           {SITE_LOCALES.map((code) => {
             const item = SITE_LOCALE_META[code];
             return (
@@ -145,8 +145,8 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
                 href={targetHrefForLocale(code)}
                 className={
                   code === locale
-                    ? 'font-semibold text-[#1b5cff] dark:text-[#7aa8ff]'
-                    : 'text-[#5a6272] transition hover:text-[#141821] dark:text-[#8c96a8] dark:hover:text-white'
+                    ? 'font-semibold text-[#075a70] dark:text-[#a4ebef]'
+                    : 'text-[#2f5d6b] transition hover:text-[#063a50] dark:text-[#9cc3cc] dark:hover:text-white'
                 }
               >
                 {item.nativeLabel}
@@ -155,7 +155,7 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
           })}
         </div>
 
-        <p className="mt-4 text-[12.5px] leading-relaxed text-[#6b7384] dark:text-[#778196]">
+        <p className="mt-4 text-[12.5px] leading-relaxed text-[#3f6a78] dark:text-[#8fb8c2]">
           {copy.footer.disclaimer}
         </p>
       </div>
