@@ -17,35 +17,29 @@
 
 <p>
   <strong>说一句话，看着它帮你做完。</strong><br />
-  开源、跨平台的实时视觉桌面引导与可控 AI 桌面操作助手 — 100% 纯 Go + MyGo 原生 GPU 渲染（约 30 MB 内存，零 Electron）。
+  开源的桌面 AI 帮手：看得见你的屏幕，指给你看，或者直接替你做。<br />
+  <sub>macOS · Windows · Linux · 纯 Go 原生渲染，约 30 MB 内存，不用 Electron</sub>
 </p>
 
 <p>
-  <a href="https://dive.makeup/zh"><img src="https://img.shields.io/badge/%E5%AE%98%E7%BD%91-dive.makeup-1B5CFF?style=flat-square&labelColor=ECEAE4" alt="官网 dive.makeup" /></a>
-  <a href="https://github.com/web-casa/divemakeup/releases"><img src="https://img.shields.io/github/v/release/web-casa/divemakeup?style=flat-square&label=%E7%89%88%E6%9C%AC&labelColor=ECEAE4&color=1B5CFF" alt="最新版本" /></a>
-  <a href="https://github.com/web-casa/divemakeup/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/web-casa/divemakeup/ci.yml?branch=main&style=flat-square&label=CI&labelColor=ECEAE4&color=0F6B3E" alt="CI 状态" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-141821?style=flat-square&labelColor=ECEAE4" alt="Apache-2.0 协议" /></a>
+  <a href="https://dive.makeup/zh"><img src="https://img.shields.io/badge/%E5%AE%98%E7%BD%91-dive.makeup-121418?style=flat-square&labelColor=f6f5f2" alt="官网 dive.makeup" /></a>
+  <a href="https://github.com/web-casa/divemakeup/releases"><img src="https://img.shields.io/github/v/release/web-casa/divemakeup?style=flat-square&label=%E7%89%88%E6%9C%AC&labelColor=f6f5f2&color=121418" alt="最新版本" /></a>
+  <a href="https://github.com/web-casa/divemakeup/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/web-casa/divemakeup/ci.yml?branch=main&style=flat-square&label=CI&labelColor=f6f5f2" alt="CI 状态" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-121418?style=flat-square&labelColor=f6f5f2" alt="Apache-2.0 协议" /></a>
 </p>
 
 <p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-<p>
-  <a href="#界面预览">界面预览</a> ·
-  <a href="#为什么选择-dive-makeup">核心优势</a> ·
+  <a href="#这些话直接说就行">这些话，直接说就行</a> ·
+  <a href="#两种帮法">两种帮法</a> ·
   <a href="#下载安装">下载安装</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#安全与多进程架构">安全架构</a> ·
-  <a href="https://dive.makeup/zh/skills">桌面技能库</a>
+  <a href="https://dive.makeup/zh">官网</a> ·
+  <a href="https://dive.makeup/zh/skills">桌面技能</a>
 </p>
 
-<br />
-
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme/zh/hero-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/readme/zh/hero-light.png" />
-  <img src="./docs/assets/readme/zh/hero-light.png" width="100%" alt="Dive Makeup v0.10.0 深浅水色与小潜界面 — 紧凑悬浮岛、统一任务面板与 Quick Settings" />
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme/zh/hero-dark.webp" />
+  <img src="./docs/assets/readme/zh/hero-light.webp" width="100%" alt="悬浮岛正在听、在想、在执行，旁边是快捷设置" />
 </picture>
 
 </div>
@@ -53,90 +47,72 @@
 > [!NOTE]
 > **官方唯一渠道声明**：**[dive.makeup](https://dive.makeup)** 与 **[github.com/web-casa/divemakeup](https://github.com/web-casa/divemakeup)** 是本项目唯一官方地址。任何如 `divemakeup.cn`、`divemakeup.com` 等仿冒域名均与我们**无关**，下载后请核对 `SHA256SUMS.txt`。
 
----
+## 这些话，直接说就行
 
-## v0.10.0 全新亮点
+| 你说 | 它做 |
+| :--- | :--- |
+| “帮我回陈静：周二上午 10 点可以” | 打开邮件写好回信，发不发由你决定 |
+| “找一个龟背竹换盆的视频” | 打开浏览器，搜索并播放 |
+| “帮我约周四下午 3 点半的理疗” | 选时间、填信息，**付款前先问你** |
+| “把下载里的发票归到一个文件夹” | 新建文件夹，把发票移进去 |
+| “屏幕上的字太小了，怎么调大？” | 在屏幕上圈出滑块，你来拖 |
+| “把下载里的旧截图删掉” | 找出并选中，**删除前先问你** |
 
-- **深浅水色双主题与小潜（Xiaoqian）吉祥物** — `0fps` 待机省电、全新应用与托盘图标、海面分层 Onboarding，并内置 3 张矢量练习场景。
-- **4 卡片单滚动条 Quick Settings** — 集成语言下拉、可生效的 **Response Style** 选择器、**DeepSeek · Flash** 预设，并保留自定义 Keychain 密钥。
-- **Append-Only KV-Cache + System-1/2 同前缀 Reflector** — `Skydive-Arena` Windows 11 Core 5 真机黑盒评测：**`GLM-5.4` `443.0`**、**`DeepSeek-V4.1-Flash` `416.6`（双轮均分 `342.1`）**、**`MiniMax-M4` `319.2`**。
-- **极速语音到动作、长程 CUA 与社区修复** — 48 控件 SoM 标注、`15→25` 动态步数与一键续跑、Scoped `WindowLock` MCP Observe（`#34`），以及 `#28`/`#32`–`#37` 修复与 [`SECURITY.md`](./SECURITY.md)。
+<sub>按直装版默认的“AI 自动”模式举例。做得怎么样，取决于你选的模型和屏幕上的内容。</sub>
 
-完整历史版本变更请参阅 **[`CHANGELOG.md`](./CHANGELOG.md)** 或 **[GitHub Releases](https://github.com/web-casa/divemakeup/releases)**。
+## 两种帮法
 
----
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme/zh/ways-dark.webp" />
+  <img src="./docs/assets/readme/zh/ways-light.webp" width="100%" alt="首次启动时的两种选择，以及指引模式在练习海报上标出错误" />
+</picture>
 
-## 界面预览
+- **帮我操作**：代你点击和输入。除“全开放”模式外，终端命令、付款、删除这类操作会先问你。
+- **只指给我看**：在屏幕上圈出位置、讲清步骤，鼠标键盘一直在你手里。内置 13 个签名桌面技能，可以照着练。
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/task-panel-showcase.png" width="100%" alt="3 态悬浮岛与 460px 统一任务面板" />
-      <br /><sub><strong>3 态悬浮岛 &amp; 460px 统一任务面板</strong><br />待机 · 实时声波 · 执行步数徽章 · 诚实步骤路线与 0-LLM 一键撤销</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/macos-real-desktop.png" width="100%" alt="macOS 3-Tab 极简控制中心" />
-      <br /><sub><strong>3-Tab 极简控制中心（macOS）</strong><br />首屏聚焦当前 AI 平台与语音开关，高级模型路由与密钥库一键展开</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/onboarding-models.png" width="100%" alt="3 步引导与 2+2 AI 配置向导" />
-      <br /><sub><strong>3 步引导 &amp; 2+2 AI 配置</strong><br />多模型平台、CLI 订阅桥接、5 后端本地引擎与 API 密钥自由选择</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/macos-dark-desktop.png" width="100%" alt="macOS 深色曜石陶釉主题实拍" />
-      <br /><sub><strong>曜石陶釉深色模式（macOS 实拍）</strong><br />哑光曜石表面配克莱因钴蓝，深浅双主题全量达标 WCAG AA</sub>
-    </td>
-  </tr>
-</table>
+## 放心交给它
+
+- **只看你授权的屏幕**，API 密钥存在系统自带的凭据库里。
+- **四档安全模式**：全开放（从不询问，适合虚拟机）、AI 自动、审批、只读。审批窗口由独立进程弹出。
+- **随时停下**：按 `Esc`、敲键盘或点一下鼠标，15 ms 内交还控制权。
+- **能撤销、能回放**：可撤销的操作一键撤销（不经过模型），最近一次任务可以逐步回放。
 
 <details>
-<summary><strong>展开更多界面（13 个桌面技能、5 后端本地引擎、独立安全审批弹窗、原生回放时间线）</strong></summary>
+<summary><strong>安全架构与设计记录</strong></summary>
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/skills-practice.png" width="100%" alt="13 个官方签名桌面技能" />
-      <br /><sub><strong>13 个官方桌面技能</strong> — Ed25519 离线签名只读视觉指引 + 录制个人技能</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/control-center-local-engine.png" width="100%" alt="5 后端本地大模型引擎" />
-      <br /><sub><strong>5 后端本地引擎</strong> — 内置 <code>llama-server</code>、Ollama、LM Studio、Lemonade 与 oMLX</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/isolated-approval.png" width="100%" alt="独立隔离安全审批弹窗" />
-      <br /><sub><strong>独立隔离安全审批</strong> — 独立操作系统进程 + 350ms 物理点击确认</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/zh/replay-timeline.png" width="100%" alt="原生 GPU 审计回放时间线" />
-      <br /><sub><strong>原生 GPU 回放时间线</strong> — 脱敏逐步审计与屏幕投影复盘</sub>
-    </td>
-  </tr>
-</table>
+Dive Makeup 将原生 GPU 界面与 **Zero-MyGo 纯 Go 核心**按 7 个独立进程硬隔离。界面进程 `cmd/dive` 不链接任何键鼠写入或数据库代码，所有受控写入均受系统级进程身份校验、HMAC-SHA256 IPC、实时物理接管守护与独立审批弹窗保护。
+
+<p align="center">
+  <img src="./docs/assets/readme/zh/architecture.svg" width="100%" alt="Dive Makeup 多进程纵深安全隔离架构" />
+</p>
+
+| 进程 | 职责 | 硬性隔离门禁 |
+| :--- | :--- | :--- |
+| `cmd/dive-launcher` | 统一 `.app` / MSIX / Linux 入口与进程编排 | Zero-MyGo、零 Broker/执行器/SQLite |
+| `cmd/dive` | 原生 GPU 界面（悬浮岛、任务面板、控制中心、画圈白板） | ADR-0002/0004 只读白名单、零写入依赖 |
+| `cmd/dive-broker` | `SafetyBroker`、HMAC IPC、执行器、`ActionJournal`、SQLite WAL | Zero-MyGo、Fail-Closed 接管与目标校验 |
+| `cmd/dive-approval` | 极简独立审批窗（仅允许 350ms 物理点击确认） | 零 DSL/UI/Broker/Store 依赖 |
+| `cmd/dive-supervisor` | Broker 看门狗与崩溃键鼠状态安全释放 | Zero-MyGo |
+| `cmd/dive-runtime` | 实时语音 + 经典双引擎规划器与 CLI 订阅桥接 | Zero-MyGo、零 Broker/执行器/Store |
+| `cmd/dive-mcp` | 官方 Go MCP 2.0 服务端（`stdio` + 本地 HTTP/SSE） | Zero-MyGo、Observe-First 护栏 |
+
+- **设计与文档**：[Skydive-Arena 真机评测](docs/SKYDIVE_ARENA_BENCHMARK.zh-CN.md) · [设计规范](docs/DESIGN.md) · [产品概览](PRODUCT.md) · [更新日志](CHANGELOG.md) · [路线图](docs/ROADMAP.md) · [QA 与真机验证](qa/README.md)
+- **架构决策（ADR）**：[ADR-0001](docs/adr/0001-architecture-baseline.md) · [ADR-0002](docs/adr/0002-m1-readonly-boundaries.md) · [ADR-0003](docs/adr/0003-m15-controlled-execution.md) · [ADR-0004](docs/adr/0004-unified-launcher-roleui-ipc.md) · [ADR-0005](docs/adr/0005-m15-optional-accessibility-boundaries.md) · [ADR-0006](docs/adr/0006-cli-subscription-bridge-trust-boundary.md)
+- **合规与透明**：[代码签名政策](docs/CODE_SIGNING_POLICY.md) · [隐私政策](https://dive.makeup/zh/privacy) · [支持中心](https://dive.makeup/zh/support) · [Apache-2.0 许可证](LICENSE)
+
+[安全策略](./SECURITY.md)
 
 </details>
 
----
+## 模型随你选
 
-## 为什么选择 Dive Makeup
+- **云端实时语音**：通义千问、Gemini、OpenAI、豆包、MOSS 等。OpenRouter、硅基流动、OpenCode Go 这类平台，一个密钥可用多个模型。
+- **本地零费用**：内置 `llama-server`，或 Ollama、LM Studio、Lemonade、oMLX。
+- **用已有的订阅**：桥接 Codex、OpenCode、Claude Code 等命令行工具（只做引导，不代操作）。
+- **给其他智能体用**：提供 MCP 2.0 服务（`stdio` 或 HTTP）。
 
-如果你喜欢 **OpenAI Skydive** 的实时看屏与语音协作体验，但需要跨平台、开源可审计和自由选择模型：
-
-| 对比维度 | Dive Makeup `v0.10.0` | 闭源同类桌面助手 |
-| :--- | :--- | :--- |
-| **系统支持** | **macOS 14+**、**Windows 10/11**、**Linux（Wayland &amp; X11）**（`arm64` / `amd64`） | 单一系统或仅限最新版 |
-| **体积与性能** | **100% 纯 Go + MyGo 原生 GPU**（约 30 MB 内存、`CGO_ENABLED=0`、零 Electron） | 笨重浏览器内核 |
-| **模型与费用** | **自带密钥 + 12 平台密钥库 + 5 后端本地零成本引擎 + CLI 桥接**（`Qwen3.8-Omni-Flash-Realtime`、`Qwen4-Max`、`Gemini 4 Live`、`OpenAI Realtime 2.1`、`GPT-6.3 Astra`、`Claude Sonnet 5.6`、`GLM-5.4`、`DeepSeek-V4.1-Flash`、`MOSS Nex-N2.6`、豆包、OpenCode Go、Ollama 等） | 绑定单一高价云端订阅 |
-| **安全与控制** | **4 档安全模式**（全开放 / AI 自动 / 审批 / 只读）、独立隔离审批进程、`<15ms` 急停接管与 **0-LLM 撤销** | 权限边界黑盒 |
-| **开放生态** | **13 个签名桌面技能**（[`dive.makeup/zh/skills`](https://dive.makeup/zh/skills)）+ **MCP 2.0**（`stdio` &amp; HTTP/SSE） | 封闭插件体系 |
-| **开源协议** | **`Apache-2.0`**（OSI 认证开源协议） | 闭源专有软件 |
-
----
-
-## `Skydive-Arena` 真机黑盒评测
+<details>
+<summary><strong>模型实测：Windows 11 真机上的 Skydive-Arena 评测</strong></summary>
 
 在真实隔离的 **Windows 11 LTSC 2024（`26100.1742`）** 桌面上，以纯截图 + 原生 `SendInput` + `SafetyBroker` 完整黑盒实测（**零 DOM/CDP 注入**，上游锁定 `MiG-NJU/MiniSkydive` @ `ff8065f`）：
 
@@ -154,15 +130,7 @@
 
 <sub>纯单路视觉离散截图（`0.1–0.5 Hz`）在 Core 5 子集上超越论文实时对照 `Open-Skydive`（`292.0`）与 `Freefall`（`335.2`）。完整榜单、方法论、真机 Bug 修复、结算截图与 `dive-eval` 复现命令见 **[`docs/SKYDIVE_ARENA_BENCHMARK.zh-CN.md`](./docs/SKYDIVE_ARENA_BENCHMARK.zh-CN.md)**。</sub>
 
----
-
-## 工作原理
-
-<p align="center">
-  <img src="./docs/assets/readme/zh/workflow.svg" width="100%" alt="Dive Makeup 四步安全工作流：隐私边界观察、实时引导与执行、高危独立审批、随时急停与撤销" />
-</p>
-
----
+</details>
 
 ## 下载安装
 
@@ -174,7 +142,7 @@
 | **Windows 10/11** | `amd64`, `arm64` | `-portable.zip`, `.msix` | 原生 DXGI 抓屏、HDR 色调映射与 UIA 定位（[签名说明](docs/CODE_SIGNING_POLICY.md)） |
 | **Linux** | `amd64`, `arm64` | `.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`, AUR `divemakeup-bin` | 纯 Go（`purego`）原生支持 Wayland Portal/PipeWire 与 X11 |
 
----
+各版本更新记录：[CHANGELOG](./CHANGELOG.md) · [Releases](https://github.com/web-casa/divemakeup/releases)
 
 ## 快速开始
 
@@ -217,34 +185,13 @@ VERSION=0.10.0 ARCH=amd64 ./scripts/package_linux.sh
 
 ---
 
-## 安全与多进程架构
+<div align="center">
 
-Dive Makeup 将原生 GPU 界面与 **Zero-MyGo 纯 Go 核心**按 7 个独立进程硬隔离。界面进程 `cmd/dive` 不链接任何键鼠写入或数据库代码，所有受控写入均受系统级进程身份校验、HMAC-SHA256 IPC、实时物理接管守护与独立审批弹窗保护。
-
-<p align="center">
-  <img src="./docs/assets/readme/zh/architecture.svg" width="100%" alt="Dive Makeup 多进程纵深安全隔离架构" />
+<p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
 </p>
 
-<details>
-<summary><strong>7 进程安全边界表、架构决策记录（ADR）与合规文档</strong></summary>
-
-| 进程 | 职责 | 硬性隔离门禁 |
-| :--- | :--- | :--- |
-| `cmd/dive-launcher` | 统一 `.app` / MSIX / Linux 入口与进程编排 | Zero-MyGo、零 Broker/执行器/SQLite |
-| `cmd/dive` | 原生 GPU 界面（悬浮岛、任务面板、控制中心、画圈白板） | ADR-0002/0004 只读白名单、零写入依赖 |
-| `cmd/dive-broker` | `SafetyBroker`、HMAC IPC、执行器、`ActionJournal`、SQLite WAL | Zero-MyGo、Fail-Closed 接管与目标校验 |
-| `cmd/dive-approval` | 极简独立审批窗（仅允许 350ms 物理点击确认） | 零 DSL/UI/Broker/Store 依赖 |
-| `cmd/dive-supervisor` | Broker 看门狗与崩溃键鼠状态安全释放 | Zero-MyGo |
-| `cmd/dive-runtime` | 实时语音 + 经典双引擎规划器与 CLI 订阅桥接 | Zero-MyGo、零 Broker/执行器/Store |
-| `cmd/dive-mcp` | 官方 Go MCP 2.0 服务端（`stdio` + 本地 HTTP/SSE） | Zero-MyGo、Observe-First 护栏 |
-
-- **设计与文档**：[Skydive-Arena 真机评测](docs/SKYDIVE_ARENA_BENCHMARK.zh-CN.md) · [设计规范](docs/DESIGN.md) · [产品概览](PRODUCT.md) · [更新日志](CHANGELOG.md) · [路线图](docs/ROADMAP.md) · [QA 与真机验证](qa/README.md)
-- **架构决策（ADR）**：[ADR-0001](docs/adr/0001-architecture-baseline.md) · [ADR-0002](docs/adr/0002-m1-readonly-boundaries.md) · [ADR-0003](docs/adr/0003-m15-controlled-execution.md) · [ADR-0004](docs/adr/0004-unified-launcher-roleui-ipc.md) · [ADR-0005](docs/adr/0005-m15-optional-accessibility-boundaries.md) · [ADR-0006](docs/adr/0006-cli-subscription-bridge-trust-boundary.md)
-- **合规与透明**：[代码签名政策](docs/CODE_SIGNING_POLICY.md) · [隐私政策](https://dive.makeup/zh/privacy) · [支持中心](https://dive.makeup/zh/support) · [Apache-2.0 许可证](LICENSE)
-
-</details>
-
----
+</div>
 
 <p align="center">
   <sub><a href="LICENSE">Apache-2.0</a> 开源项目 · 独立开源实现，与 OpenAI 或 Skydive 无关联。</sub>

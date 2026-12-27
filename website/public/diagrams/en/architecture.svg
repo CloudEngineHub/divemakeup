@@ -10,13 +10,13 @@
       <stop offset="100%" stop-color="#E8E6DF"/>
     </linearGradient>
     <filter id="card-sh" x="-4%" y="-4%" width="108%" height="114%">
-      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#141821" flood-opacity="0.06"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#15181d" flood-opacity="0.06"/>
     </filter>
   </defs>
 
-  <rect x="1" y="1" width="1198" height="406" rx="22" fill="url(#arch-bg)" stroke="#D3CFC6" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1198" height="406" rx="22" fill="url(#arch-bg)" stroke="#e5e3dd" stroke-width="1.5"/>
 
-  <text x="34" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#141821" letter-spacing="-0.3">
+  <text x="34" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#15181d" letter-spacing="-0.3">
     Defense-in-Depth Multi-Process Isolation
   </text>
   <text x="34" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5" fill="#565E6E">
@@ -25,18 +25,18 @@
 
   <!-- Left column: Unified Launcher -->
   <g transform="translate(34 86)" filter="url(#card-sh)">
-    <rect x="0" y="0" width="230" height="288" rx="16" fill="#F8F7F4" stroke="#B8CEFF" stroke-width="1.5"/>
+    <rect x="0" y="0" width="230" height="288" rx="16" fill="#ffffff" stroke="#B8CEFF" stroke-width="1.5"/>
     <rect x="16" y="16" width="198" height="30" rx="10" fill="#E4ECFF"/>
     <text x="115" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#1243C4">cmd/dive-launcher</text>
 
-    <text x="18" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#141821">Single Entry Point</text>
+    <text x="18" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#15181d">Single Entry Point</text>
     <text x="18" y="99" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" fill="#3F4654">• Signed .app / MSIX / Linux</text>
     <text x="18" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" fill="#3F4654">• Mode orchestrator</text>
     <text x="18" y="145" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" fill="#3F4654">• Zero-MyGo, zero SQLite</text>
     <text x="18" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" fill="#3F4654">• Stdin pipe bootstrap</text>
     <text x="18" y="191" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" fill="#3F4654">• --doctor / --eval / MCP</text>
 
-    <rect x="16" y="218" width="198" height="54" rx="12" fill="#EFECE6" stroke="#D3CFC6" stroke-width="1"/>
+    <rect x="16" y="218" width="198" height="54" rx="12" fill="#EFECE6" stroke="#e5e3dd" stroke-width="1"/>
     <text x="28" y="239" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#1243C4">ADR-0004 Boundary</text>
     <text x="28" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#565E6E">OS peer + HMAC IPC</text>
   </g>
@@ -46,16 +46,16 @@
   <path d="M 312 145 L 320 150 L 312 155" fill="none" stroke="#0F6B3E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="291" y="140" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#0F6B3E">UI</text>
 
-  <path d="M 264 300 L 318 300" stroke="#1B5CFF" stroke-width="2.2" stroke-dasharray="5 4" stroke-linecap="round"/>
-  <path d="M 312 295 L 320 300 L 312 305" fill="none" stroke="#1B5CFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 264 300 L 318 300" stroke="#0b6b7d" stroke-width="2.2" stroke-dasharray="5 4" stroke-linecap="round"/>
+  <path d="M 312 295 L 320 300 L 312 305" fill="none" stroke="#0b6b7d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="291" y="290" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#1243C4">Exec</text>
 
   <!-- Center Top: M1 Read-Only UI -->
   <g transform="translate(324 86)" filter="url(#card-sh)">
-    <rect x="0" y="0" width="512" height="130" rx="16" fill="#F8F7F4" stroke="#A7DFC0" stroke-width="1.5"/>
+    <rect x="0" y="0" width="512" height="130" rx="16" fill="#ffffff" stroke="#A7DFC0" stroke-width="1.5"/>
     <rect x="16" y="14" width="110" height="28" rx="9" fill="#E6F4EC"/>
     <text x="71" y="33" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#0F6B3E">cmd/dive</text>
-    <text x="138" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#141821">Read-Only Native GPU UI (MyGo)</text>
+    <text x="138" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#15181d">Read-Only Native GPU UI (MyGo)</text>
 
     <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" fill="#3F4654">• Links ZERO broker, executor, input, takeover, or SQLite packages</text>
     <text x="18" y="91" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" fill="#3F4654">• Floating Island · Unified Task Panel · 3-Tab Control Center · Overlay</text>
@@ -64,7 +64,7 @@
 
   <!-- Center Bottom: M1.5 Controlled Execution -->
   <g transform="translate(324 232)" filter="url(#card-sh)">
-    <rect x="0" y="0" width="512" height="142" rx="16" fill="#F8F7F4" stroke="#F5D08A" stroke-width="1.5"/>
+    <rect x="0" y="0" width="512" height="142" rx="16" fill="#ffffff" stroke="#F5D08A" stroke-width="1.5"/>
     <text x="18" y="29" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#8A4B00">Controlled Execution Plane (Zero-MyGo Core)</text>
 
     <rect x="16" y="43" width="234" height="84" rx="12" fill="#EFECE6" stroke="#DFDCD4" stroke-width="1"/>
@@ -82,15 +82,15 @@
   </g>
 
   <!-- Connector Center -> Right -->
-  <path d="M 836 150 L 888 150" stroke="#1B5CFF" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>
-  <path d="M 882 145 L 890 150 L 882 155" fill="none" stroke="#1B5CFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 836 300 L 888 300" stroke="#1B5CFF" stroke-width="2.2" stroke-linecap="round"/>
-  <path d="M 882 295 L 890 300 L 882 305" fill="none" stroke="#1B5CFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 836 150 L 888 150" stroke="#0b6b7d" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>
+  <path d="M 882 145 L 890 150 L 882 155" fill="none" stroke="#0b6b7d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 836 300 L 888 300" stroke="#0b6b7d" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M 882 295 L 890 300 L 882 305" fill="none" stroke="#0b6b7d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="863" y="290" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#1243C4">HMAC</text>
 
   <!-- Right Column: Open Agent Harness -->
   <g transform="translate(894 86)" filter="url(#card-sh)">
-    <rect x="0" y="0" width="272" height="288" rx="16" fill="#F8F7F4" stroke="#B8CEFF" stroke-width="1.5"/>
+    <rect x="0" y="0" width="272" height="288" rx="16" fill="#ffffff" stroke="#B8CEFF" stroke-width="1.5"/>
     <text x="18" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#1243C4">Open Agent Harness</text>
 
     <rect x="16" y="46" width="240" height="70" rx="12" fill="#EFECE6" stroke="#DFDCD4" stroke-width="1"/>
@@ -105,6 +105,6 @@
 
     <rect x="16" y="210" width="240" height="62" rx="12" fill="#E4ECFF" stroke="#B8CEFF" stroke-width="1"/>
     <text x="28" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#1243C4">cmd/dive-mcp</text>
-    <text x="28" y="256" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#141821">MCP 2.0 (stdio + HTTP/SSE)</text>
+    <text x="28" y="256" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#15181d">MCP 2.0 (stdio + HTTP/SSE)</text>
   </g>
 </svg>

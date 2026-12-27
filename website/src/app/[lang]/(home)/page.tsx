@@ -1,6 +1,6 @@
 import { notFound } from 'next/navigation';
 import { isSiteLocale } from '@/lib/site-locales';
-import { FlagshipV3Home } from '@/components/home/flagship-v3-home';
+import { DiveHome } from '@/components/home/dive-home';
 
 export default async function HomePage({
   params,
@@ -10,5 +10,5 @@ export default async function HomePage({
   const { lang } = await params;
   if (!isSiteLocale(lang)) notFound();
 
-  return <FlagshipV3Home locale={lang} />;
+  return <DiveHome locale={lang} />;
 }

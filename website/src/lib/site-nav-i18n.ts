@@ -46,7 +46,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   en: {
     nav: {
       liveDemo: 'Live Demo',
-      howItWorks: 'How it works',
+      howItWorks: 'All features',
       compare: 'Compare',
       downloads: 'Downloads',
       skills: 'Skills',
@@ -72,7 +72,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   zh: {
     nav: {
       liveDemo: '在线交互体验',
-      howItWorks: '核心体验',
+      howItWorks: '全部功能',
       compare: '替代对比',
       downloads: '多平台下载',
       skills: '技能目录',
@@ -98,7 +98,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   'zh-tw': {
     nav: {
       liveDemo: '互動體驗',
-      howItWorks: '核心體驗',
+      howItWorks: '全部功能',
       compare: '替代對比',
       downloads: '多平台下載',
       skills: '技能目錄',
@@ -124,7 +124,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   ja: {
     nav: {
       liveDemo: 'ライブデモ',
-      howItWorks: '仕組み',
+      howItWorks: '全機能',
       compare: '比較',
       downloads: 'ダウンロード',
       skills: 'スキル',
@@ -150,7 +150,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   de: {
     nav: {
       liveDemo: 'Live-Demo',
-      howItWorks: 'Funktion',
+      howItWorks: 'Alle Funktionen',
       compare: 'Vergleich',
       downloads: 'Download',
       skills: 'Skills',
@@ -176,7 +176,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   ko: {
     nav: {
       liveDemo: '라이브 데모',
-      howItWorks: '작동 방식',
+      howItWorks: '전체 기능',
       compare: '비교',
       downloads: '다운로드',
       skills: '스킬',
@@ -202,7 +202,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   es: {
     nav: {
       liveDemo: 'Demo en vivo',
-      howItWorks: 'Cómo funciona',
+      howItWorks: 'Funciones',
       compare: 'Comparar',
       downloads: 'Descargas',
       skills: 'Skills',
@@ -228,7 +228,7 @@ export const SITE_NAV_COPY: Record<SiteLocale, SiteNavCopy> = {
   fr: {
     nav: {
       liveDemo: 'Démo live',
-      howItWorks: 'Fonctionnement',
+      howItWorks: 'Fonctions',
       compare: 'Comparer',
       downloads: 'Télécharger',
       skills: 'Skills',

@@ -83,7 +83,7 @@ jobs:
 
           out_dir = "out"
           text_exts = (".html", ".txt", ".md", ".js", ".css", ".json", ".xml")
-          asset_re = re.compile(r'/(?:screenshots|diagrams|brand)/[A-Za-z0-9_./-]+\.(?:png|svg|jpg|jpeg|webp|ico)')
+          asset_re = re.compile(r'/(?:screenshots|shots|scenes|diagrams|brand)/[A-Za-z0-9_./-]+\.(?:png|svg|jpg|jpeg|webp|ico)')
 
           refs = set()
           for root, _, files in os.walk(out_dir):

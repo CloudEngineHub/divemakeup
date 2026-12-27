@@ -20,7 +20,7 @@ export function baseOptions(locale: Locale = 'en'): BaseLayoutProps {
         <span className="inline-flex items-center gap-2.5 font-semibold tracking-tight text-fd-foreground">
           <BrandLogo className="size-7 shrink-0" />
           <span className="text-[15px] font-bold tracking-[-0.02em]">{appName}</span>
-          <span className="hidden items-center rounded-full border border-[#d3cfc6] bg-[#f8f7f4] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#1b5cff] tabular-nums sm:inline-flex dark:border-[#2e3647] dark:bg-[#1b202b] dark:text-[#7aa8ff]">
+          <span className="hidden items-center rounded-full border border-[#e5e3dd] bg-[#ffffff] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#0b6b7d] tabular-nums sm:inline-flex dark:border-[#383d45] dark:bg-[#191b1f] dark:text-[#6ecfdd]">
             v{latestVersion}
           </span>
         </span>
