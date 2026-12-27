@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/web-casa/divemakeup/internal/config"
 	"github.com/web-casa/divemakeup/internal/control"
 	"github.com/web-casa/divemakeup/internal/engine/tutor"
+	"github.com/web-casa/divemakeup/internal/media/speech"
 )
 
 // 1.5px stroke linear SVG icons scoped to the v0.7.0 Onboarding wizard.
@@ -316,6 +318,7 @@ type OnboardingUIState struct {
 	PrefixHintText        *ui.Signal[string]
 	AutoSwitchedNotice    *ui.Signal[string]
 	CloudDiscoveredModels *ui.Signal[[]string]
+	CloudDiscoveredMeta   *ui.Signal[map[string]speech.DiscoveredModel]
 	CloudDiscoverURL      *ui.Signal[string]
 	CloudDiscoverBusy     *ui.Signal[bool]
 	CloudDiscoverStatus   *ui.Signal[string]
@@ -437,6 +440,7 @@ func NewOnboardingUIState(langSig *ui.Signal[Language], initial control.Onboardi
 		PrefixHintText:        ui.NewSignal(""),
 		AutoSwitchedNotice:    ui.NewSignal(""),
 		CloudDiscoveredModels: ui.NewSignalFunc[[]string](nil, slices.Equal),
+		CloudDiscoveredMeta:   ui.NewSignalFunc[map[string]speech.DiscoveredModel](nil, maps.Equal),
 		CloudDiscoverURL:      ui.NewSignal(""),
 		CloudDiscoverBusy:     ui.NewSignal(false),
 		CloudDiscoverStatus:   ui.NewSignal(""),
@@ -591,6 +595,9 @@ func (st *OnboardingUIState) ResetTransientForOnboarding() {
 	}
 	if st.CloudDiscoveredModels != nil {
 		st.CloudDiscoveredModels.Set(nil)
+	}
+	if st.CloudDiscoveredMeta != nil {
+		st.CloudDiscoveredMeta.Set(nil)
 	}
 	if st.CloudDiscoverBusy != nil {
 		st.CloudDiscoverBusy.Set(false)
@@ -1247,6 +1254,9 @@ func renderChooseAIAPIKeySubviewFor(state *OnboardingUIState, lang Language, ctx
 				if state.CloudDiscoveredModels != nil {
 					state.CloudDiscoveredModels.Set(nil)
 				}
+				if state.CloudDiscoveredMeta != nil {
+					state.CloudDiscoveredMeta.Set(nil)
+				}
 				if state.CloudDiscoverStatus != nil {
 					state.CloudDiscoverStatus.Set("")
 				}
@@ -1546,6 +1556,10 @@ func renderChooseAIAPIKeySubviewFor(state *OnboardingUIState, lang Language, ctx
 				visibleModels = cappedModels[:onbModelLimit]
 				hiddenCount = len(cappedModels) - onbModelLimit
 			}
+			var discMeta map[string]speech.DiscoveredModel
+			if discoveryMatchesURL && state.CloudDiscoveredMeta != nil {
+				discMeta = state.CloudDiscoveredMeta.Get()
+			}
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 				for _, preset := range visibleModels {
 					m := preset
@@ -1558,7 +1572,12 @@ func renderChooseAIAPIKeySubviewFor(state *OnboardingUIState, lang Language, ctx
 						fg = tokAccentInk
 						bc = tokAccent
 					}
-					capTags := modelCapabilityTags(lang, m, platform, false)
+					var dmPtr *speech.DiscoveredModel
+					if dm, ok := discMeta[strings.ToLower(strings.TrimSpace(m))]; ok {
+						cp := dm
+						dmPtr = &cp
+					}
+					capTags := modelCapabilityTagsWithDiscovered(lang, m, platform, false, dmPtr)
 					ui.Row().Style(
 						s.Padding(s.Pad(4, 10)),
 						s.Gap(5),

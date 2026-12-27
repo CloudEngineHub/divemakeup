@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/config"
+	"github.com/web-casa/divemakeup/internal/media/speech"
 )
 
 // V030ModelSection modularizes all Phase 1 (v0.3.0) multi-tier model signals (Profile,
@@ -57,6 +59,7 @@ type V030ModelSection struct {
 
 	// v0.7.16 Cloud /v1/models live discovery for Custom Primary / Planner / Grounding roles.
 	CloudDiscoveredModels *ui.Signal[[]string]
+	CloudDiscoveredMeta   *ui.Signal[map[string]speech.DiscoveredModel]
 	CloudDiscoverRole     *ui.Signal[string]
 	CloudDiscoverURL      *ui.Signal[string]
 	CloudDiscoverBusy     *ui.Signal[bool]
@@ -120,6 +123,7 @@ func NewV030ModelSection(cfg config.Config) *V030ModelSection {
 		PlannerCLIBridgeTier2OptIn: ui.NewSignal(cliBridgeTier2),
 		CLIAgents:                  ui.NewSignalFunc[[]OnboardingCLIAgent](nil, slices.Equal),
 		CloudDiscoveredModels:      ui.NewSignalFunc[[]string](nil, slices.Equal),
+		CloudDiscoveredMeta:        ui.NewSignalFunc[map[string]speech.DiscoveredModel](nil, maps.Equal),
 		CloudDiscoverRole:          ui.NewSignal(""),
 		CloudDiscoverURL:           ui.NewSignal(""),
 		CloudDiscoverBusy:          ui.NewSignal(false),

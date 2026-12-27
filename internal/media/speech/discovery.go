@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -127,15 +128,19 @@ func FetchModels(ctx context.Context, opts DiscoverOptions) ([]DiscoveredModel, 
 		return nil, err
 	}
 	var payload struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data []discoveredModelWire `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, errors.New("discovery: invalid /models JSON")
 	}
-	out := make([]DiscoveredModel, 0, len(payload.Data))
+	type candidate struct {
+		dm       DiscoveredModel
+		hasKnown bool
+	}
+	const maxScannedModelsCount = 2000
+	cands := make([]candidate, 0, min(len(payload.Data), maxDiscoveredModelsCount))
 	seen := make(map[string]struct{}, len(payload.Data))
+	needsPropsProbe := false
 	for _, item := range payload.Data {
 		id := strings.TrimSpace(item.ID)
 		if !isValidDiscoveredModelID(id) {
@@ -146,9 +151,20 @@ func FetchModels(ctx context.Context, opts DiscoverOptions) ([]DiscoveredModel, 
 		}
 		seen[id] = struct{}{}
 		caps := config.InferModelCapabilities(id, "")
+		if opts.ExcludeAudioOnly && caps.AudioOnly {
+			continue
+		}
+		knownMod, serverVision := parseServerVisionModality(item)
+		vision := caps.Vision
+		if knownMod {
+			vision = serverVision
+		}
+		if !knownMod || !serverVision {
+			needsPropsProbe = true
+		}
 		dm := DiscoveredModel{
 			ID:             id,
-			VisionCapable:  caps.Vision || heuristicVisionCapable(id),
+			VisionCapable:  vision,
 			ReasoningModel: caps.Reasoning || heuristicReasoningModel(id),
 			VoiceCapable:   caps.Voice,
 			AudioOnly:      caps.AudioOnly,
@@ -157,19 +173,229 @@ func FetchModels(ctx context.Context, opts DiscoverOptions) ([]DiscoveredModel, 
 		if dm.AudioOnly {
 			dm.VisionCapable = false
 		}
-		if opts.ExcludeAudioOnly && dm.AudioOnly {
+		cands = append(cands, candidate{dm: dm, hasKnown: knownMod && serverVision})
+		if len(cands) >= maxScannedModelsCount {
+			break
+		}
+	}
+	if needsPropsProbe && opts.Protocol != config.CustomProtocolAnthropic && config.IsLoopbackEndpoint(norm) {
+		if propsVision, propsModelBase, ok := fetchLlamaCppPropsVision(ctx, client, norm, trimmedKey); ok && propsVision {
+			singleModel := len(cands) == 1
+			propsStem := normalizeLlamaModelStem(propsModelBase)
+			for i := range cands {
+				if cands[i].hasKnown || cands[i].dm.AudioOnly {
+					continue
+				}
+				idStem := normalizeLlamaModelStem(cands[i].dm.ID)
+				if singleModel ||
+					(propsModelBase != "" && (strings.EqualFold(filepath.Base(cands[i].dm.ID), propsModelBase) || strings.EqualFold(cands[i].dm.ID, propsModelBase))) ||
+					(propsStem != "" && idStem != "" && strings.EqualFold(idStem, propsStem)) {
+					cands[i].dm.VisionCapable = true
+				}
+			}
+		}
+	}
+	out := make([]DiscoveredModel, 0, min(len(cands), maxDiscoveredModelsCount))
+	for _, c := range cands {
+		if opts.ExcludeAudioOnly && c.dm.AudioOnly {
 			continue
 		}
-		if opts.VisionOnly && !dm.VisionCapable {
+		if opts.VisionOnly && !c.dm.VisionCapable {
 			continue
 		}
-		out = append(out, dm)
+		out = append(out, c.dm)
 		if len(out) >= maxDiscoveredModelsCount {
 			break
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+func normalizeLlamaModelStem(s string) string {
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(strings.ReplaceAll(s, "\\", "/"))))
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	base = strings.TrimSuffix(base, ".gguf")
+	for _, sep := range []string{"-q", "_q", "-iq", "_iq"} {
+		if idx := strings.LastIndex(base, sep); idx > 0 && idx+len(sep) < len(base) && base[idx+len(sep)] >= '0' && base[idx+len(sep)] <= '9' {
+			base = base[:idx]
+			break
+		}
+	}
+	for _, suf := range []string{"-bf16", "_bf16", "-fp16", "_fp16", "-f16", "_f16", "-f32", "_f32"} {
+		base = strings.TrimSuffix(base, suf)
+	}
+	return strings.TrimRight(base, "-_")
+}
+
+type discoveredModelWire struct {
+	ID           string `json:"id"`
+	Architecture *struct {
+		Modality        string   `json:"modality"`
+		InputModalities []string `json:"input_modalities"`
+	} `json:"architecture"`
+	InputModalities []string        `json:"input_modalities"`
+	Modalities      json.RawMessage `json:"modalities"`
+	Capabilities    json.RawMessage `json:"capabilities"`
+	Vision          *bool           `json:"vision"`
+	SupportsVision  *bool           `json:"supports_vision"`
+}
+
+func modalitySliceHasVision(items []string) bool {
+	for _, raw := range items {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		switch tok {
+		case "image", "images", "vision", "video", "multimodal":
+			return true
+		}
+	}
+	return false
+}
+
+func parseModalityRaw(raw json.RawMessage) (known, vision bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, false
+	}
+	if trimmed[0] == '[' {
+		var list []string
+		if json.Unmarshal(trimmed, &list) == nil && len(list) > 0 {
+			return true, modalitySliceHasVision(list)
+		}
+		return false, false
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			Vision     *bool    `json:"vision"`
+			Image      *bool    `json:"image"`
+			Multimodal *bool    `json:"multimodal"`
+			Input      []string `json:"input"`
+		}
+		if json.Unmarshal(trimmed, &obj) != nil {
+			return false, false
+		}
+		if obj.Vision != nil && *obj.Vision || obj.Image != nil && *obj.Image || obj.Multimodal != nil && *obj.Multimodal {
+			return true, true
+		}
+		if len(obj.Input) > 0 {
+			return true, modalitySliceHasVision(obj.Input)
+		}
+		if obj.Vision != nil || obj.Image != nil || obj.Multimodal != nil {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func parseServerVisionModality(item discoveredModelWire) (known, vision bool) {
+	sawKnown := false
+	if item.SupportsVision != nil {
+		if *item.SupportsVision {
+			return true, true
+		}
+		sawKnown = true
+	}
+	if item.Vision != nil {
+		if *item.Vision {
+			return true, true
+		}
+		sawKnown = true
+	}
+	if item.Architecture != nil {
+		if len(item.Architecture.InputModalities) > 0 {
+			if modalitySliceHasVision(item.Architecture.InputModalities) {
+				return true, true
+			}
+			sawKnown = true
+		}
+		if mod := strings.ToLower(strings.TrimSpace(item.Architecture.Modality)); mod != "" {
+			inPart := mod
+			if idx := strings.Index(mod, "->"); idx >= 0 {
+				inPart = mod[:idx]
+			}
+			if strings.Contains(inPart, "image") || strings.Contains(inPart, "vision") || strings.Contains(inPart, "video") {
+				return true, true
+			}
+			sawKnown = true
+		}
+	}
+	if len(item.InputModalities) > 0 {
+		if modalitySliceHasVision(item.InputModalities) {
+			return true, true
+		}
+		sawKnown = true
+	}
+	if k, v := parseModalityRaw(item.Modalities); k {
+		if v {
+			return true, true
+		}
+		sawKnown = true
+	}
+	if k, v := parseModalityRaw(item.Capabilities); k {
+		if v {
+			return true, true
+		}
+		sawKnown = true
+	}
+	return sawKnown, false
+}
+
+func fetchLlamaCppPropsVision(ctx context.Context, client *http.Client, normBase string, trimmedKey []byte) (vision bool, modelBase string, ok bool) {
+	root := strings.TrimRight(strings.TrimSpace(normBase), "/")
+	lower := strings.ToLower(root)
+	for _, suffix := range []string{"/chat/completions", "/completions", "/responses", "/messages", "/models"} {
+		if strings.HasSuffix(lower, suffix) {
+			root = strings.TrimRight(root[:len(root)-len(suffix)], "/")
+			lower = strings.ToLower(root)
+			break
+		}
+	}
+	for _, prefix := range []string{"/api/v1", "/v1"} {
+		if strings.HasSuffix(lower, prefix) {
+			root = strings.TrimRight(root[:len(root)-len(prefix)], "/")
+			break
+		}
+	}
+	if root == "" {
+		return false, "", false
+	}
+	pctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, root+"/props", nil)
+	if err != nil {
+		return false, "", false
+	}
+	if len(trimmedKey) > 0 {
+		req.Header.Set("Authorization", "Bearer "+string(trimmedKey))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return false, "", false
+	}
+	var props struct {
+		Modalities struct {
+			Vision bool `json:"vision"`
+		} `json:"modalities"`
+		ModelPath string `json:"model_path"`
+	}
+	if err := json.Unmarshal(raw, &props); err != nil {
+		return false, "", false
+	}
+	base := ""
+	if mp := strings.TrimSpace(props.ModelPath); mp != "" {
+		base = filepath.Base(strings.ReplaceAll(mp, "\\", "/"))
+	}
+	return props.Modalities.Vision, base, true
 }
 
 func fetchOllamaModels(ctx context.Context, client *http.Client, root string, allowRemote, visionOnly, excludeAudioOnly bool) ([]DiscoveredModel, bool, error) {
@@ -304,23 +530,7 @@ func ValidateOllamaModelLocal(ctx context.Context, baseURL, modelName string, al
 }
 
 func heuristicVisionCapable(id string) bool {
-	if config.IsKnownAudioOnlyModel(id) || config.IsKnownTextOnlyModel(id) {
-		return false
-	}
-	l := strings.ToLower(id)
-	for _, tok := range []string{
-		"nex-n2.6", "vl", "vision", "omni", "gpt-4o", "gpt-5", "gpt-6", "gpt-realtime", "gpt-live",
-		"claude-3", "claude-4", "claude-5", "claude-sonnet", "claude-opus", "claude-haiku", "claude-fable",
-		"gemini", "gemma4", "gemma-4", "llava", "minicpm", "pixtral", "ui-tars", "gui-actor", "dexter",
-		"glm-4.6v", "glm-5v", "glm-5.4", "glm-5.3-flash", "deepseek-v4.1", "deepseek-flash",
-		"kimi-k3", "minimax-m4", "minimax-m3", "mimo-v2.6", "muse-ember", "subq-savant",
-		"qwen3.5", "qwen3.8", "qwen4",
-	} {
-		if strings.Contains(l, tok) {
-			return true
-		}
-	}
-	return false
+	return config.InferModelCapabilities(id, "").Vision
 }
 
 func heuristicReasoningModel(id string) bool {

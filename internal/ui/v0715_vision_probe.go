@@ -33,6 +33,7 @@ type VisionProbeOutcome string
 const (
 	VisionProbeOK                  VisionProbeOutcome = "ok"
 	VisionProbeTextOnlyUnsupported VisionProbeOutcome = "text_only_or_unsupported"
+	VisionProbeMissingMMProj       VisionProbeOutcome = "missing_mmproj"
 	VisionProbeUnconfigured        VisionProbeOutcome = "unconfigured"
 	VisionProbeFailed              VisionProbeOutcome = "failed"
 )
@@ -85,7 +86,7 @@ func BuildSynthetic4ColorJPEG() ([]byte, error) {
 // quadrant colors in their actual quadrant positions (TL=red, TR=green, BL=blue, BR=yellow)
 // while rejecting text-only refusal replies ("cannot see", "cannot tell", "no image").
 func Verify4ColorVisionReply(reply string) (matched int, ok bool) {
-	low := strings.ToLower(reply)
+	low := strings.ToLower(config.StripThinkBlocksOutsideQuotes(reply))
 	for _, neg := range []string{
 		"cannot see", "can't see", "cannot tell", "can't tell",
 		"unable to view", "unable to see", "no image", "text-only", "text only",
@@ -268,15 +269,17 @@ func resolveVisionProbeTarget(cfg config.Config, secrets config.SecretReader) (v
 			fbs = append(fbs, fb)
 		}
 		k, ok := resolveKey(base, config.SecretKeyCustomAPIKey, fbs...)
-		if !ok {
+		if ok {
+			return visionProbeTarget{
+				protocol: cfg.Provider.EffectiveCustomProtocol(),
+				baseURL:  base,
+				model:    strings.TrimSpace(cfg.Provider.CustomModel),
+				apiKey:   k,
+			}, true
+		}
+		if !cfg.LocalLLM.Enabled {
 			return visionProbeTarget{}, false
 		}
-		return visionProbeTarget{
-			protocol: cfg.Provider.EffectiveCustomProtocol(),
-			baseURL:  base,
-			model:    strings.TrimSpace(cfg.Provider.CustomModel),
-			apiKey:   k,
-		}, true
 	}
 
 	// 3. Built-in Gemini API key -> Gemini generateContent REST vision endpoint.
@@ -309,7 +312,27 @@ func resolveVisionProbeTarget(cfg config.Config, secrets config.SecretReader) (v
 		}, true
 	}
 
-	// 5. Fallback: if Planner has a configured base URL + model even if disabled, avoid silently guessing.
+	// 5. Built-in / managed Local LLM fallback when LocalLLM is enabled without explicit CustomBaseURL/Model
+	// (embedded llama-server, Ollama, LM Studio, Lemonade, oMLX).
+	if cfg.LocalLLM.Enabled && (cfg.Provider.Active == "" || cfg.Provider.Active == config.ProviderMock || cfg.Provider.Active == config.ProviderCustom) {
+		base := cfg.LocalLLM.LoopbackBaseURL()
+		model := cfg.LocalLLM.EffectiveModelForMode(cfg.LocalLLM.EffectiveRuntimeMode())
+		if strings.TrimSpace(base) == "" || strings.TrimSpace(model) == "" {
+			return visionProbeTarget{}, false
+		}
+		k, ok := resolveKey(base, "")
+		if !ok {
+			return visionProbeTarget{}, false
+		}
+		return visionProbeTarget{
+			protocol: config.CustomProtocolOpenAI,
+			baseURL:  base,
+			model:    strings.TrimSpace(model),
+			apiKey:   k,
+		}, true
+	}
+
+	// 6. Fallback: if Planner has a configured base URL + model even if disabled, avoid silently guessing.
 	return visionProbeTarget{}, false
 }
 
@@ -341,8 +364,9 @@ func RunSyntheticVisionProbe(ctx context.Context, cfg config.Config, secrets con
 	b64 := base64.StdEncoding.EncodeToString(jpg)
 
 	var (
-		endpoint string
-		bodyObj  any
+		endpoint         string
+		bodyObj          map[string]any
+		thinkingInjected bool
 	)
 	switch {
 	case target.isGemini:
@@ -356,7 +380,7 @@ func RunSyntheticVisionProbe(ctx context.Context, cfg config.Config, secrets con
 					},
 				},
 			},
-			"generationConfig": map[string]any{"maxOutputTokens": 64, "temperature": 0},
+			"generationConfig": map[string]any{"maxOutputTokens": 256, "temperature": 0},
 		}
 	case target.protocol == config.CustomProtocolAnthropic:
 		if strings.HasSuffix(cleanBase, "/messages") {
@@ -366,7 +390,7 @@ func RunSyntheticVisionProbe(ctx context.Context, cfg config.Config, secrets con
 		}
 		bodyObj = map[string]any{
 			"model":      target.model,
-			"max_tokens": 64,
+			"max_tokens": 256,
 			"messages": []map[string]any{
 				{
 					"role": "user",
@@ -385,7 +409,7 @@ func RunSyntheticVisionProbe(ctx context.Context, cfg config.Config, secrets con
 		}
 		bodyObj = map[string]any{
 			"model":             target.model,
-			"max_output_tokens": 64,
+			"max_output_tokens": 256,
 			"input": []map[string]any{
 				{
 					"role": "user",
@@ -404,7 +428,7 @@ func RunSyntheticVisionProbe(ctx context.Context, cfg config.Config, secrets con
 		}
 		bodyObj = map[string]any{
 			"model":      target.model,
-			"max_tokens": 64,
+			"max_tokens": 256,
 			"messages": []map[string]any{
 				{
 					"role": "user",
@@ -415,53 +439,79 @@ func RunSyntheticVisionProbe(ctx context.Context, cfg config.Config, secrets con
 				},
 			},
 		}
-	}
-
-	payload, err := json.Marshal(bodyObj)
-	if err != nil {
-		return VisionProbeResult{Outcome: VisionProbeFailed}
-	}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return VisionProbeResult{Outcome: VisionProbeFailed}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if trimmedKey := bytes.TrimSpace(target.apiKey); len(trimmedKey) > 0 {
-		switch {
-		case target.isGemini:
-			req.Header.Set("x-goog-api-key", string(trimmedKey))
-		case target.protocol == config.CustomProtocolAnthropic:
-			req.Header.Set("x-api-key", string(trimmedKey))
-			req.Header.Set("anthropic-version", "2023-06-01")
-		default:
-			req.Header.Set("Authorization", "Bearer "+string(trimmedKey))
-		}
+		thinkingInjected = config.ApplyDisableThinkingForModel(bodyObj, endpoint, target.model, cfg.LocalLLM)
 	}
 
 	cli := httpClient
 	if cli == nil {
 		cli = newVisionProbeHTTPClient()
 	}
-	t0 := time.Now()
-	resp, err := cli.Do(req)
-	latMS := time.Since(t0).Milliseconds()
-	if err != nil {
-		return VisionProbeResult{Outcome: VisionProbeFailed, LatencyMS: latMS}
+	sendProbe := func(obj map[string]any) (int, []byte, int64, error) {
+		payload, mErr := json.Marshal(obj)
+		if mErr != nil {
+			return 0, nil, 0, mErr
+		}
+		req, rErr := http.NewRequestWithContext(probeCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if rErr != nil {
+			return 0, nil, 0, rErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if trimmedKey := bytes.TrimSpace(target.apiKey); len(trimmedKey) > 0 {
+			switch {
+			case target.isGemini:
+				req.Header.Set("x-goog-api-key", string(trimmedKey))
+			case target.protocol == config.CustomProtocolAnthropic:
+				req.Header.Set("x-api-key", string(trimmedKey))
+				req.Header.Set("anthropic-version", "2023-06-01")
+			default:
+				req.Header.Set("Authorization", "Bearer "+string(trimmedKey))
+			}
+		}
+		t0 := time.Now()
+		resp, dErr := cli.Do(req)
+		latMS := time.Since(t0).Milliseconds()
+		if dErr != nil {
+			return 0, nil, latMS, dErr
+		}
+		defer resp.Body.Close()
+		raw, ioErr := io.ReadAll(io.LimitReader(resp.Body, visionProbeMaxResponseBytes+1))
+		if ioErr != nil || len(raw) > visionProbeMaxResponseBytes {
+			return resp.StatusCode, nil, latMS, errors.New("vision probe: response read failed")
+		}
+		return resp.StatusCode, raw, latMS, nil
 	}
-	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, visionProbeMaxResponseBytes+1))
-	if err != nil || len(raw) > visionProbeMaxResponseBytes {
-		return VisionProbeResult{Outcome: VisionProbeFailed, LatencyMS: latMS, HTTPStatus: resp.StatusCode}
+	statusCode, raw, latMS, err := sendProbe(bodyObj)
+	totalLatMS := latMS
+	if err != nil {
+		return VisionProbeResult{Outcome: VisionProbeFailed, LatencyMS: totalLatMS, HTTPStatus: statusCode}
 	}
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusUnprocessableEntity {
-		return VisionProbeResult{Outcome: VisionProbeTextOnlyUnsupported, LatencyMS: latMS, HTTPStatus: resp.StatusCode}
+	if config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(raw) {
+		return VisionProbeResult{Outcome: VisionProbeMissingMMProj, LatencyMS: totalLatMS, HTTPStatus: statusCode}
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return VisionProbeResult{Outcome: VisionProbeUnconfigured, LatencyMS: latMS, HTTPStatus: resp.StatusCode}
+	if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && thinkingInjected && !config.IsExplicitVisionUnsupportedError(raw) && probeCtx.Err() == nil {
+		config.StripInjectedDisableThinkingPayload(bodyObj, !config.IsOpenCodeEndpoint(endpoint))
+		statusCode, raw, latMS, err = sendProbe(bodyObj)
+		totalLatMS += latMS
+		if err != nil {
+			return VisionProbeResult{Outcome: VisionProbeFailed, LatencyMS: totalLatMS, HTTPStatus: statusCode}
+		}
+		if config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(raw) {
+			return VisionProbeResult{Outcome: VisionProbeMissingMMProj, LatencyMS: totalLatMS, HTTPStatus: statusCode}
+		}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return VisionProbeResult{Outcome: VisionProbeFailed, LatencyMS: latMS, HTTPStatus: resp.StatusCode}
+	if statusCode == http.StatusUnsupportedMediaType ||
+		((statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && config.IsExplicitVisionUnsupportedError(raw)) {
+		return VisionProbeResult{Outcome: VisionProbeTextOnlyUnsupported, LatencyMS: totalLatMS, HTTPStatus: statusCode}
+	}
+	if statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity {
+		return VisionProbeResult{Outcome: VisionProbeFailed, LatencyMS: totalLatMS, HTTPStatus: statusCode}
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return VisionProbeResult{Outcome: VisionProbeUnconfigured, LatencyMS: totalLatMS, HTTPStatus: statusCode}
+	}
+	if statusCode < 200 || statusCode >= 300 {
+		return VisionProbeResult{Outcome: VisionProbeFailed, LatencyMS: totalLatMS, HTTPStatus: statusCode}
 	}
 
 	replyText := extractVisionProbeReplyText(raw)
@@ -469,16 +519,16 @@ func RunSyntheticVisionProbe(ctx context.Context, cfg config.Config, secrets con
 	if !passed {
 		return VisionProbeResult{
 			Outcome:       VisionProbeTextOnlyUnsupported,
-			LatencyMS:     latMS,
+			LatencyMS:     totalLatMS,
 			MatchedColors: matched,
-			HTTPStatus:    resp.StatusCode,
+			HTTPStatus:    statusCode,
 		}
 	}
 	return VisionProbeResult{
 		Outcome:       VisionProbeOK,
-		LatencyMS:     latMS,
+		LatencyMS:     totalLatMS,
 		MatchedColors: matched,
-		HTTPStatus:    resp.StatusCode,
+		HTTPStatus:    statusCode,
 	}
 }
 

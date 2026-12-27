@@ -630,21 +630,22 @@ func QuickInputWindowOptions(state *QuickInputState) mygo.WindowOptions {
 		w, h = state.DesiredSizePeek()
 	}
 	return mygo.WindowOptions{
-		Title:          title,
-		Width:          w,
-		Height:         h,
-		UseContentSize: true,
-		Frameless:      true,
-		Transparent:    true,
-		DisableShadow:  true,
-		AlwaysOnTop:    true,
-		Panel:          false,
-		SkipTaskbar:    true,
-		Hidden:         true,
-		DisableResize:  true,
-		Vibrancy:       mygo.VibrancyNone,
-		CornerRadius:   0,
-		Content:        ui.View(func() { RenderQuickInput(state) }),
+		Title:           title,
+		Width:           w,
+		Height:          h,
+		UseContentSize:  true,
+		Frameless:       true,
+		Transparent:     true,
+		DisableShadow:   true,
+		AlwaysOnTop:     true,
+		Panel:           false,
+		SkipTaskbar:     true,
+		Hidden:          true,
+		DisableResize:   true,
+		AutoHideMenuBar: true,
+		Vibrancy:        mygo.VibrancyNone,
+		CornerRadius:    0,
+		Content:         ui.View(func() { RenderQuickInput(state) }),
 	}
 }
 

@@ -12424,6 +12424,11 @@ func (a *DesktopApp) Run() error {
 	defer offQuitCanceled()
 
 	mygo.App.WhenReady(func() {
+		if runtime.GOOS == "linux" {
+			if err := mygo.Theme.SetGTKCSS(LinuxTransparentWindowGTKCSS); err != nil && a.Logger != nil {
+				a.Logger.Debug("SetGTKCSS skipped", "err", err)
+			}
+		}
 		// Wire live OS cursor screen-point source for the Option 1A 60fps mouse-following AI cursor
 		// companion. MyGo's Screen.CursorScreenPoint dispatches safely via onMainValue and returns
 		// logical DIPs on macOS, Windows, and Linux X11; Wayland forbids global pointer queries.
@@ -12977,6 +12982,11 @@ func (a *DesktopApp) Run() error {
 
 		// 2. Compact pixel-flush focusable IslandSheet window (QuickInput + Streaming Reply + 8-row QuickSettings).
 		inputWin = mygo.NewWindow(IslandSheetWindowOptions(a.QuickInput))
+		// Keep frameless HUD sheet free of any injected app menu bar on Linux/Windows while
+		// preserving the application menu & shortcuts on standard titled windows (Issue #47).
+		if runtime.GOOS != "darwin" {
+			inputWin.SetMenu(mygo.NewMenu(nil))
+		}
 		applyWindowAppIcon(inputWin)
 		applyNormalWindowProtection(inputWin, hideFromShare, false)
 		closeIslandSheetWithMode := func(hideBar bool) {

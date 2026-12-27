@@ -166,6 +166,16 @@ var v0715I18nDict = map[string]locale8{
 		es: "El modelo no leyó la imagen (solo texto o no compatible)",
 		fr: "Le modèle n'a pas lu l'image (texte seul ou non pris en charge)",
 	},
+	"selfcheck_vision_mmproj": {
+		zh: "llama.cpp 未加载 --mmproj 视觉投影文件",
+		tw: "llama.cpp 未載入 --mmproj 視覺投影檔案",
+		en: "llama.cpp missing --mmproj vision projector",
+		ja: "llama.cpp に --mmproj 視覚プロジェクターが未読み込みです",
+		de: "llama.cpp: --mmproj Vision-Projektor fehlt",
+		ko: "llama.cpp에 --mmproj 비전 프로젝터가 로드되지 않았습니다",
+		es: "Falta el proyector de visión --mmproj en llama.cpp",
+		fr: "Projecteur vision --mmproj manquant dans llama.cpp",
+	},
 	"selfcheck_vision_unconfigured": {
 		zh: "未配置 API 密钥或视觉模型",
 		tw: "未設定 API 金鑰或視覺模型",

@@ -50,6 +50,9 @@ func TestWindowOptionsPlatformSafety(t *testing.T) {
 				t.Errorf("%s: standard titled window must use CornerRadius=0, got %d", tc.name, tc.opts.CornerRadius)
 			}
 		}
+		if tc.opts.Frameless && !tc.opts.Panel && !tc.opts.AutoHideMenuBar {
+			t.Errorf("%s: frameless non-panel window must set AutoHideMenuBar=true (Issue #47)", tc.name)
+		}
 		if tc.opts.Frameless && tc.opts.Transparent && runtime.GOOS == "windows" {
 			if tc.opts.Vibrancy != mygo.VibrancyNone {
 				t.Errorf("%s: windows frameless transparent window must use VibrancyNone, got %v", tc.name, tc.opts.Vibrancy)
@@ -137,9 +140,27 @@ func f() mygo.WindowOptions {
 			src: `package p
 import "github.com/egoist/mygo"
 func f() mygo.WindowOptions {
-	return mygo.WindowOptions{Frameless: true, Vibrancy: mygo.VibrancyHUDWindow, CornerRadius: 12}
+	return mygo.WindowOptions{Frameless: true, AutoHideMenuBar: true, Vibrancy: mygo.VibrancyHUDWindow, CornerRadius: 12}
 }`,
 			wantCount: 0,
+		},
+		{
+			name: "ok_frameless_panel_without_autohide",
+			src: `package p
+import "github.com/egoist/mygo"
+func f() mygo.WindowOptions {
+	return mygo.WindowOptions{Frameless: true, Panel: true, Transparent: true, Vibrancy: mygo.VibrancyNone, CornerRadius: 0}
+}`,
+			wantCount: 0,
+		},
+		{
+			name: "bad_frameless_nonpanel_without_autohide",
+			src: `package p
+import "github.com/egoist/mygo"
+func f() mygo.WindowOptions {
+	return mygo.WindowOptions{Frameless: true, Panel: false, Transparent: true, Vibrancy: mygo.VibrancyNone, CornerRadius: 0}
+}`,
+			wantCount: 1,
 		},
 		{
 			name: "ok_titlebar_hidden",
@@ -164,7 +185,7 @@ func f() mygo.WindowOptions {
 			src: `package p
 import "github.com/egoist/mygo"
 func f() mygo.WindowOptions {
-	return mygo.WindowOptions{Frameless: true, Transparent: true, Vibrancy: mygo.VibrancyAcrylic}
+	return mygo.WindowOptions{Frameless: true, AutoHideMenuBar: true, Transparent: true, Vibrancy: mygo.VibrancyAcrylic}
 }`,
 			wantCount: 1,
 		},
@@ -173,7 +194,7 @@ func f() mygo.WindowOptions {
 			src: `package p
 import "github.com/egoist/mygo"
 func f() mygo.WindowOptions {
-	return mygo.WindowOptions{Frameless: true, Transparent: true, Vibrancy: PlatformVibrancyForOS(runtime.GOOS, true), CornerRadius: int(PlatformBarRadius())}
+	return mygo.WindowOptions{Frameless: true, AutoHideMenuBar: true, Transparent: true, Vibrancy: PlatformVibrancyForOS(runtime.GOOS, true), CornerRadius: int(PlatformBarRadius())}
 }`,
 			wantCount: 1,
 		},
@@ -182,7 +203,7 @@ func f() mygo.WindowOptions {
 			src: `package p
 import "github.com/egoist/mygo"
 func f() mygo.WindowOptions {
-	return mygo.WindowOptions{Frameless: true, Transparent: true, CornerRadius: 12}
+	return mygo.WindowOptions{Frameless: true, AutoHideMenuBar: true, Transparent: true, CornerRadius: 12}
 }`,
 			wantCount: 1,
 		},
@@ -191,7 +212,7 @@ func f() mygo.WindowOptions {
 			src: `package p
 import "github.com/egoist/mygo"
 func f() mygo.WindowOptions {
-	return mygo.WindowOptions{Frameless: true, Transparent: true, Vibrancy: PlatformVibrancyForOS(runtime.GOOS, true), CornerRadius: PlatformFloatingCornerRadius(runtime.GOOS)}
+	return mygo.WindowOptions{Frameless: true, AutoHideMenuBar: true, Transparent: true, Vibrancy: PlatformVibrancyForOS(runtime.GOOS, true), CornerRadius: PlatformFloatingCornerRadius(runtime.GOOS)}
 }`,
 			wantCount: 0,
 		},
@@ -324,6 +345,8 @@ func checkWindowOptionsLiteralsInFile(fset *token.FileSet, file *ast.File) []str
 		}
 		frameless := false
 		transparent := false
+		panel := false
+		autoHideMenuBar := false
 		hiddenTitleBar := false
 		var badVibrancy ast.Expr
 		var badFloatingVibrancy ast.Expr
@@ -344,6 +367,10 @@ func checkWindowOptionsLiteralsInFile(fset *token.FileSet, file *ast.File) []str
 				frameless = isBoolTrueExpr(kv.Value)
 			case "Transparent":
 				transparent = isBoolTrueExpr(kv.Value)
+			case "Panel":
+				panel = isBoolTrueExpr(kv.Value)
+			case "AutoHideMenuBar":
+				autoHideMenuBar = isBoolTrueExpr(kv.Value)
 			case "TitleBarStyle":
 				hiddenTitleBar = isSelectorFromAliases(kv.Value, aliases, "TitleBarHidden", "TitleBarHiddenInset")
 			case "Vibrancy":
@@ -364,6 +391,9 @@ func checkWindowOptionsLiteralsInFile(fset *token.FileSet, file *ast.File) []str
 		}
 
 		pos := fset.Position(comp.Pos())
+		if frameless && !panel && !autoHideMenuBar {
+			violations = append(violations, fmt.Sprintf("%s: frameless non-panel WindowOptions must set AutoHideMenuBar: true (Issue #47)", pos))
+		}
 		if !frameless && !hiddenTitleBar {
 			if badVibrancy != nil {
 				violations = append(violations, fmt.Sprintf("%s: standard titled WindowOptions must not set non-none Vibrancy", pos))

@@ -1858,18 +1858,18 @@ func (p *OpenAICompatPlanner) sendChatPayload(ctx context.Context, taskID string
 			}
 		}
 	}
-	// Bounded single HTTP 400/422 compatibility retry for strict reasoning gateways or text-only models.
+	// Fail fast with actionable guidance when llama-server rejects image input due to missing --mmproj.
+	if wireImages > 0 && config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(rawResp) {
+		return "", nil, baseMeta, fmt.Errorf("classic %s: %s (HTTP %d)", providerLabel, config.ErrLlamaCppMMProjMissingMsg, statusCode)
+	}
+	// Bounded HTTP 400/422 compatibility retry for strict reasoning gateways or text-only models.
 	if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && ctx.Err() == nil {
 		errLower := strings.ToLower(string(rawResp))
 		retryObj := clonePlannerBody(bodyObj)
 		changed := false
 		imagesStripped := false
 
-		if wireImages > 0 && (strings.Contains(errLower, "image_url") ||
-			strings.Contains(errLower, "vision") ||
-			strings.Contains(errLower, "multimodal") ||
-			strings.Contains(errLower, "image") ||
-			strings.Contains(errLower, "modality")) {
+		if wireImages > 0 && config.IsExplicitVisionUnsupportedError(rawResp) {
 			if mList, ok := retryObj["messages"].([]map[string]any); ok && stripAllUserImagesChat(mList) {
 				changed = true
 				imagesStripped = true
@@ -1932,6 +1932,21 @@ func (p *OpenAICompatPlanner) sendChatPayload(ctx context.Context, taskID string
 			statusCode, retryAfter, rawResp, err = sendOnce(retryObj)
 			if err != nil {
 				return "", nil, baseMeta, err
+			}
+			if !imagesStripped && wireImages > 0 && statusCode >= 400 && ctx.Err() == nil {
+				if config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(rawResp) {
+					return "", nil, baseMeta, fmt.Errorf("classic %s: %s (HTTP %d)", providerLabel, config.ErrLlamaCppMMProjMissingMsg, statusCode)
+				}
+				if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && config.IsExplicitVisionUnsupportedError(rawResp) {
+					stripObj := clonePlannerBody(retryObj)
+					if mList, ok := stripObj["messages"].([]map[string]any); ok && stripAllUserImagesChat(mList) {
+						baseMeta.ImagesInWire = 0
+						statusCode, retryAfter, rawResp, err = sendOnce(stripObj)
+						if err != nil {
+							return "", nil, baseMeta, err
+						}
+					}
+				}
 			}
 		}
 	}
@@ -2996,13 +3011,11 @@ func (p *AnthropicCompatPlanner) sendAnthropicPayload(ctx context.Context, taskI
 			}
 		}
 	}
+	if wireImages > 0 && config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(rawResp) {
+		return nil, baseMeta, fmt.Errorf("classic %s: %s (HTTP %d)", providerLabel, config.ErrLlamaCppMMProjMissingMsg, statusCode)
+	}
 	if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && ctx.Err() == nil && wireImages > 0 {
-		errLower := strings.ToLower(string(rawResp))
-		if strings.Contains(errLower, "image") ||
-			strings.Contains(errLower, "vision") ||
-			strings.Contains(errLower, "multimodal") ||
-			strings.Contains(errLower, "media_type") ||
-			strings.Contains(errLower, "modality") {
+		if config.IsExplicitVisionUnsupportedError(rawResp) {
 			retryObj := clonePlannerBody(bodyObj)
 			if mList, ok := retryObj["messages"].([]map[string]any); ok && stripAllUserImagesAnthropic(mList) {
 				baseMeta.ImagesInWire = 0
@@ -3431,17 +3444,15 @@ func (p *OpenAIResponsesPlanner) sendResponsesPayload(ctx context.Context, taskI
 			}
 		}
 	}
+	if wireImages > 0 && config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(rawResp) {
+		return "", false, baseMeta, fmt.Errorf("classic %s: %s (HTTP %d)", providerLabel, config.ErrLlamaCppMMProjMissingMsg, statusCode)
+	}
 	if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && ctx.Err() == nil {
 		errLower := strings.ToLower(string(rawResp))
 		retryObj := clonePlannerBody(bodyObj)
 		changed := false
 		imagesStripped := false
-		if wireImages > 0 && (strings.Contains(errLower, "input_image") ||
-			strings.Contains(errLower, "image_url") ||
-			strings.Contains(errLower, "vision") ||
-			strings.Contains(errLower, "multimodal") ||
-			strings.Contains(errLower, "image") ||
-			strings.Contains(errLower, "modality")) {
+		if wireImages > 0 && config.IsExplicitVisionUnsupportedError(rawResp) {
 			if inList, ok := retryObj["input"].([]map[string]any); ok && stripAllUserImagesResponses(inList) {
 				changed = true
 				imagesStripped = true
@@ -3465,6 +3476,21 @@ func (p *OpenAIResponsesPlanner) sendResponsesPayload(ctx context.Context, taskI
 			statusCode, retryAfter, rawResp, err = sendOnce(retryObj)
 			if err != nil {
 				return "", false, baseMeta, err
+			}
+			if !imagesStripped && wireImages > 0 && statusCode >= 400 && ctx.Err() == nil {
+				if config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(rawResp) {
+					return "", false, baseMeta, fmt.Errorf("classic %s: %s (HTTP %d)", providerLabel, config.ErrLlamaCppMMProjMissingMsg, statusCode)
+				}
+				if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && config.IsExplicitVisionUnsupportedError(rawResp) {
+					stripObj := clonePlannerBody(retryObj)
+					if inList, ok := stripObj["input"].([]map[string]any); ok && stripAllUserImagesResponses(inList) {
+						baseMeta.ImagesInWire = 0
+						statusCode, retryAfter, rawResp, err = sendOnce(stripObj)
+						if err != nil {
+							return "", false, baseMeta, err
+						}
+					}
+				}
 			}
 		}
 	}

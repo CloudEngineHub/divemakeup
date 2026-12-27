@@ -187,7 +187,11 @@ func InferModelCapabilities(modelID string, platform PlatformID) ModelCapabiliti
 		for _, tok := range []string{
 			"nex-n2.6", "vl", "vision", "omni", "gpt-4o", "gpt-5", "gpt-6", "gpt-realtime", "gpt-live",
 			"claude-3", "claude-4", "claude-5", "claude-sonnet", "claude-opus", "claude-haiku", "claude-fable",
-			"gemini", "gemma4", "gemma-4", "llava", "minicpm", "pixtral", "ui-tars", "gui-actor", "dexter",
+			"gemini", "gemma-3-4b", "gemma-3-12b", "gemma-3-27b", "gemma3:4b", "gemma3:12b", "gemma3:27b", "gemma-3n", "gemma4", "gemma-4",
+			"llava", "minicpm", "pixtral", "ui-tars", "gui-actor", "dexter",
+			"smolvlm", "internvl", "mistral-small-3.1", "mistral-small-3.2", "ministral-3", "moondream", "molmo",
+			"phi-3.5-vision", "phi-4-multimodal", "llama-3.2-11b", "llama-3.2-90b", "llama-4",
+			"ovis2", "ovis1.6", "aria-ui", "janus-pro", "kimi-vl", "step-1v", "qvq",
 			"glm-4.6v", "glm-5v", "glm-5.4", "glm-5.3-flash", "deepseek-v4.1", "deepseek-flash",
 			"kimi-k3", "minimax-m4", "minimax-m3", "mimo-v2.6", "muse-ember", "subq-savant",
 			"qwen3.5", "qwen3.8", "qwen4",

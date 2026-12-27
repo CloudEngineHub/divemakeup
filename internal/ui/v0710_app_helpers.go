@@ -893,6 +893,8 @@ func (a *DesktopApp) runVisionProbeAsync() {
 		switch res.Outcome {
 		case VisionProbeOK:
 			postVision(false, fmt.Sprintf(v0715Label(lang, "selfcheck_vision_ok_fmt"), res.LatencyMS), "ok")
+		case VisionProbeMissingMMProj:
+			postVision(false, v0715Label(lang, "selfcheck_vision_mmproj"), "warn")
 		case VisionProbeTextOnlyUnsupported:
 			postVision(false, v0715Label(lang, "selfcheck_vision_text_only"), "warn")
 		case VisionProbeUnconfigured:

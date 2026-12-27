@@ -80,6 +80,78 @@ func (l LocalLLMConfig) EffectiveRuntimeMode() LocalRuntimeMode {
 	}
 }
 
+// ErrLlamaCppMMProjMissingMsg is the sanitized user-facing error returned when llama.cpp rejects
+// an image because the multimodal projector (--mmproj) was not loaded.
+const ErrLlamaCppMMProjMissingMsg = "llama.cpp server rejected image input because no vision projector (--mmproj) is loaded; restart llama-server with --mmproj <mmproj.gguf>"
+
+// IsLlamaCppMissingMMProjStatus reports whether statusCode is an HTTP status that llama-server
+// may return when rejecting an image due to missing --mmproj (never masking 401/403/404/429).
+func IsLlamaCppMissingMMProjStatus(statusCode int) bool {
+	switch statusCode {
+	case 400, 415, 422, 500:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLlamaCppMissingMMProjError reports whether an upstream error response body indicates that
+// llama-server is missing its multimodal projector (--mmproj).
+func IsLlamaCppMissingMMProjError(rawBody []byte) bool {
+	if len(rawBody) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(rawBody))
+	if strings.Contains(low, "mmproj") &&
+		(strings.Contains(low, "image") || strings.Contains(low, "vision") ||
+			strings.Contains(low, "multimodal") || strings.Contains(low, "projector") ||
+			strings.Contains(low, "provide") || strings.Contains(low, "load")) {
+		return true
+	}
+	return strings.Contains(low, "image input is not supported") &&
+		(strings.Contains(low, "provide") || strings.Contains(low, "projector") || strings.Contains(low, "hint:"))
+}
+
+// IsExplicitVisionUnsupportedError reports whether an upstream error response explicitly rejects
+// image/multimodal input (avoiding false positives on unrelated errors that merely contain the
+// word "image" or a model name containing "vision").
+func IsExplicitVisionUnsupportedError(rawBody []byte) bool {
+	if len(rawBody) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(rawBody))
+	for _, phrase := range []string{
+		"image_url",
+		"input_image",
+		"image input",
+		"input type image",
+		"image content is not supported",
+		"image(s) may be provided",
+		"images may be provided",
+		"does not support image",
+		"does not support images",
+		"do not support image",
+		"do not support images",
+		"doesn't support image",
+		"doesn't support images",
+		"does not support vision",
+		"do not support vision",
+		"doesn't support vision",
+		"vision is not supported",
+		"vision image unsupported",
+		"multimodal is not supported",
+		"multimodal input is not supported",
+		"images are not supported",
+		"modality",
+		"media_type",
+	} {
+		if strings.Contains(low, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 // EffectiveAccelerator returns the normalized hardware accelerator preference.
 func (l LocalLLMConfig) EffectiveAccelerator() LocalAccelerator {
 	switch l.Accelerator {

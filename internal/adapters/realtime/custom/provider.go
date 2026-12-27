@@ -565,6 +565,7 @@ func (p *Provider) runTurn(turnCtx, parentCtx context.Context, sid string, turnS
 		return
 	}
 
+	replyText = config.StripThinkBlocksOutsideQuotes(replyText)
 	cleanText, env, cmds := extractAnnotations(replyText, sid, in.Epoch, in.TurnID, obsID, dispRv, tgtRv, tileID)
 
 	p.mu.Lock()
@@ -795,6 +796,9 @@ func (p *Provider) callOpenAI(ctx context.Context, sessionID, baseURL, model str
 	if err != nil {
 		return "", nil, 0, 0, err
 	}
+	if jpegB64 != "" && config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(raw) {
+		return "", nil, 0, 0, errors.New("custom: " + config.ErrLlamaCppMMProjMissingMsg)
+	}
 	// At most ONE bounded compatibility retry without non-standard thinking fields or temperature
 	// if a strict third-party OpenAI-compatible gateway rejects them with HTTP 400/422 (Issue #10, #17).
 	if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && thinkingInjected && ctx.Err() == nil {
@@ -819,6 +823,9 @@ func (p *Provider) callOpenAI(ctx context.Context, sessionID, baseURL, model str
 		if quick && !p.opts.DisableThinking && statusCode == http.StatusOK {
 			p.noReasoningSwitch.Store(switchKey, true)
 		}
+	}
+	if jpegB64 != "" && config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(raw) {
+		return "", nil, 0, 0, errors.New("custom: " + config.ErrLlamaCppMMProjMissingMsg)
 	}
 	if err := classifyHTTPStatus(statusCode); err != nil {
 		return "", nil, 0, 0, err
@@ -935,6 +942,9 @@ func (p *Provider) callAnthropic(ctx context.Context, sessionID, baseURL, model 
 	if err != nil {
 		return "", 0, 0, errors.New("custom: failed to read upstream response")
 	}
+	if jpegB64 != "" && config.IsLlamaCppMissingMMProjStatus(resp.StatusCode) && config.IsLlamaCppMissingMMProjError(raw) {
+		return "", 0, 0, errors.New("custom: " + config.ErrLlamaCppMMProjMissingMsg)
+	}
 	if err := classifyHTTPStatus(resp.StatusCode); err != nil {
 		return "", 0, 0, err
 	}
@@ -1038,6 +1048,9 @@ func (p *Provider) callOpenAIResponses(ctx context.Context, sessionID, baseURL, 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if err != nil {
 		return "", 0, 0, errors.New("custom: failed to read upstream response")
+	}
+	if jpegB64 != "" && config.IsLlamaCppMissingMMProjStatus(resp.StatusCode) && config.IsLlamaCppMissingMMProjError(raw) {
+		return "", 0, 0, errors.New("custom: " + config.ErrLlamaCppMMProjMissingMsg)
 	}
 	if err := classifyHTTPStatus(resp.StatusCode); err != nil {
 		return "", 0, 0, err

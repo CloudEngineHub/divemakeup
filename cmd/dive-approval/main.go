@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2531,6 +2532,9 @@ func runPersistentApprovalUI(client *ipc.Client, logger *slog.Logger) {
 	defer offBeforeQuit()
 
 	mygo.App.SetLanguages("en", "zh-Hans", "zh-Hant", "ja", "de", "ko", "es", "fr")
+	if runtime.GOOS != "darwin" {
+		mygo.App.SetMenu(nil)
+	}
 	mygo.App.WhenReady(func() {
 		opts := ApprovalWindowOptions(model)
 		pos := safeApprovalWindowPosition(0, 0, false)
@@ -2820,6 +2824,9 @@ func runPersistentApprovalUI(client *ipc.Client, logger *slog.Logger) {
 
 func runSingleApprovalUI(model *ApprovalModel, logger *slog.Logger) {
 	mygo.App.SetLanguages("en", "zh-Hans", "zh-Hant", "ja", "de", "ko", "es", "fr")
+	if runtime.GOOS != "darwin" {
+		mygo.App.SetMenu(nil)
+	}
 	mygo.App.WhenReady(func() {
 		opts := ApprovalWindowOptions(model)
 		pos := safeApprovalWindowPosition(model.Prompt.TargetX, model.Prompt.TargetY, model.Prompt.HasTarget)

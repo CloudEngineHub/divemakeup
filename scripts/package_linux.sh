@@ -163,8 +163,10 @@ Linux Desktop Observation & Execution Preview:
 Runtime Libraries:
 - GTK 4 (libgtk-4-1 / gtk4) and Vulkan loader (libvulkan1 / vulkan-loader) are used when
   launching the graphical UI.
-- Optional: libsecret (keyring storage), grim (wlroots/Hyprland/Sway capture helper),
-  xdg-desktop-portal (Wayland ScreenCast / RemoteDesktop), alsa-lib (audio capture/playback).
+- Optional: gtk4-layer-shell (libgtk4-layer-shell0 / gtk4-layer-shell for borderless Wayland
+  floating HUD surfaces on KDE Plasma / Hyprland / Sway / COSMIC), libsecret (keyring storage),
+  grim (wlroots/Hyprland/Sway capture helper), xdg-desktop-portal (Wayland ScreenCast /
+  RemoteDesktop), alsa-lib (audio capture/playback).
 - Headless CLI modes (--doctor, --eval, --print-mcp-config, --mcp-stdio) run without GUI libraries.
 EOF
 
@@ -244,7 +246,7 @@ Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: WebCasa <opensource@webcasa.dev>
 Homepage: https://github.com/web-casa/divemakeup
-Recommends: libgtk-4-1, libvulkan1, libsecret-1-0
+Recommends: libgtk-4-1, libgtk4-layer-shell0, libvulkan1, libsecret-1-0
 Description: Dive Makeup AI Computer Use Companion (Linux Preview)
  Open-source (Apache-2.0), 100% Go + MyGo native GPU
  desktop AI companion and computer-use agent harness.
@@ -302,6 +304,7 @@ Summary:        Dive Makeup AI Computer Use Companion (Linux Preview)
 License:        Apache-2.0
 URL:            https://github.com/web-casa/divemakeup
 AutoReqProv:    no
+Recommends:     gtk4-layer-shell
 
 %description
 Open-source (Apache-2.0), 100% Go + MyGo native GPU
@@ -445,6 +448,7 @@ size = ${ARCH_INSTALLED_BYTES}
 arch = ${ARCH_PKG_ARCH}
 license = Apache-2.0
 depend = gtk4
+optdepend = gtk4-layer-shell: Borderless Wayland layer-shell surfaces for floating HUD
 optdepend = vulkan-loader: Vulkan GPU rendering backend for native UI
 optdepend = libsecret: Freedesktop Secret Service keyring storage for API keys
 optdepend = grim: Wayland screen capture helper for wlroots/Hyprland/Sway
@@ -459,8 +463,9 @@ post_install() {
 ==> Optional: For evdev physical keyboard/mouse takeover monitoring
     (/dev/input/event*), add your user to the 'input' group and re-login:
       sudo usermod -aG input "$USER"
-==> Wayland users: ensure xdg-desktop-portal and your compositor backend
-    (e.g., xdg-desktop-portal-hyprland, -wlr, -gtk, or -kde) are installed.
+==> Wayland users: ensure xdg-desktop-portal, your compositor backend
+    (e.g., xdg-desktop-portal-hyprland, -wlr, -gtk, or -kde), and optionally
+    gtk4-layer-shell (for borderless floating HUD overlays) are installed.
 ==> Check runtime readiness at any time with:
       divemakeup --doctor
 MSG

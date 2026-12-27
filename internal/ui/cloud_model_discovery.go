@@ -180,6 +180,10 @@ func renderCloudModelDiscoverResults(
 		if status == "" && len(models) == 0 {
 			return
 		}
+		var discMeta map[string]speech.DiscoveredModel
+		if v30.CloudDiscoveredMeta != nil {
+			discMeta = v30.CloudDiscoveredMeta.Get()
+		}
 		curModel := strings.TrimSpace(targetModelSig.Get())
 		ui.Column().Style(s.Width(s.Fill), s.Padding(s.Pad(6, 0, 0, 0)), s.Gap(4)).Children(func() {
 			if status != "" {
@@ -218,7 +222,12 @@ func renderCloudModelDiscoverResults(
 							fg = tokAccentInk
 							bc = tokAccent
 						}
-						capTags := modelCapabilityTags(lang, m, "", false)
+						var dmPtr *speech.DiscoveredModel
+						if dm, ok := discMeta[strings.ToLower(strings.TrimSpace(m))]; ok {
+							cp := dm
+							dmPtr = &cp
+						}
+						capTags := modelCapabilityTagsWithDiscovered(lang, m, "", false, dmPtr)
 						ui.Row().Style(
 							s.Padding(s.Pad(3, 9)), s.Gap(4), s.Align(s.Center), s.Radius(999),
 							s.Background(bg), s.BorderWidth(1), s.BorderColor(bc),
@@ -290,6 +299,24 @@ func prioritizeDiscoveredModels(models []speech.DiscoveredModel) []string {
 		}
 	}
 	return append(vision, other...)
+}
+
+func buildDiscoveredModelMetaMap(models []speech.DiscoveredModel) map[string]speech.DiscoveredModel {
+	if len(models) == 0 {
+		return nil
+	}
+	out := make(map[string]speech.DiscoveredModel, len(models))
+	for _, m := range models {
+		key := strings.ToLower(strings.TrimSpace(m.ID))
+		if key == "" {
+			continue
+		}
+		out[key] = m
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (a *DesktopApp) resolveCloudDiscoveryKey(
@@ -392,6 +419,9 @@ func (a *DesktopApp) discoverCloudModelsForOnboarding(platform config.PlatformID
 		if a.Onboarding.CloudDiscoveredModels != nil {
 			a.Onboarding.CloudDiscoveredModels.Set(nil)
 		}
+		if a.Onboarding.CloudDiscoveredMeta != nil {
+			a.Onboarding.CloudDiscoveredMeta.Set(nil)
+		}
 		if a.Onboarding.CloudDiscoverURL != nil {
 			a.Onboarding.CloudDiscoverURL.Set(cleanURL)
 		}
@@ -465,6 +495,7 @@ func (a *DesktopApp) discoverCloudModelsForOnboarding(platform config.PlatformID
 			Timeout:               10 * time.Second,
 		})
 		ids := prioritizeDiscoveredModels(discovered)
+		metaMap := buildDiscoveredModelMetaMap(discovered)
 		a.Dispatcher.Post(WindowRoleOnboarding, func() {
 			if a.onboardingCloudDiscoverSeq.Load() == seq && a.Onboarding != nil && a.Onboarding.CloudDiscoverBusy != nil {
 				a.Onboarding.CloudDiscoverBusy.Set(false)
@@ -483,6 +514,9 @@ func (a *DesktopApp) discoverCloudModelsForOnboarding(platform config.PlatformID
 			}
 			if a.Onboarding.CloudDiscoverURL != nil {
 				a.Onboarding.CloudDiscoverURL.Set(targetURL)
+			}
+			if a.Onboarding.CloudDiscoveredMeta != nil {
+				a.Onboarding.CloudDiscoveredMeta.Set(metaMap)
 			}
 			a.Onboarding.CloudDiscoveredModels.Set(slices.Clone(ids))
 			a.Onboarding.CloudDiscoverError.Set(false)
@@ -525,6 +559,9 @@ func (a *DesktopApp) discoverCloudModelsForSettings(
 			v30.CloudDiscoverExpanded.Set(false)
 		}
 		v30.CloudDiscoveredModels.Set(nil)
+		if v30.CloudDiscoveredMeta != nil {
+			v30.CloudDiscoveredMeta.Set(nil)
+		}
 		v30.CloudDiscoverBusy.Set(true)
 		v30.CloudDiscoverStatus.Set("")
 		v30.CloudDiscoverError.Set(false)
@@ -583,6 +620,7 @@ func (a *DesktopApp) discoverCloudModelsForSettings(
 			Timeout:               10 * time.Second,
 		})
 		ids := prioritizeDiscoveredModels(discovered)
+		metaMap := buildDiscoveredModelMetaMap(discovered)
 		a.Dispatcher.Post(WindowRoleSettings, func() {
 			if a.settingsCloudDiscoverSeq.Load() == seq && a.Settings != nil && a.Settings.V030 != nil && a.Settings.V030.CloudDiscoverBusy != nil {
 				a.Settings.V030.CloudDiscoverBusy.Set(false)
@@ -599,6 +637,9 @@ func (a *DesktopApp) discoverCloudModelsForSettings(
 				v30.CloudDiscoverError.Set(true)
 				v30.CloudDiscoverStatus.Set(v0716Format(lang, "fetch_models_failed", localizedSettingsError(lang, err)))
 				return
+			}
+			if v30.CloudDiscoveredMeta != nil {
+				v30.CloudDiscoveredMeta.Set(metaMap)
 			}
 			v30.CloudDiscoveredModels.Set(slices.Clone(ids))
 			v30.CloudDiscoverError.Set(false)

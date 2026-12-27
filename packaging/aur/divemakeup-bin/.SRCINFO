@@ -8,6 +8,7 @@ pkgbase = divemakeup-bin
 	arch = aarch64
 	license = Apache-2.0
 	depends = gtk4
+	optdepends = gtk4-layer-shell: Borderless Wayland layer-shell surfaces for floating HUD
 	optdepends = vulkan-loader: Vulkan GPU rendering backend for native UI
 	optdepends = libsecret: Freedesktop Secret Service keyring storage for API keys
 	optdepends = grim: Wayland screen capture helper for wlroots/Hyprland/Sway

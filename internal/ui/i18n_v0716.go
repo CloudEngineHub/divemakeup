@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/web-casa/divemakeup/internal/config"
+	"github.com/web-casa/divemakeup/internal/media/speech"
 )
 
 var v0716Labels = map[string]struct{ zh, tw, en, ja, de, ko, es, fr string }{
@@ -166,7 +167,30 @@ func mossVoiceDisplayLabel(lang Language, voiceID string) string {
 
 // modelCapabilityTags returns concise localized capability badge labels for modelID.
 func modelCapabilityTags(lang Language, modelID string, platform config.PlatformID, forceFree bool) []string {
+	return modelCapabilityTagsWithDiscovered(lang, modelID, platform, forceFree, nil)
+}
+
+// modelCapabilityTagsWithDiscovered enriches capability badges with authoritative server-discovered
+// modality metadata (e.g. llama.cpp /props or /models architecture.input_modalities).
+func modelCapabilityTagsWithDiscovered(lang Language, modelID string, platform config.PlatformID, forceFree bool, dm *speech.DiscoveredModel) []string {
 	caps := config.InferModelCapabilities(modelID, platform)
+	if dm != nil {
+		if dm.AudioOnly {
+			caps.AudioOnly = true
+			caps.Vision = false
+		} else if dm.VisionCapable {
+			caps.Vision = true
+			caps.TextOnly = false
+		} else {
+			caps.Vision = false
+		}
+		if dm.ReasoningModel {
+			caps.Reasoning = true
+		}
+		if dm.FreeTier {
+			caps.FreeTier = true
+		}
+	}
 	if forceFree {
 		caps.FreeTier = true
 	}

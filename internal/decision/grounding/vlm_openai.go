@@ -295,6 +295,9 @@ func (r *OpenAICompatVLMResolver) Resolve(ctx context.Context, target string, fr
 	if statusCode >= 300 && statusCode < 400 {
 		return domain.Point{}, 0, fmt.Errorf("grounding vlm: HTTP redirect rejected (status %d)", statusCode)
 	}
+	if config.IsLlamaCppMissingMMProjStatus(statusCode) && config.IsLlamaCppMissingMMProjError(rawResp) {
+		return domain.Point{}, 0, errors.New("grounding vlm: " + config.ErrLlamaCppMMProjMissingMsg)
+	}
 	if statusCode < 200 || statusCode >= 300 {
 		return domain.Point{}, 0, fmt.Errorf("grounding vlm: HTTP status %d", statusCode)
 	}
