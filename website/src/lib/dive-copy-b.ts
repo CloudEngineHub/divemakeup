@@ -54,7 +54,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
           { t: 'Kostenlimit', d: 'Warnung und feste Obergrenze je Sitzung.' },
         ] },
         { name: 'Erweitern', items: [
-          { t: '13 Desktop-Skills', d: 'Signierte Anleitungen für bekannte Apps.' },
+          { t: '14 Desktop-Skills', d: 'Signierte Anleitungen für bekannte Apps.' },
           { t: 'Eigene aufnehmen', d: 'Aus einem Ablauf wird ein Skill.' },
           { t: 'MCP 2.0', d: 'Claude, Cursor oder Codex sehen deinen Bildschirm.' },
           { t: 'Open Source', d: 'Apache-2.0, in Go geschrieben.' },
@@ -115,7 +115,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
     extend: {
       title: 'Mach es zu deinem',
       sub: 'Skills, ein MCP-Server und ein Verlauf aller Schritte.',
-      skills: { t: '13 Desktop-Skills', d: 'Signierte Schritt-Anleitungen für Excel, Figma, OBS, Docker und mehr.' },
+      skills: { t: '14 Desktop-Skills', d: 'Signierte Schritt-Anleitungen für Excel, Figma, OBS, Docker und mehr.' },
       skillsLink: 'Skills ansehen',
       mcp: { t: 'MCP-2.0-Server', d: 'Claude Desktop, Cursor, Codex oder OpenCode mit einem Schnipsel verbinden.' },
       replay: { t: 'Verlauf und Rückgängig', d: 'Die letzte Aufgabe abspielen oder Umkehrbares ohne Modellaufruf zurücknehmen.' },
@@ -176,7 +176,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
           { t: '비용 한도', d: '세션별 경고와 상한.' },
         ] },
         { name: '확장하기', items: [
-          { t: '데스크톱 스킬 13개', d: '인기 앱의 서명된 단계 가이드.' },
+          { t: '데스크톱 스킬 14개', d: '인기 앱의 서명된 단계 가이드.' },
           { t: '직접 녹화', d: '작업 흐름을 스킬로.' },
           { t: 'MCP 2.0', d: 'Claude, Cursor, Codex가 화면을 봅니다.' },
           { t: '오픈소스', d: 'Apache-2.0, Go로 작성.' },
@@ -237,7 +237,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
     extend: {
       title: '내 방식대로',
       sub: '스킬, MCP 서버, 작업 타임라인.',
-      skills: { t: '데스크톱 스킬 13개', d: 'Excel, Figma, OBS, Docker 등의 서명된 가이드.' },
+      skills: { t: '데스크톱 스킬 14개', d: 'Excel, Figma, OBS, Docker 등의 서명된 가이드.' },
       skillsLink: '스킬 둘러보기',
       mcp: { t: 'MCP 2.0 서버', d: '설정 한 조각으로 Claude Desktop, Cursor, Codex, OpenCode 연결.' },
       replay: { t: '다시보기와 취소', d: '최근 작업을 단계별로 다시 보고, 모델 호출 없이 되돌립니다.' },
@@ -296,7 +296,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
           { t: 'Límite de gasto', d: 'Aviso y tope por sesión.' },
         ] },
         { name: 'Amplíalo', items: [
-          { t: '13 habilidades', d: 'Guías firmadas para apps populares.' },
+          { t: '14 habilidades', d: 'Guías firmadas para apps populares.' },
           { t: 'Graba las tuyas', d: 'Convierte un recorrido en habilidad.' },
           { t: 'MCP 2.0', d: 'Claude, Cursor o Codex ven tu pantalla.' },
           { t: 'Código abierto', d: 'Apache-2.0, escrito en Go.' },
@@ -357,7 +357,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
     extend: {
       title: 'Hazlo tuyo',
       sub: 'Habilidades, un servidor MCP y el historial de cada paso.',
-      skills: { t: '13 habilidades de escritorio', d: 'Guías firmadas para Excel, Figma, OBS, Docker y más.' },
+      skills: { t: '14 habilidades de escritorio', d: 'Guías firmadas para Excel, Figma, OBS, Docker y más.' },
       skillsLink: 'Ver habilidades',
       mcp: { t: 'Servidor MCP 2.0', d: 'Conecta Claude Desktop, Cursor, Codex u OpenCode con un fragmento.' },
       replay: { t: 'Repaso y deshacer', d: 'Repasa la última tarea paso a paso, o revierte lo reversible sin llamar al modelo.' },
@@ -416,7 +416,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
           { t: 'Plafond de dépense', d: 'Alerte et limite par session.' },
         ] },
         { name: 'Étendre', items: [
-          { t: '13 compétences', d: 'Guides signés pour des applis courantes.' },
+          { t: '14 compétences', d: 'Guides signés pour des applis courantes.' },
           { t: 'Enregistrez les vôtres', d: 'Un parcours devient une compétence.' },
           { t: 'MCP 2.0', d: 'Claude, Cursor ou Codex voient votre écran.' },
           { t: 'Open source', d: 'Apache-2.0, écrit en Go.' },
@@ -477,7 +477,7 @@ export const DIVE_COPY_B: Record<'de' | 'ko' | 'es' | 'fr', DiveCopy> = {
     extend: {
       title: 'Faites-en le vôtre',
       sub: 'Compétences, serveur MCP et historique de chaque étape.',
-      skills: { t: '13 compétences bureau', d: 'Guides signés pour Excel, Figma, OBS, Docker, etc.' },
+      skills: { t: '14 compétences bureau', d: 'Guides signés pour Excel, Figma, OBS, Docker, etc.' },
       skillsLink: 'Voir les compétences',
       mcp: { t: 'Serveur MCP 2.0', d: 'Reliez Claude Desktop, Cursor, Codex ou OpenCode avec un extrait.' },
       replay: { t: 'Revoir et annuler', d: 'Revoyez la dernière tâche, ou annulez le réversible sans appeler le modèle.' },

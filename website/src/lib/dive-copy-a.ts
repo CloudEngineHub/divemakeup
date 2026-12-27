@@ -54,7 +54,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
           { t: 'Spending limits', d: 'Warnings and a hard cap per session.' },
         ] },
         { name: 'Extend it', items: [
-          { t: '13 desktop skills', d: 'Signed step guides for popular apps.' },
+          { t: '14 desktop skills', d: 'Signed step guides for popular apps.' },
           { t: 'Record your own', d: 'Turn a walkthrough into a skill.' },
           { t: 'MCP 2.0', d: 'Give Claude, Cursor or Codex eyes on your screen.' },
           { t: 'Open source', d: 'Apache-2.0, written in Go.' },
@@ -115,7 +115,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
     extend: {
       title: 'Make it yours',
       sub: 'Skills, an MCP server and a timeline of what happened.',
-      skills: { t: '13 desktop skills', d: 'Signed, step-by-step guides for tools like Excel, Figma, OBS and Docker.' },
+      skills: { t: '14 desktop skills', d: 'Signed, step-by-step guides for tools like Excel, Figma, OBS and Docker.' },
       skillsLink: 'Browse skills',
       mcp: { t: 'MCP 2.0 server', d: 'Connect Claude Desktop, Cursor, Codex or OpenCode with one snippet.' },
       replay: { t: 'Replay and undo', d: 'Replay the latest task step by step, or reverse reversible actions without calling a model.' },
@@ -176,7 +176,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
           { t: '花费上限', d: '每次会话可设提醒和硬上限。' },
         ] },
         { name: '继续扩展', items: [
-          { t: '13 个桌面技能', d: '常用软件的签名步骤指南。' },
+          { t: '14 个桌面技能', d: '常用软件的签名步骤指南。' },
           { t: '录制自己的技能', d: '把一次演示变成可复用的技能。' },
           { t: 'MCP 2.0', d: '让 Claude、Cursor、Codex 看到你的屏幕。' },
           { t: '开源', d: 'Apache-2.0，纯 Go 编写。' },
@@ -237,7 +237,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
     extend: {
       title: '让它更顺手',
       sub: '技能、MCP 服务端，以及一条完整的操作时间线。',
-      skills: { t: '13 个桌面技能', d: '针对 Excel、Figma、OBS、Docker 等的签名分步指南。' },
+      skills: { t: '14 个桌面技能', d: '针对 Excel、Figma、OBS、Docker 等的签名分步指南。' },
       skillsLink: '浏览技能',
       mcp: { t: 'MCP 2.0 服务端', d: '一段配置接入 Claude Desktop、Cursor、Codex 或 OpenCode。' },
       replay: { t: '回放与撤销', d: '最近一次任务可逐步回放，可逆操作无需调用模型即可撤销。' },
@@ -298,7 +298,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
           { t: '花費上限', d: '每次工作階段可設提醒與硬上限。' },
         ] },
         { name: '繼續擴充', items: [
-          { t: '13 個桌面技能', d: '常用軟體的簽章步驟指南。' },
+          { t: '14 個桌面技能', d: '常用軟體的簽章步驟指南。' },
           { t: '錄製自己的技能', d: '把一次示範變成可重複使用的技能。' },
           { t: 'MCP 2.0', d: '讓 Claude、Cursor、Codex 看到你的畫面。' },
           { t: '開源', d: 'Apache-2.0，純 Go 撰寫。' },
@@ -359,7 +359,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
     extend: {
       title: '讓它更順手',
       sub: '技能、MCP 伺服器，以及完整的操作時間線。',
-      skills: { t: '13 個桌面技能', d: '針對 Excel、Figma、OBS、Docker 等的簽章分步指南。' },
+      skills: { t: '14 個桌面技能', d: '針對 Excel、Figma、OBS、Docker 等的簽章分步指南。' },
       skillsLink: '瀏覽技能',
       mcp: { t: 'MCP 2.0 伺服器', d: '一段設定接入 Claude Desktop、Cursor、Codex 或 OpenCode。' },
       replay: { t: '回放與復原', d: '最近一次任務可逐步回放，可逆操作不需呼叫模型即可復原。' },
@@ -420,7 +420,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
           { t: '利用額の上限', d: 'セッションごとに警告と上限。' },
         ] },
         { name: '拡張する', items: [
-          { t: '13 のデスクトップスキル', d: '人気アプリの署名付き手順ガイド。' },
+          { t: '14 のデスクトップスキル', d: '人気アプリの署名付き手順ガイド。' },
           { t: '自分で録画', d: '操作の流れをスキルに。' },
           { t: 'MCP 2.0', d: 'Claude、Cursor、Codex に画面を見せます。' },
           { t: 'オープンソース', d: 'Apache-2.0、Go 製。' },
@@ -481,7 +481,7 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
     extend: {
       title: '自分好みに',
       sub: 'スキル、MCP サーバー、操作の履歴。',
-      skills: { t: '13 のデスクトップスキル', d: 'Excel、Figma、OBS、Docker などの署名付きガイド。' },
+      skills: { t: '14 のデスクトップスキル', d: 'Excel、Figma、OBS、Docker などの署名付きガイド。' },
       skillsLink: 'スキルを見る',
       mcp: { t: 'MCP 2.0 サーバー', d: '設定 1 つで Claude Desktop、Cursor、Codex、OpenCode に接続。' },
       replay: { t: '再生と取り消し', d: '直近のタスクを手順ごとに再生。戻せる操作はモデルを呼ばずに取り消せます。' },
