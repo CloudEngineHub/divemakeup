@@ -3,12 +3,22 @@ import type { DiveCopy } from './dive-copy-types';
 export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
   en: {
     hero: {
-      title: 'Say it.',
-      titleAccent: 'Watch it happen.',
+      title: 'Full-auto AI Computer Use,',
+      titleAccent: 'in a single sentence.',
       sub: 'Dive Makeup is a desktop AI companion that lives in a small floating island. It can point at what to click, or do it for you while you watch. Open source, on macOS, Windows and Linux.',
       download: 'Download',
       github: 'View on GitHub',
       meta: 'Apache-2.0 · Bring your own model · 8 languages',
+      points: [
+        'Speak or press Ctrl+Shift+Space',
+        'Points or acts on your real desktop',
+        'Esc stops in a millisecond',
+      ],
+      tasks: [
+        { label: 'Sort downloads', windowTitle: 'Downloads', rows: ['Q4-Invoice.pdf', 'design-spec.fig', 'receipt-nov.png'], action: 'Moving to /Finance…', done: 'Sorted 3 items' },
+        { label: 'Reply draft', windowTitle: 'Mail · Inbox', rows: ['Lin — Release window', 'Sam — Icon sizes', 'Billing — Receipt'], action: 'Opening reply…', done: 'Draft ready' },
+        { label: 'Circle setting', windowTitle: 'System Settings', rows: ['Display & Color', 'Screen Recording', 'Microphone'], action: 'Highlighting row…', done: 'Click here' },
+      ],
     },
     map: {
       title: 'Everything it can do, on one page',
@@ -113,12 +123,24 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
   },
   zh: {
     hero: {
-      title: '说一句，',
-      titleAccent: '看它做完。',
+      title: '全自动 AI 桌面操作，',
+      rubyTarget: 'AI 桌面操作',
+      rubyNote: 'Computer Use',
+      titleAccent: '一句话的事。',
       sub: 'Dive Makeup 是住在一座小悬浮岛里的桌面 AI 伙伴。它可以圈给你看该点哪里，也可以当着你的面替你做完。开源，支持 macOS、Windows 和 Linux。',
       download: '下载',
       github: '查看 GitHub',
       meta: 'Apache-2.0 开源 · 模型自选 · 8 种语言',
+      points: [
+        '开口即说，或按 Ctrl+Shift+Space',
+        '真实桌面指给你看，或替你做完',
+        '按 Esc 毫秒级急停',
+      ],
+      tasks: [
+        { label: '整理下载', windowTitle: '下载文件夹', rows: ['Q4-发票.pdf', '设计规范.fig', '收据-11月.png'], action: '正在移入 /财务…', done: '已整理 3 项' },
+        { label: '拟写回复', windowTitle: '邮件 · 收件箱', rows: ['小林 — 发版时间', '阿杰 — 图标尺寸', '账单 — 付款回执'], action: '正在打开回复框…', done: '草稿已就绪' },
+        { label: '画圈指引', windowTitle: '系统设置', rows: ['显示器与色彩', '录屏与系统录音', '麦克风权限'], action: '正在高亮目标行…', done: '请点击这里' },
+      ],
     },
     map: {
       title: '它能做什么，一页看完',
@@ -223,12 +245,24 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
   },
   'zh-tw': {
     hero: {
-      title: '說一句，',
-      titleAccent: '看它做完。',
+      title: '全自動 AI 桌面操作，',
+      rubyTarget: 'AI 桌面操作',
+      rubyNote: 'Computer Use',
+      titleAccent: '一句話的事。',
       sub: 'Dive Makeup 是住在一座小懸浮島裡的桌面 AI 夥伴。它可以圈給你看該點哪裡，也可以當著你的面替你做完。開源，支援 macOS、Windows 和 Linux。',
       download: '下載',
       github: '查看 GitHub',
       meta: 'Apache-2.0 開源 · 模型自選 · 8 種語言',
+      points: [
+        '開口即說，或按 Ctrl+Shift+Space',
+        '真實桌面指給你看，或替你做完',
+        '按 Esc 毫秒級急停',
+      ],
+      tasks: [
+        { label: '整理下載', windowTitle: '下載資料夾', rows: ['Q4-發票.pdf', '設計規範.fig', '收據-11月.png'], action: '正在移入 /財務…', done: '已整理 3 項' },
+        { label: '擬寫回覆', windowTitle: '郵件 · 收件匣', rows: ['小林 — 發版時間', '阿傑 — 圖示尺寸', '帳單 — 付款回執'], action: '正在開啟回覆框…', done: '草稿已就緒' },
+        { label: '畫圈指引', windowTitle: '系統設定', rows: ['顯示器與色彩', '螢幕錄製與系統錄音', '麥克風權限'], action: '正在高亮目標列…', done: '請點擊這裡' },
+      ],
     },
     map: {
       title: '它能做什麼，一頁看完',
@@ -333,12 +367,24 @@ export const DIVE_COPY_A: Record<'en' | 'zh' | 'zh-tw' | 'ja', DiveCopy> = {
   },
   ja: {
     hero: {
-      title: 'ひとこと言えば、',
-      titleAccent: 'やってくれる。',
+      title: '全自動 AI PC操作、',
+      rubyTarget: 'AI PC操作',
+      rubyNote: 'Computer Use',
+      titleAccent: 'ひとことで完了。',
       sub: 'Dive Makeup は小さなフローティングアイランドに住むデスクトップ AI です。クリックする場所を丸で示すことも、あなたの目の前で代わりに操作することもできます。オープンソースで macOS・Windows・Linux に対応。',
       download: 'ダウンロード',
       github: 'GitHub を見る',
       meta: 'Apache-2.0 · モデルは自由 · 8 言語',
+      points: [
+        '話しかけるか Ctrl+Shift+Space',
+        '実際の画面で丸で案内、または代行',
+        'Esc キーでミリ秒単位の緊急停止',
+      ],
+      tasks: [
+        { label: 'ダウンロード整理', windowTitle: 'ダウンロード', rows: ['Q4-請求書.pdf', 'design-spec.fig', '領収書-11月.png'], action: '/経理 へ移動中…', done: '3 件を整理' },
+        { label: '返信の下書き', windowTitle: 'メール · 受信トレイ', rows: ['林 — リリース予定', '健太 — アイコンサイズ', '請求 — 領収書'], action: '返信を作成中…', done: '下書き完了' },
+        { label: '設定を丸で案内', windowTitle: 'システム設定', rows: ['ディスプレイとカラー', '画面収録', 'マイクの権限'], action: '対象行を強調中…', done: 'ここをクリック' },
+      ],
     },
     map: {
       title: 'できることを 1 ページで',
