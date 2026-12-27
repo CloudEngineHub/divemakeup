@@ -1618,11 +1618,14 @@ func (e *Engine) runInternal(
 				}
 				resolvedByElementID = true
 			}
-			// Deterministic crop -> full-frame coordinate unprojection when the planner acted on a
-			// 2x inspect zoom image (Codex B P1-2, ZCode B P1-1).
+			// Deterministic crop -> full-frame -> desktop coordinate unprojection when the planner acted
+			// on a 2x inspect zoom image (Codex B P1-2, ZCode B P1-1, Issue #43).
 			if bi == 0 && inspectTransform != nil && !resolvedByElementID {
 				if err := mapActionCropToFull(&act, *inspectTransform); err != nil {
 					return domain.Action{}, false, fmt.Errorf("classic: map inspect crop coordinates to full frame failed: %w", err)
+				}
+				if err := mapActionFrameToDesktopForOS(&act, stepBefore, runtime.GOOS); err != nil {
+					return domain.Action{}, false, fmt.Errorf("classic: map inspect full-frame coordinates to desktop failed: %w", err)
 				}
 			}
 			if act.TargetWindowID == "" && act.Kind != domain.ActionOpenURL && act.Kind != domain.ActionOpenApp {
@@ -1633,6 +1636,8 @@ func (e *Engine) runInternal(
 			}
 			// 3a. Hybrid AX / L2 VLM grounding refinement when configured (fail-closed in ax_only mode,
 			// propagating SnapshotTruncated from AXSnapshotFn — Pi Shard 2 P1-1 & P2-4).
+			// Keeps Elements, RawPoint, VLM output, and HitTest in a single frame pixel space and
+			// unprojects the grounded point back to desktop coordinates (Issue #43).
 			if e.cfg.GroundingMode != "" && isPointerAction && !resolvedByElementID {
 				var els []grounding.Element
 				var axTruncated bool
@@ -1644,31 +1649,24 @@ func (e *Engine) runInternal(
 				} else if e.cfg.AXElementsFn != nil {
 					els = e.cfg.AXElementsFn(ctx, stepBefore.ActiveWindow.PID)
 				}
-				pt := act.TargetPoint
-				gReq := grounding.ResolveRequest{
-					Mode:              e.cfg.GroundingMode,
-					Target:            act.Summary,
-					RawPoint:          &pt,
-					Elements:          els,
-					SnapshotTruncated: axTruncated,
-					FrameJPEG:         stepBefore.EncodedJPEG,
-				}
-				if stepBefore.Layout.EncodedSize.Valid() {
-					gReq.FrameWidth = int(stepBefore.Layout.EncodedSize.Width)
-					gReq.FrameHeight = int(stepBefore.Layout.EncodedSize.Height)
-					if len(stepBefore.Layout.Tiles) == 1 {
-						if stepBefore.Layout.Tiles[0].LogicalBounds.Valid() {
-							gReq.DisplayBounds = stepBefore.Layout.Tiles[0].LogicalBounds
-						} else if stepBefore.Layout.Tiles[0].PhysicalBounds.Valid() {
-							gReq.DisplayBounds = stepBefore.Layout.Tiles[0].PhysicalBounds
-						}
-					}
-				}
-				gRes, gErr := grounding.ResolveTarget(ctx, e.cfg.VLMGrounder, gReq)
+				desktopPt, dispID, gErr := resolveGroundedActionPointForOS(
+					ctx,
+					e.cfg.VLMGrounder,
+					e.cfg.GroundingMode,
+					act.Summary,
+					act.TargetPoint,
+					els,
+					axTruncated,
+					stepBefore,
+					runtime.GOOS,
+				)
 				if gErr != nil {
 					return domain.Action{}, false, gErr
 				}
-				act.TargetPoint = gRes.Point
+				act.TargetPoint = desktopPt
+				if dispID != "" {
+					act.DisplayID = dispID
+				}
 			}
 			return act, false, nil
 		}
@@ -4294,8 +4292,8 @@ func intersectRects(a, b domain.Rect) domain.Rect {
 	return domain.Rect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0}
 }
 
-func tileDesktopBounds(tile domain.DisplayTransform) domain.Rect {
-	if domain.DesktopUsesPhysicalCoords(runtime.GOOS) {
+func tileDesktopBoundsForOS(tile domain.DisplayTransform, goos string) domain.Rect {
+	if domain.DesktopUsesPhysicalCoords(goos) {
 		if tile.PhysicalBounds.Valid() {
 			return tile.PhysicalBounds
 		}
@@ -4305,6 +4303,334 @@ func tileDesktopBounds(tile domain.DisplayTransform) domain.Rect {
 		return tile.LogicalBounds
 	}
 	return tile.PhysicalBounds
+}
+
+func tileDesktopBounds(tile domain.DisplayTransform) domain.Rect {
+	return tileDesktopBoundsForOS(tile, runtime.GOOS)
+}
+
+func mapFramePointToDesktopForOS(framePt domain.Point, obs domain.ObservationSnapshot, goos string) (domain.Point, string, error) {
+	if !framePt.Valid() {
+		return domain.Point{}, "", errors.New("classic: non-finite frame point")
+	}
+	if len(obs.Layout.Tiles) == 0 || !obs.Layout.EncodedSize.Valid() {
+		return framePt, "", nil
+	}
+	encW, encH := obs.Layout.EncodedSize.Width, obs.Layout.EncodedSize.Height
+	px := clampCoord(framePt.X, 0, encW-1)
+	py := clampCoord(framePt.Y, 0, encH-1)
+	mapped, err := obs.Layout.MapModelPoint(domain.Point{X: px, Y: py})
+	if err != nil {
+		return domain.Point{}, "", err
+	}
+	if domain.DesktopUsesPhysicalCoords(goos) {
+		if mapped.DesktopPhysical.Valid() {
+			return mapped.DesktopPhysical, mapped.DisplayID, nil
+		}
+		return mapped.DesktopLogical, mapped.DisplayID, nil
+	}
+	if mapped.DesktopLogical.Valid() {
+		return mapped.DesktopLogical, mapped.DisplayID, nil
+	}
+	return mapped.DesktopPhysical, mapped.DisplayID, nil
+}
+
+func mapActionFrameToDesktopForOS(act *domain.Action, obs domain.ObservationSnapshot, goos string) error {
+	if act == nil || len(obs.Layout.Tiles) == 0 || !obs.Layout.EncodedSize.Valid() {
+		return nil
+	}
+	assignDisp := func(dispID string) {
+		if act.DisplayID == "" && dispID != "" {
+			act.DisplayID = dispID
+		}
+	}
+	switch act.Kind {
+	case domain.ActionClick, domain.ActionDoubleClick, domain.ActionRightClick, domain.ActionMove, domain.ActionScroll:
+		if act.Kind == domain.ActionScroll && (act.CoordinateLess || (act.TargetPoint.X == 0 && act.TargetPoint.Y == 0)) {
+			break
+		}
+		pt, dispID, err := mapFramePointToDesktopForOS(act.TargetPoint, obs, goos)
+		if err != nil {
+			return err
+		}
+		act.TargetPoint = pt
+		assignDisp(dispID)
+	case domain.ActionDrag:
+		p0, dispID, err := mapFramePointToDesktopForOS(act.TargetPoint, obs, goos)
+		if err != nil {
+			return err
+		}
+		p1, _, err := mapFramePointToDesktopForOS(act.EndPoint, obs, goos)
+		if err != nil {
+			return err
+		}
+		var mappedWPs []domain.Point
+		if len(act.Waypoints) > 0 {
+			mappedWPs = make([]domain.Point, len(act.Waypoints))
+			for i, wp := range act.Waypoints {
+				mwp, _, wErr := mapFramePointToDesktopForOS(wp, obs, goos)
+				if wErr != nil {
+					return wErr
+				}
+				mappedWPs[i] = mwp
+			}
+		}
+		act.TargetPoint = p0
+		act.EndPoint = p1
+		if mappedWPs != nil {
+			act.Waypoints = mappedWPs
+		}
+		assignDisp(dispID)
+	}
+	return nil
+}
+
+func projectDesktopPointToFrameFloatForOS(pt domain.Point, obs domain.ObservationSnapshot, frameW, frameH int, goos string) (domain.Point, bool) {
+	if !pt.Valid() || frameW <= 0 || frameH <= 0 || len(obs.Layout.Tiles) == 0 {
+		return domain.Point{}, false
+	}
+	usePhys := domain.DesktopUsesPhysicalCoords(goos)
+	tileIdx := -1
+	for i, t := range obs.Layout.Tiles {
+		if t.ContainsDesktopPoint(pt, usePhys) {
+			tileIdx = i
+			break
+		}
+	}
+	if tileIdx < 0 {
+		return domain.Point{}, false
+	}
+	tile := obs.Layout.Tiles[tileIdx]
+	dispBounds := tileDesktopBoundsForOS(tile, goos)
+	if !dispBounds.Valid() {
+		return domain.Point{}, false
+	}
+	encScaleX, encScaleY := 1.0, 1.0
+	if obs.Layout.EncodedSize.Valid() {
+		encScaleX = float64(frameW) / obs.Layout.EncodedSize.Width
+		encScaleY = float64(frameH) / obs.Layout.EncodedSize.Height
+	}
+	if tile.RotationDegrees != 0 {
+		if obs.Layout.Validate() != nil {
+			return domain.Point{}, false
+		}
+		mp, err := obs.Layout.MapDesktopPointToModel(tile.DisplayID, pt, usePhys)
+		if err != nil {
+			return domain.Point{}, false
+		}
+		return domain.Point{X: mp.X * encScaleX, Y: mp.Y * encScaleY}, true
+	}
+	contentRect := tile.ContentTileRect()
+	if !contentRect.Valid() {
+		contentRect = tile.TileRect
+	}
+	var tileImgRect domain.Rect
+	if contentRect.Valid() && obs.Layout.EncodedSize.Valid() {
+		tileImgRect = domain.Rect{
+			X:      contentRect.X * encScaleX,
+			Y:      contentRect.Y * encScaleY,
+			Width:  contentRect.Width * encScaleX,
+			Height: contentRect.Height * encScaleY,
+		}
+	} else if len(obs.Layout.Tiles) == 1 {
+		tileImgRect = domain.Rect{Width: float64(frameW), Height: float64(frameH)}
+	} else {
+		return domain.Point{}, false
+	}
+	if !tileImgRect.Valid() {
+		return domain.Point{}, false
+	}
+	fx := tileImgRect.X + (pt.X-dispBounds.X)*(tileImgRect.Width/dispBounds.Width)
+	fy := tileImgRect.Y + (pt.Y-dispBounds.Y)*(tileImgRect.Height/dispBounds.Height)
+	return domain.Point{X: fx, Y: fy}, true
+}
+
+func projectAXElementToImageBoundsForOS(el grounding.Element, obs domain.ObservationSnapshot, imgW, imgH int, goos string) (domain.Rect, bool) {
+	if !el.Bounds.Valid() || imgW <= 0 || imgH <= 0 {
+		return domain.Rect{}, false
+	}
+	if len(obs.Layout.Tiles) == 0 {
+		proj := grounding.ProjectBoundsToFramePx(el.Bounds, domain.Rect{Width: float64(imgW), Height: float64(imgH)}, imgW, imgH)
+		return proj, proj.Valid()
+	}
+	usePhys := domain.DesktopUsesPhysicalCoords(goos)
+	tileIdx := -1
+	if len(obs.Layout.Tiles) == 1 {
+		tileIdx = 0
+	} else {
+		center := el.Center()
+		for i, t := range obs.Layout.Tiles {
+			if t.ContainsDesktopPoint(center, usePhys) {
+				tileIdx = i
+				break
+			}
+		}
+		if tileIdx < 0 {
+			for i, t := range obs.Layout.Tiles {
+				if rectsIntersect(el.Bounds, tileDesktopBoundsForOS(t, goos)) {
+					tileIdx = i
+					break
+				}
+			}
+		}
+	}
+	if tileIdx < 0 {
+		return domain.Rect{}, false
+	}
+	tile := obs.Layout.Tiles[tileIdx]
+	dispBounds := tileDesktopBoundsForOS(tile, goos)
+	if !dispBounds.Valid() {
+		return domain.Rect{}, false
+	}
+	encScaleX, encScaleY := 1.0, 1.0
+	contentRect := tile.ContentTileRect()
+	if !contentRect.Valid() {
+		contentRect = tile.TileRect
+	}
+	if obs.Layout.EncodedSize.Valid() {
+		encScaleX = float64(imgW) / obs.Layout.EncodedSize.Width
+		encScaleY = float64(imgH) / obs.Layout.EncodedSize.Height
+	}
+	var tileImgRect domain.Rect
+	if contentRect.Valid() && obs.Layout.EncodedSize.Valid() {
+		tileImgRect = domain.Rect{
+			X:      contentRect.X * encScaleX,
+			Y:      contentRect.Y * encScaleY,
+			Width:  contentRect.Width * encScaleX,
+			Height: contentRect.Height * encScaleY,
+		}
+	} else if contentRect.Valid() {
+		tileImgRect = contentRect
+	} else if len(obs.Layout.Tiles) == 1 {
+		tileImgRect = domain.Rect{Width: float64(imgW), Height: float64(imgH)}
+	} else {
+		return domain.Rect{}, false
+	}
+	if !tileImgRect.Valid() {
+		return domain.Rect{}, false
+	}
+	if tile.RotationDegrees != 0 {
+		if obs.Layout.Validate() != nil {
+			return domain.Rect{}, false
+		}
+		eps := 1e-3
+		x0 := clampCoord(el.Bounds.X, dispBounds.X, dispBounds.X+dispBounds.Width-eps)
+		y0 := clampCoord(el.Bounds.Y, dispBounds.Y, dispBounds.Y+dispBounds.Height-eps)
+		x1 := clampCoord(el.Bounds.X+el.Bounds.Width, dispBounds.X, dispBounds.X+dispBounds.Width-eps)
+		y1 := clampCoord(el.Bounds.Y+el.Bounds.Height, dispBounds.Y, dispBounds.Y+dispBounds.Height-eps)
+		if x1 <= x0 || y1 <= y0 {
+			return domain.Rect{}, false
+		}
+		p0, err0 := obs.Layout.MapDesktopPointToModel(tile.DisplayID, domain.Point{X: x0, Y: y0}, usePhys)
+		p1, err1 := obs.Layout.MapDesktopPointToModel(tile.DisplayID, domain.Point{X: x1, Y: y1}, usePhys)
+		if err0 == nil && err1 == nil {
+			minX := clampCoord(math.Min(p0.X, p1.X)*encScaleX, tileImgRect.X, tileImgRect.X+tileImgRect.Width)
+			maxX := clampCoord(math.Max(p0.X, p1.X)*encScaleX, tileImgRect.X, tileImgRect.X+tileImgRect.Width)
+			minY := clampCoord(math.Min(p0.Y, p1.Y)*encScaleY, tileImgRect.Y, tileImgRect.Y+tileImgRect.Height)
+			maxY := clampCoord(math.Max(p0.Y, p1.Y)*encScaleY, tileImgRect.Y, tileImgRect.Y+tileImgRect.Height)
+			if maxX > minX && maxY > minY {
+				return domain.Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY}, true
+			}
+		}
+		return domain.Rect{}, false
+	}
+	sx := tileImgRect.Width / dispBounds.Width
+	sy := tileImgRect.Height / dispBounds.Height
+	x0 := clampCoord(tileImgRect.X+(el.Bounds.X-dispBounds.X)*sx, tileImgRect.X, tileImgRect.X+tileImgRect.Width)
+	y0 := clampCoord(tileImgRect.Y+(el.Bounds.Y-dispBounds.Y)*sy, tileImgRect.Y, tileImgRect.Y+tileImgRect.Height)
+	x1 := clampCoord(tileImgRect.X+(el.Bounds.X+el.Bounds.Width-dispBounds.X)*sx, tileImgRect.X, tileImgRect.X+tileImgRect.Width)
+	y1 := clampCoord(tileImgRect.Y+(el.Bounds.Y+el.Bounds.Height-dispBounds.Y)*sy, tileImgRect.Y, tileImgRect.Y+tileImgRect.Height)
+	if x1 <= x0 || y1 <= y0 {
+		return domain.Rect{}, false
+	}
+	return domain.Rect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0}, true
+}
+
+func resolveGroundedActionPointForOS(
+	ctx context.Context,
+	vlm grounding.VLMResolver,
+	mode string,
+	target string,
+	origDesktopPt domain.Point,
+	origEls []grounding.Element,
+	axTruncated bool,
+	obs domain.ObservationSnapshot,
+	goos string,
+) (domain.Point, string, error) {
+	frameW, frameH := 0, 0
+	if obs.Layout.EncodedSize.Valid() {
+		frameW = int(obs.Layout.EncodedSize.Width)
+		frameH = int(obs.Layout.EncodedSize.Height)
+	}
+	hasLayout := frameW > 0 && frameH > 0 && len(obs.Layout.Tiles) > 0
+	reqPt := origDesktopPt
+	gReq := grounding.ResolveRequest{
+		Mode:              mode,
+		Target:            target,
+		RawPoint:          &reqPt,
+		Elements:          origEls,
+		SnapshotTruncated: axTruncated,
+		FrameJPEG:         obs.EncodedJPEG,
+		FrameWidth:        frameW,
+		FrameHeight:       frameH,
+	}
+	var (
+		projOrigMap    []grounding.Element
+		projFrameElems []grounding.Element
+	)
+	if hasLayout {
+		if fp, ok := projectDesktopPointToFrameFloatForOS(origDesktopPt, obs, frameW, frameH, goos); ok {
+			reqPt = fp
+			gReq.RawPoint = &reqPt
+		} else {
+			// Never mix an unprojected off-screen desktop point with frame-space elements during HitTest.
+			gReq.RawPoint = nil
+		}
+		// Always project elements via projectAXElementToImageBoundsForOS so ContentTileRect/Padding,
+		// multi-display compositions, and rotated displays share one exact frame pixel space.
+		projFrameElems = make([]grounding.Element, 0, len(origEls))
+		projOrigMap = make([]grounding.Element, 0, len(origEls))
+		for _, el := range origEls {
+			proj, ok := projectAXElementToImageBoundsForOS(el, obs, frameW, frameH, goos)
+			if !ok || !proj.Valid() {
+				continue
+			}
+			cp := el
+			cp.Bounds = proj
+			projFrameElems = append(projFrameElems, cp)
+			projOrigMap = append(projOrigMap, el)
+		}
+		gReq.Elements = projFrameElems
+	}
+
+	gRes, gErr := grounding.ResolveTarget(ctx, vlm, gReq)
+	if gErr != nil {
+		return domain.Point{}, "", gErr
+	}
+	if !hasLayout {
+		return gRes.Point, "", nil
+	}
+	if gRes.Source == "raw" {
+		if origDesktopPt.Valid() {
+			return origDesktopPt, "", nil
+		}
+	}
+	if (gRes.Source == "ax_exact" || gRes.Source == "ax_spatial") && gRes.MatchedElement != nil {
+		m := *gRes.MatchedElement
+		if len(projFrameElems) == len(projOrigMap) {
+			for i, pe := range projFrameElems {
+				if pe.ID == m.ID && pe.Role == m.Role && pe.Name == m.Name && pe.ParentTitle == m.ParentTitle && pe.Bounds == m.Bounds {
+					_, dispID, _ := mapFramePointToDesktopForOS(gRes.Point, obs, goos)
+					return projOrigMap[i].Center(), dispID, nil
+				}
+			}
+		}
+	}
+	desktopPt, dispID, mapErr := mapFramePointToDesktopForOS(gRes.Point, obs, goos)
+	if mapErr != nil {
+		return domain.Point{}, "", fmt.Errorf("classic: map grounded frame point to desktop failed: %w", mapErr)
+	}
+	return desktopPt, dispID, nil
 }
 
 func visibleAXFilterBounds(obs domain.ObservationSnapshot) domain.Rect {

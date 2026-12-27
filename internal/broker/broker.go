@@ -1571,13 +1571,26 @@ func (b *SafetyBroker) recordActionVisualLocked(phase string, epoch uint64, prop
 }
 
 func (b *SafetyBroker) recordActionVisualDeniedLocked(epoch uint64, proposal domain.ActionProposal, targetWin *domain.WindowIdentity, layout domain.CompositionLayout) {
+	b.recordActionVisualDeniedWithBadgeLocked(epoch, proposal, targetWin, layout, "Not approved")
+}
+
+const (
+	postApprovalVerifyFailedBadge = "Target changed"
+	postApprovalPatchMaxAttempts  = 5
+	postApprovalMaxVerifyBudget   = 1800 * time.Millisecond
+)
+
+func (b *SafetyBroker) recordActionVisualDeniedWithBadgeLocked(epoch uint64, proposal domain.ActionProposal, targetWin *domain.WindowIdentity, layout domain.CompositionLayout, badge string) {
 	if !b.epochs.IsValid(epoch) {
 		return
 	}
 	if b.lastActionVisual != nil && (b.lastActionVisual.Epoch > epoch || b.lastActionVisual.Phase == "takeover") {
 		return
 	}
-	b.recordActionVisualLocked("denied", epoch, proposal, targetWin, layout, "Not approved")
+	if strings.TrimSpace(badge) == "" {
+		badge = "Not approved"
+	}
+	b.recordActionVisualLocked("denied", epoch, proposal, targetWin, layout, badge)
 }
 
 // HandleTakeover executes the measurable four-stage stop sequence (T0 -> T1 -> T2 -> T3):
@@ -2627,15 +2640,19 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		visualTargetWin = &tw
 		visualLayout = expected.Layout
 	}
-	denyVisualIfPendingLocked := func() {
-		if fromApproval || (b.lastActionVisual != nil && b.lastActionVisual.Epoch == proposal.Epoch &&
-			(b.lastActionVisual.Phase == "pending_approval" || b.lastActionVisual.Phase == "executing")) {
+	denyVisualIfPendingLocked := func(targetChanged bool) {
+		if targetChanged {
+			b.recordActionVisualDeniedWithBadgeLocked(proposal.Epoch, proposal, visualTargetWin, visualLayout, postApprovalVerifyFailedBadge)
+			return
+		}
+		if b.lastActionVisual != nil && b.lastActionVisual.Epoch == proposal.Epoch &&
+			(b.lastActionVisual.Phase == "pending_approval" || b.lastActionVisual.Phase == "executing") {
 			b.recordActionVisualDeniedLocked(proposal.Epoch, proposal, visualTargetWin, visualLayout)
 		}
 	}
 	denyVisualIfPending := func() {
 		b.mu.Lock()
-		denyVisualIfPendingLocked()
+		denyVisualIfPendingLocked(false)
 		b.mu.Unlock()
 	}
 
@@ -2651,9 +2668,13 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 	}
 	failDispatch := func(reason string, retErr error) (domain.ActionResult, error) {
 		releaseVerifyCancel()
+		targetChanged := fromApproval &&
+			errors.Is(retErr, ErrTargetVerification) &&
+			!errors.Is(retErr, context.Canceled) &&
+			!errors.Is(retErr, context.DeadlineExceeded)
 		b.mu.Lock()
 		b.finishPendingActionWithReasonLocked(proposal.ActionID, domain.OutcomeRejected, reason)
-		denyVisualIfPendingLocked()
+		denyVisualIfPendingLocked(targetChanged)
 		b.mu.Unlock()
 		b.telemetry.Log(telemetry.TraceContext{SessionID: b.sessionID, Epoch: b.epochs.Current(), ActionID: proposal.ActionID}, "action_dispatch_rejected", map[string]string{
 			"note": sanitizeActionReason(reason),
@@ -2724,7 +2745,18 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 
 		// Register cancelable verification context on ALL write paths (pointer & non-pointer) so
 		// HandleTakeover aborts settle or slow capture in <1ms and bounded by MaxPreDispatchSampleTimeout.
-		verifyCtx, verifyCancel := context.WithTimeout(ctx, MaxPreDispatchSampleTimeout+settleDelay)
+		// After isolated human approval, allow bounded multi-frame patch re-samples so compositor
+		// window-close animations (e.g. KDE KWin / Mutter fade-out) clear without weakening TOCTOU checks.
+		maxPatchAttempts := 1
+		verifyBudget := MaxPreDispatchSampleTimeout + settleDelay
+		if fromApproval && usePatchVerify {
+			maxPatchAttempts = postApprovalPatchMaxAttempts
+			verifyBudget = time.Duration(postApprovalPatchMaxAttempts) * (settleDelay + MaxPreDispatchSampleTimeout)
+			if verifyBudget > postApprovalMaxVerifyBudget {
+				verifyBudget = postApprovalMaxVerifyBudget
+			}
+		}
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, verifyBudget)
 		b.cancelMu.Lock()
 		if b.draining.Load() || b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch) || policyRev != b.policyRevision.Load() {
 			revChanged := !b.draining.Load() && !b.stopping.Load() && b.monitorHealthy.Load() && b.epochs.IsValid(proposal.Epoch) && policyRev != b.policyRevision.Load()
@@ -2758,35 +2790,68 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 			} else {
 				targetPt = image.Pt(int(math.Round(proposal.Action.TargetPoint.X)), int(math.Round(proposal.Action.TargetPoint.Y)))
 			}
-			matched, _, changedRatio, mismatchDetail, pErr := verifyTargetPatchStableWithOpts(
-				verifyCtx,
-				expected.BeforeFrame,
-				func(sctx context.Context) (*image.RGBA, bool) {
-					afterObs, err := verifyFresh(sctx)
-					if err != nil {
-						verifyErr = err
-						return nil, false
-					}
-					if b.patchSampler != nil {
-						afterFrame, sErr := b.patchSampler(sctx, proposal)
-						if sErr != nil || afterFrame == nil {
-							verifyErr = sErr
+			var (
+				matched        bool
+				changedRatio   float64
+				mismatchDetail string
+				pErr           error
+				lastVerifyErr  error
+			)
+			for attempt := 0; attempt < maxPatchAttempts; attempt++ {
+				// Per-attempt mutex-guarded error capture prevents data races if a slow sampler
+				// ignores context cancellation and finishes after sampleCtx.Done() returns (Pi P2-2).
+				var attemptErrMu sync.Mutex
+				var attemptErr error
+				var attemptEmptyFrame atomic.Bool
+				setAttemptErr := func(err error) {
+					attemptErrMu.Lock()
+					attemptErr = err
+					attemptErrMu.Unlock()
+				}
+				matched, _, changedRatio, mismatchDetail, pErr = verifyTargetPatchStableWithOpts(
+					verifyCtx,
+					expected.BeforeFrame,
+					func(sctx context.Context) (*image.RGBA, bool) {
+						afterObs, err := verifyFresh(sctx)
+						if err != nil {
+							setAttemptErr(err)
 							return nil, false
 						}
-						return cloneRGBA(afterFrame), true
-					}
-					decoded := decodePatchJPEG(afterObs.EncodedJPEG)
-					if decoded == nil {
-						verifyErr = fmt.Errorf("%w: post-settle patch frame unavailable", ErrTargetVerification)
-						return nil, false
-					}
-					return decoded, true
-				},
-				targetPt,
-				DefaultPatchChannelDelta,
-				settleDelay,
-				b.waylandDesktopPseudoAllowed(),
-			)
+						if b.patchSampler != nil {
+							afterFrame, sErr := b.patchSampler(sctx, proposal)
+							if sErr != nil {
+								setAttemptErr(sErr)
+								return nil, false
+							}
+							if afterFrame == nil {
+								attemptEmptyFrame.Store(true)
+								return nil, false
+							}
+							return cloneRGBA(afterFrame), true
+						}
+						decoded := decodePatchJPEG(afterObs.EncodedJPEG)
+						if decoded == nil {
+							setAttemptErr(fmt.Errorf("%w: post-settle patch frame unavailable", ErrTargetVerification))
+							return nil, false
+						}
+						return decoded, true
+					},
+					targetPt,
+					DefaultPatchChannelDelta,
+					settleDelay,
+					b.waylandDesktopPseudoAllowed(),
+				)
+				attemptErrMu.Lock()
+				lastVerifyErr = attemptErr
+				attemptErrMu.Unlock()
+				if matched || lastVerifyErr != nil || attemptEmptyFrame.Load() || pErr != nil || verifyCtx.Err() != nil {
+					break
+				}
+				if strings.HasPrefix(mismatchDetail, "bounds mismatch") {
+					break
+				}
+			}
+			verifyErr = lastVerifyErr
 
 			var esc *repeatClickEscalationError
 			if errors.As(verifyErr, &esc) {
@@ -2847,13 +2912,13 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 	rec, hasRec := b.actions[proposal.ActionID]
 	if !leaseValid {
 		b.finishPendingActionWithReasonLocked(proposal.ActionID, domain.OutcomeRejected, ErrNoWriteLease.Error())
-		denyVisualIfPendingLocked()
+		denyVisualIfPendingLocked(false)
 		b.mu.Unlock()
 		releaseVerifyCancel()
 		return b.rejected(proposal, ErrNoWriteLease.Error()), ErrNoWriteLease
 	}
 	if !hasRec || rec.state != actionPending {
-		denyVisualIfPendingLocked()
+		denyVisualIfPendingLocked(false)
 		b.mu.Unlock()
 		releaseVerifyCancel()
 		return b.rejected(proposal, ErrDuplicateActionID.Error()), ErrDuplicateActionID

@@ -11,6 +11,9 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/web-casa/divemakeup/internal/domain"
 )
 
 const (
@@ -493,10 +496,14 @@ func ReadSnapshotForSession(path, expectedSessionID string) (LedgerSnapshot, err
 	return snap, nil
 }
 
-// ValidKeyToken validates that key uses only safe ASCII key-identifier characters.
+// ValidKeyToken validates that key uses only safe ASCII key-identifier characters or a
+// single non-Latin rune explicitly mapped in domain.IsSupportedSingleKeyToken (Issue #44).
 func ValidKeyToken(key string) bool {
 	if key == "" || len(key) > maxInputTokenLen {
 		return false
+	}
+	if utf8.RuneCountInString(key) == 1 {
+		return domain.IsSupportedSingleKeyToken(key) || key == "_" || key == "-"
 	}
 	for i := 0; i < len(key); i++ {
 		c := key[i]

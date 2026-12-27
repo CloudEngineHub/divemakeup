@@ -4086,6 +4086,9 @@ func localizeActionVisualBadge(lang Language, av *uiclient.ActionVisualFeedback)
 	case "pending_approval":
 		return c.ActionBadgePending
 	case "denied":
+		if av.BadgeText == "Target changed" {
+			return c.ActionBadgeTargetChanged
+		}
 		return c.ActionBadgeNotApproved
 	case "takeover":
 		return c.ActionBadgeTookOver

@@ -604,6 +604,9 @@ func validKeyToken(k string) bool {
 	if len(k) == 0 || len(k) > 32 {
 		return false
 	}
+	if utf8.RuneCountInString(k) == 1 {
+		return domain.IsSupportedSingleKeyToken(k) || k == "_" || k == "-"
+	}
 	for i := 0; i < len(k); i++ {
 		c := k[i]
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {

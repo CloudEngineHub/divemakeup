@@ -133,7 +133,11 @@ func TestMCPProposeActionScrollSchemaDocumentsDirection(t *testing.T) {
 		t.Fatalf("ListTools: %v", err)
 	}
 	var propSchema map[string]any
+	var foundActionResult bool
 	for _, tool := range listed.Tools {
+		if tool.Name == "divemakeup_action_result" {
+			foundActionResult = true
+		}
 		if tool.Name != "divemakeup_propose_action" {
 			continue
 		}
@@ -144,7 +148,9 @@ func TestMCPProposeActionScrollSchemaDocumentsDirection(t *testing.T) {
 		if uErr := json.Unmarshal(raw, &propSchema); uErr != nil {
 			t.Fatalf("unmarshal InputSchema: %v", uErr)
 		}
-		break
+	}
+	if !foundActionResult {
+		t.Fatal("divemakeup_action_result tool not found in ListTools")
 	}
 	if propSchema == nil {
 		t.Fatal("divemakeup_propose_action tool not found in ListTools")
@@ -166,7 +172,8 @@ func TestMCPProposeActionScrollSchemaDocumentsDirection(t *testing.T) {
 }
 
 type recordingMCPBackend struct {
-	onPropose func(domain.ActionProposal) (domain.ActionResult, error)
+	onPropose      func(domain.ActionProposal) (domain.ActionResult, error)
+	onActionResult func(string) (ipc.ActionResultResponse, error)
 }
 
 func (b *recordingMCPBackend) Status(context.Context) (ipc.BrokerStatusResponse, error) {
@@ -186,6 +193,12 @@ func (b *recordingMCPBackend) ProposeAction(_ context.Context, p domain.ActionPr
 		return b.onPropose(p)
 	}
 	return domain.ActionResult{ActionID: p.ActionID, Epoch: p.Epoch, Outcome: domain.OutcomeVerified}, nil
+}
+func (b *recordingMCPBackend) ActionResult(_ context.Context, actionID string) (ipc.ActionResultResponse, error) {
+	if b.onActionResult != nil {
+		return b.onActionResult(actionID)
+	}
+	return ipc.ActionResultResponse{ActionID: actionID, State: "finished", Outcome: domain.OutcomeRejected, Reason: "local target patch drifted", Epoch: 4}, nil
 }
 func (b *recordingMCPBackend) ListTasks(context.Context, int) (ipc.TaskListResponse, error) {
 	return ipc.TaskListResponse{}, nil
@@ -608,5 +621,65 @@ func TestCancelUnknownActionDoesNotBumpEpochAndFinalizeRejectsForgedVerified(t *
 	steps, err := st.ListSteps(ctx, "task_forge")
 	if err != nil || len(steps) != 1 || steps[0].Verified {
 		t.Fatalf("expected forged step to remain unverified, got %+v err=%v", steps, err)
+	}
+}
+
+func TestV0101Issue42ActionResultToolRoundTripAndValidation(t *testing.T) {
+	backend := &recordingMCPBackend{
+		onActionResult: func(actionID string) (ipc.ActionResultResponse, error) {
+			return ipc.ActionResultResponse{
+				ActionID: actionID,
+				State:    "finished",
+				Outcome:  domain.OutcomeRejected,
+				Reason:   "broker: target verification failed: local target patch drifted",
+				Epoch:    7,
+			}, nil
+		},
+	}
+	srv, err := mcpserver.NewServer(backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srvT, clT := mcp.NewInMemoryTransports()
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx, srvT) }()
+	cli := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, nil)
+	session, err := cli.Connect(ctx, clT, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-done
+	}()
+
+	// Empty action_id must fail cleanly.
+	if emptyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_action_result",
+		Arguments: map[string]any{"action_id": "   "},
+	}); err == nil && (emptyRes == nil || !emptyRes.IsError) {
+		t.Fatalf("expected empty action_id rejected, got res=%+v err=%v", emptyRes, err)
+	}
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_action_result",
+		Arguments: map[string]any{"action_id": "act-42"},
+	})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("CallTool divemakeup_action_result failed: res=%+v err=%v", res, err)
+	}
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	var out mcpserver.ActionResultOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal ActionResultOutput: %v (%s)", err, string(raw))
+	}
+	if out.ActionID != "act-42" || out.State != "finished" || out.Outcome != "rejected" || out.Epoch != 7 || !strings.Contains(out.Reason, "local target patch drifted") {
+		t.Fatalf("unexpected ActionResultOutput: %+v", out)
 	}
 }

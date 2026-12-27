@@ -1,10 +1,10 @@
 ---
-title: MCP 工具参考（共 9 个工具）
-description: Dive Makeup MCP 服务端（divemakeup-mcp）全部 9 个标准工具的入参、出参与安全语义参考（v0.7.10 新增 divemakeup_observe）。
+title: MCP 工具参考（共 10 个工具）
+description: Dive Makeup MCP 服务端（divemakeup-mcp）全部 10 个标准工具的入参、出参与安全语义参考（含 divemakeup_observe 与 divemakeup_action_result）。
 icon: widget
 ---
 
-Dive Makeup MCP 服务端（`divemakeup-mcp`，已更新至 `v0.10.0`）共暴露 **9 个工具**，全部经由认证本地 IPC 转发给 `SafetyBroker` 统一裁决。
+Dive Makeup MCP 服务端（`divemakeup-mcp`，已更新至 `v0.10.1`）共暴露 **10 个工具**，全部经由认证本地 IPC 转发给 `SafetyBroker` 统一裁决。
 
 <Callout type="info" title="服务端权威裁决原则">
   MCP `ToolAnnotations`（`ReadOnlyHint`、`DestructiveHint`、`IdempotentHint`）仅作为客户端交互提示。`SafetyBroker` 始终根据操作系统对等进程凭证盖章 `VerifiedPrincipal`，并在服务端强制执行风险评级、隔离审批与 VFS ACL。
@@ -48,7 +48,7 @@ Dive Makeup MCP 服务端（`divemakeup-mcp`，已更新至 `v0.10.0`）共暴�
 ## 受控桌面动作提议
 
 ### `divemakeup_propose_action`
-向 `SafetyBroker` 提交一条带版本号的有界桌面动作提议。高风险动作会暂停等待 `cmd/dive-approval` 独立弹窗确认；返回结果**绝不包含 `ChallengeNonce`**。传可选 **`observe: true`** 可在动作无需审批并执行成功时附带动作后的新观察结果 `next_observation`（该字段不能替代当前动作必填的 `observation_id`）。
+向 `SafetyBroker` 提交一条带版本号的有界桌面动作提议。高风险动作会暂停等待 `cmd/dive-approval` 独立弹窗确认；返回结果**绝不包含 `ChallengeNonce`**。当返回 `approval_required: true` 时，可轮询 `divemakeup_action_result` 获取审批及执行终态与脱敏拒绝原因。传可选 **`observe: true`** 可在动作无需审批并执行成功时附带动作后的新观察结果 `next_observation`（该字段不能替代当前动作必填的 `observation_id`）。
 - **注解**：`ReadOnlyHint: false`、`DestructiveHint: true`、`OpenWorldHint: true`
 - **入参**：
 
@@ -93,6 +93,29 @@ Dive Makeup MCP 服务端（`divemakeup-mcp`，已更新至 `v0.10.0`）共暴�
 ```
 
 `outcome` 可能取值：`not_started`、`submitted`、`verified`、`rejected`、`failed`、`unknown`。
+
+### `divemakeup_action_result`
+查询归属于当前认证 MCP 主体的某个 `action_id` 的权威生命周期状态、终态 `outcome` 及脱敏拒绝原因 `reason`。返回结果**绝不包含审批凭据或 `ChallengeNonce`**。
+- **注解**：`ReadOnlyHint: true`、`OpenWorldHint: false`
+- **入参**：
+
+| 字段 | 类型 | 必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `action_id` | `string` | **是** | 当前 MCP 主体此前提交给 `divemakeup_propose_action` 的动作 ID |
+
+- **返回结构（`ActionResultOutput`）**：
+
+```json
+{
+  "action_id": "act-001",
+  "state": "finished",
+  "outcome": "rejected",
+  "reason": "broker: target verification failed: local target patch drifted",
+  "epoch": 4
+}
+```
+
+`state` 可能取值：`unknown`、`pending`、`dispatching`、`finished`。
 
 ---
 

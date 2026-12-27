@@ -36,6 +36,7 @@ func TestV074_LocalizeActionVisualBadgeAll8LocalesAndZeroPlaintext(t *testing.T)
 			"ActionMotionOff":          c.ActionMotionOff,
 			"ActionBadgePending":       c.ActionBadgePending,
 			"ActionBadgeNotApproved":   c.ActionBadgeNotApproved,
+			"ActionBadgeTargetChanged": c.ActionBadgeTargetChanged,
 			"ActionBadgeTookOver":      c.ActionBadgeTookOver,
 			"ActionBadgeTyping":        c.ActionBadgeTyping,
 			"ActionBadgeClick":         c.ActionBadgeClick,
@@ -56,6 +57,9 @@ func TestV074_LocalizeActionVisualBadgeAll8LocalesAndZeroPlaintext(t *testing.T)
 		}
 		if got := localizeActionVisualBadge(lang, &uiclient.ActionVisualFeedback{Phase: "denied", ActionKind: "click", BadgeText: secret}); got != c.ActionBadgeNotApproved {
 			t.Fatalf("lang=%s denied got %q, want %q", lang, got, c.ActionBadgeNotApproved)
+		}
+		if got := localizeActionVisualBadge(lang, &uiclient.ActionVisualFeedback{Phase: "denied", ActionKind: "click", BadgeText: "Target changed"}); got != c.ActionBadgeTargetChanged {
+			t.Fatalf("lang=%s target_changed got %q, want %q", lang, got, c.ActionBadgeTargetChanged)
 		}
 		if got := localizeActionVisualBadge(lang, &uiclient.ActionVisualFeedback{Phase: "takeover", ActionKind: "drag", BadgeText: secret}); got != c.ActionBadgeTookOver {
 			t.Fatalf("lang=%s takeover got %q, want %q", lang, got, c.ActionBadgeTookOver)

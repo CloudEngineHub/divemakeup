@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrMalformedKeyCombo is returned when a "+"-joined key combo contains empty/malformed segments.
@@ -95,18 +97,56 @@ var knownActionKeyTokens = map[string]bool{
 	"backtick": true, "bracketleft": true, "bracketright": true, "equal": true,
 }
 
+// cyrillicToPhysicalQWERTY maps lowercase Russian YCUKEN letter keys to their physical
+// ANSI US QWERTY key tokens so policy floors (S29 quit/close/paste) and cross-layout
+// fallback execution remain invariant regardless of Cyrillic token spelling (Issue #44).
+var cyrillicToPhysicalQWERTY = map[rune]string{
+	'й': "q", 'ц': "w", 'у': "e", 'к': "r", 'е': "t", 'н': "y", 'г': "u", 'ш': "i", 'щ': "o", 'з': "p",
+	'х': "bracketleft", 'ъ': "bracketright", 'ё': "backtick",
+	'ф': "a", 'ы': "s", 'в': "d", 'а': "f", 'п': "g", 'р': "h", 'о': "j", 'л': "k", 'д': "l",
+	'ж': "semicolon", 'э': "quote",
+	'я': "z", 'ч': "x", 'с': "c", 'м': "v", 'и': "b", 'т': "n", 'ь': "m",
+	'б': "comma", 'ю': "period",
+}
+
+// PhysicalLatinEquivalentKey returns the physical ANSI US QWERTY key token corresponding to
+// a single-rune non-Latin key token (currently standard Russian YCUKEN Cyrillic keys).
+func PhysicalLatinEquivalentKey(tok string) (string, bool) {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	if utf8.RuneCountInString(t) != 1 {
+		return "", false
+	}
+	r, _ := utf8.DecodeRuneInString(t)
+	lat, ok := cyrillicToPhysicalQWERTY[r]
+	return lat, ok
+}
+
+// IsSupportedSingleKeyToken reports whether tok is strictly a single ASCII letter/digit
+// or a single non-Latin rune present in the deterministic physical QWERTY mapping table
+// (ensuring policy floors and executors agree 1:1 with zero layout-based S29 bypasses).
+func IsSupportedSingleKeyToken(tok string) bool {
+	if tok == "" || utf8.RuneCountInString(tok) != 1 {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(tok)
+	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+		return true
+	}
+	_, mapped := cyrillicToPhysicalQWERTY[unicode.ToLower(r)]
+	return mapped
+}
+
 // IsKnownActionKeyToken reports whether tok is strictly in the safe allowlist of
-// standard modifiers, single ASCII letters/digits (a-z, 0-9), function keys (f1-f24),
-// or recognized navigation/editing/punctuation key names. Arbitrary ASCII words are rejected
-// so UI visual badges never echo plaintext secrets.
+// standard modifiers, supported single letters/digits (a-z, 0-9, or explicitly mapped
+// Cyrillic keys), function keys (f1-f24), or recognized navigation/editing/punctuation
+// key names. Arbitrary multi-character words and unmapped non-Latin runes are rejected.
 func IsKnownActionKeyToken(tok string) bool {
 	if tok == "" {
 		return false
 	}
 	t := strings.ToLower(tok)
-	if len(t) == 1 {
-		c := t[0]
-		return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	if IsSupportedSingleKeyToken(t) {
+		return true
 	}
 	if knownActionKeyTokens[t] {
 		return true
@@ -212,7 +252,7 @@ func CanonicalizeActionKeys(keys []string, goos string) []string {
 			} else if alias, ok := canonicalKeyAliases[lower]; ok {
 				lower = alias
 				outTok = alias
-			} else if canonicalLowerKeys[lower] || (len(lower) == 1 && ((lower[0] >= 'a' && lower[0] <= 'z') || (lower[0] >= '0' && lower[0] <= '9'))) {
+			} else if canonicalLowerKeys[lower] || IsSupportedSingleKeyToken(lower) {
 				outTok = lower
 			}
 			if order, isMod := canonicalModOrder[lower]; isMod {
@@ -302,6 +342,14 @@ func PolicyKeyParts(keys []string, goos string) (mods map[string]bool, primaries
 				if _, dup := seenPrim[lk]; !dup {
 					seenPrim[lk] = struct{}{}
 					primaries = append(primaries, lk)
+				}
+				// Also emit the physical ANSI QWERTY equivalent for non-Latin single-rune
+				// keys so Cyrillic/layout-specific spellings cannot bypass S29/paste floors.
+				if lat, ok := PhysicalLatinEquivalentKey(lk); ok {
+					if _, dup := seenPrim[lat]; !dup {
+						seenPrim[lat] = struct{}{}
+						primaries = append(primaries, lat)
+					}
 				}
 			}
 		}

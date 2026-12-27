@@ -88,6 +88,10 @@ var darwinKeyMap = map[string]uint16{
 	"9": 0x19, "7": 0x1A, "-": 0x1B, "8": 0x1C, "0": 0x1D, "]": 0x1E, "o": 0x1F, "u": 0x20,
 	"[": 0x21, "i": 0x22, "p": 0x23, "l": 0x25, "j": 0x26, "'": 0x27, "k": 0x28, ";": 0x29,
 	"\\": 0x2A, ",": 0x2B, "/": 0x2C, "n": 0x2D, "m": 0x2E, ".": 0x2F, "`": 0x32,
+	// Named ANSI OEM punctuation tokens matching domain.PhysicalLatinEquivalentKey.
+	"equal": 0x18, "minus": 0x1B, "bracketright": 0x1E, "bracketleft": 0x21,
+	"quote": 0x27, "semicolon": 0x29, "backslash": 0x2A, "comma": 0x2B,
+	"slash": 0x2C, "period": 0x2F, "backtick": 0x32,
 	"enter": 0x24, "return": 0x24, "tab": 0x30, "space": 0x31, "backspace": 0x33, "escape": 0x35, "esc": 0x35,
 	"cmd": 0x37, "command": 0x37, "meta": 0x37, "super": 0x37, "lcmd": 0x37, "rcmd": 0x36, "metaleft": 0x37, "metaright": 0x36,
 	"shift": 0x38, "lshift": 0x38, "rshift": 0x3C, "shiftleft": 0x38, "shiftright": 0x3C,
@@ -107,8 +111,15 @@ var darwinKeyMap = map[string]uint16{
 }
 
 func darwinKeycode(token string) (uint16, bool) {
-	kc, ok := darwinKeyMap[domain.CanonicalKeyToken(token)]
-	return kc, ok
+	norm := domain.CanonicalKeyToken(token)
+	if kc, ok := darwinKeyMap[norm]; ok {
+		return kc, true
+	}
+	if lat, ok := domain.PhysicalLatinEquivalentKey(norm); ok {
+		kc, ok := darwinKeyMap[lat]
+		return kc, ok
+	}
+	return 0, false
 }
 
 func isDarwinPrintableLayoutToken(norm string) (rune, bool) {
@@ -116,8 +127,8 @@ func isDarwinPrintableLayoutToken(norm string) (rune, bool) {
 		return 0, false
 	}
 	r, _ := utf8.DecodeRuneInString(norm)
-	if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-		return r, true
+	if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		return unicode.ToLower(r), true
 	}
 	switch r {
 	case ';', '-', '=', '[', ']', '/', ',', '.', '\'', '\\', '`':

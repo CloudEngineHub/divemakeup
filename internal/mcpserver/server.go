@@ -25,6 +25,7 @@ type Backend interface {
 	AcquireLease(ctx context.Context, sessionID string) (ipc.LeaseResponse, error)
 	ReleaseLease(ctx context.Context) (ipc.LeaseResponse, error)
 	ProposeAction(ctx context.Context, proposal domain.ActionProposal) (domain.ActionResult, error)
+	ActionResult(ctx context.Context, actionID string) (ipc.ActionResultResponse, error)
 	ListTasks(ctx context.Context, limit int) (ipc.TaskListResponse, error)
 	CreateTask(ctx context.Context, req ipc.TaskCreateRequest) (ipc.TaskSummary, error)
 	ReadVFS(ctx context.Context, path string) (ipc.VFSFileResponse, error)
@@ -81,6 +82,22 @@ type ProposeActionOutput struct {
 	DispatchedRunes     int                        `json:"dispatched_runes,omitempty"`
 	ProgressUnconfirmed bool                       `json:"progress_unconfirmed,omitempty"`
 	NextObservation     *ipc.BrokerObserveResponse `json:"next_observation,omitempty"`
+}
+
+// ActionResultInput queries the sanitized broker-authoritative lifecycle state and outcome
+// of a previously proposed action strictly for the originating authenticated MCP principal.
+type ActionResultInput struct {
+	ActionID string `json:"action_id" jsonschema:"Action ID previously returned by or passed to divemakeup_propose_action"`
+}
+
+// ActionResultOutput exposes the sanitized lifecycle state, outcome, and rejection reason
+// without ever returning approval secrets or ChallengeNonce values.
+type ActionResultOutput struct {
+	ActionID string `json:"action_id"`
+	State    string `json:"state"`
+	Outcome  string `json:"outcome"`
+	Reason   string `json:"reason,omitempty"`
+	Epoch    uint64 `json:"epoch"`
 }
 
 // TaskListInput lists tasks owned by this authenticated MCP principal.
@@ -164,7 +181,7 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "divemakeup_propose_action",
-		Description: "Submit one versioned desktop action proposal to SafetyBroker. High-risk actions pause for isolated user approval; never returns approval secrets.",
+		Description: "Submit one versioned desktop action proposal to SafetyBroker. High-risk actions pause for isolated user approval; never returns approval secrets. When approval_required is true, poll divemakeup_action_result to inspect the final outcome and reason.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ProposeActionInput) (*mcp.CallToolResult, ProposeActionOutput, error) {
 		if strings.TrimSpace(in.ActionID) == "" {
@@ -214,6 +231,28 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			}
 		}
 		return nil, out, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "divemakeup_action_result",
+		Description: "Query the broker-authoritative lifecycle state, outcome, and sanitized rejection reason for an action_id submitted by this authenticated MCP principal (never exposes ChallengeNonce).",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ActionResultInput) (*mcp.CallToolResult, ActionResultOutput, error) {
+		actionID := strings.TrimSpace(in.ActionID)
+		if actionID == "" {
+			return nil, ActionResultOutput{}, errors.New("mcpserver: action_id is required")
+		}
+		res, err := backend.ActionResult(ctx, actionID)
+		if err != nil {
+			return nil, ActionResultOutput{}, err
+		}
+		return nil, ActionResultOutput{
+			ActionID: res.ActionID,
+			State:    res.State,
+			Outcome:  outcomeName(res.Outcome),
+			Reason:   res.Reason,
+			Epoch:    res.Epoch,
+		}, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{

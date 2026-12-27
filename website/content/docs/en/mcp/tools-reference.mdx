@@ -1,10 +1,10 @@
 ---
 title: MCP Tools Reference
-description: Complete input and output schema reference for all 9 official Dive Makeup MCP tools (incl. divemakeup_observe in v0.7.10).
+description: Complete input and output schema reference for all 10 official Dive Makeup MCP tools (incl. divemakeup_observe and divemakeup_action_result).
 icon: widget
 ---
 
-The Dive Makeup MCP server (`divemakeup-mcp`, updated for `v0.10.0`) exposes **9 tools** strictly routed through authenticated local IPC to `SafetyBroker`.
+The Dive Makeup MCP server (`divemakeup-mcp`, updated for `v0.10.1`) exposes **10 tools** strictly routed through authenticated local IPC to `SafetyBroker`.
 
 <Callout type="info" title="Server-Side Authority">
   MCP `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`) are UX hints for clients only. `SafetyBroker` always stamps `VerifiedPrincipal` from OS peer credentials and enforces risk classification, approval challenges, and VFS ACLs authoritatively on the server side.
@@ -48,7 +48,7 @@ Capture a fresh desktop observation and mint an authoritative **`SafetyBroker` s
 ## Controlled Desktop Execution
 
 ### `divemakeup_propose_action`
-Submit one versioned, bounded desktop action proposal to `SafetyBroker`. High-risk actions pause for isolated user approval in `cmd/dive-approval`; responses **never** include `ChallengeNonce`. Setting optional **`observe: true`** attaches a fresh post-action `next_observation` when the action succeeds without an approval pause (it does not replace the required `observation_id` for the current action).
+Submit one versioned, bounded desktop action proposal to `SafetyBroker`. High-risk actions pause for isolated user approval in `cmd/dive-approval`; responses **never** include `ChallengeNonce`. When `approval_required` is `true`, poll `divemakeup_action_result` to inspect the final outcome and sanitized rejection reason. Setting optional **`observe: true`** attaches a fresh post-action `next_observation` when the action succeeds without an approval pause (it does not replace the required `observation_id` for the current action).
 - **Annotations**: `ReadOnlyHint: false`, `DestructiveHint: true`, `OpenWorldHint: true`
 - **Input**:
 
@@ -93,6 +93,29 @@ Submit one versioned, bounded desktop action proposal to `SafetyBroker`. High-ri
 ```
 
 Possible `outcome` values: `not_started`, `submitted`, `verified`, `rejected`, `failed`, `unknown`.
+
+### `divemakeup_action_result`
+Query the broker-authoritative lifecycle state, final outcome, and sanitized rejection reason for an `action_id` submitted by this authenticated MCP principal. Responses **never** include approval secrets or `ChallengeNonce`.
+- **Annotations**: `ReadOnlyHint: true`, `OpenWorldHint: false`
+- **Input**:
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `action_id` | `string` | **Yes** | Action ID previously passed to `divemakeup_propose_action` by this MCP principal |
+
+- **Output (`ActionResultOutput`)**:
+
+```json
+{
+  "action_id": "act-001",
+  "state": "finished",
+  "outcome": "rejected",
+  "reason": "broker: target verification failed: local target patch drifted",
+  "epoch": 4
+}
+```
+
+Possible `state` values: `unknown`, `pending`, `dispatching`, `finished`.
 
 ---
 

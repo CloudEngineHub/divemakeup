@@ -240,16 +240,16 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 		mcp1, cleanup1 := spawnV0710MCPSubprocess(t, daemon, sockPath, rtDir, resolvedMCPBin, "mcp-v0710-1")
 		defer cleanup1()
 
-		// 1. Initialize & assert tools/list exposes divemakeup_observe + divemakeup_propose_action (9 tools total).
+		// 1. Initialize & assert tools/list exposes divemakeup_observe + divemakeup_propose_action + divemakeup_action_result (10 tools total).
 		tools := mcp1.initializeAndListTools(t)
-		if len(tools) != 9 {
-			t.Fatalf("expected exactly 9 MCP tools, got %d: %v", len(tools), tools)
+		if len(tools) != 10 {
+			t.Fatalf("expected exactly 10 MCP tools, got %d: %v", len(tools), tools)
 		}
 		toolSet := make(map[string]bool, len(tools))
 		for _, name := range tools {
 			toolSet[name] = true
 		}
-		for _, reqTool := range []string{"divemakeup_observe", "divemakeup_propose_action", "divemakeup_status", "divemakeup_acquire_lease"} {
+		for _, reqTool := range []string{"divemakeup_observe", "divemakeup_propose_action", "divemakeup_action_result", "divemakeup_status", "divemakeup_acquire_lease"} {
 			if !toolSet[reqTool] {
 				t.Fatalf("tools/list missing required tool %q (got %v)", reqTool, tools)
 			}

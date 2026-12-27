@@ -282,6 +282,7 @@ type Copy struct {
 	ActionMotionOff           string
 	ActionBadgePending        string
 	ActionBadgeNotApproved    string
+	ActionBadgeTargetChanged  string
 	ActionBadgeTookOver       string
 	ActionBadgeTyping         string
 	ActionBadgeClick          string
@@ -603,6 +604,7 @@ func copyEN() Copy {
 		ActionMotionOff:             "Off",
 		ActionBadgePending:          "Pending",
 		ActionBadgeNotApproved:      "Not approved",
+		ActionBadgeTargetChanged:    "Target changed",
 		ActionBadgeTookOver:         "You took over",
 		ActionBadgeTyping:           "Typing",
 		ActionBadgeClick:            "Click",
@@ -896,6 +898,7 @@ func copyZH() Copy {
 		ActionMotionOff:             "关闭",
 		ActionBadgePending:          "待确认",
 		ActionBadgeNotApproved:      "未批准",
+		ActionBadgeTargetChanged:    "目标已变更",
 		ActionBadgeTookOver:         "已由你接管",
 		ActionBadgeTyping:           "输入中",
 		ActionBadgeClick:            "点击",

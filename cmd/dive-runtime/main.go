@@ -706,6 +706,54 @@ func resolveClassicThinkingOptions(cfg config.Config) (disableThinkingPtr *bool,
 	return nil, ""
 }
 
+// postCredentialPromptSettleDelay returns a bounded pre-lease quiet wait when OS credential
+// resolution blocked long enough to indicate an interactive prompt (e.g. macOS Keychain
+// SecurityAgent "Allow" click), absorbing trailing key-up / pointer events and broker
+// QuietPeriodGuard (800ms) before acquiring the write lease (Issue #41).
+const (
+	credentialPromptDetectThreshold = 150 * time.Millisecond
+	credentialPromptPostSettleDelay = 900 * time.Millisecond
+)
+
+type timedSecretReader struct {
+	inner   config.SecretReader
+	mu      sync.Mutex
+	elapsed time.Duration
+}
+
+func (r *timedSecretReader) Get(key config.SecretKey) ([]byte, error) {
+	t0 := time.Now()
+	val, err := r.inner.Get(key)
+	dt := time.Since(t0)
+	r.mu.Lock()
+	r.elapsed += dt
+	r.mu.Unlock()
+	return val, err
+}
+
+func (r *timedSecretReader) Has(key config.SecretKey) (bool, error) {
+	t0 := time.Now()
+	ok, err := r.inner.Has(key)
+	dt := time.Since(t0)
+	r.mu.Lock()
+	r.elapsed += dt
+	r.mu.Unlock()
+	return ok, err
+}
+
+func (r *timedSecretReader) Elapsed() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.elapsed
+}
+
+func postCredentialPromptSettleDelay(credElapsed time.Duration) time.Duration {
+	if credElapsed >= credentialPromptDetectThreshold {
+		return credentialPromptPostSettleDelay
+	}
+	return 0
+}
+
 func runClassicTask(
 	logger *slog.Logger,
 	configPath, ticketFile, taskID, prompt, followupPrompt, provider, endpoint, model, apiKeyEnv, shareModeStr, displayIDsCSV string,
@@ -780,43 +828,22 @@ func runClassicTask(
 			runTimeout = maxRunTimeout
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
-	defer cancel()
-
-	client, err := ipc.Dial(ctx, ticket.SocketPath, ticket.PrincipalID, secret)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	client, err := ipc.Dial(dialCtx, ticket.SocketPath, ticket.PrincipalID, secret)
+	dialCancel()
 	clear(secret)
 	if err != nil {
 		logger.Error("dial broker IPC failed", "err", err)
 		return 1
 	}
 	defer func() { _ = client.Close() }()
-	client.StartHeartbeat(ctx, 5*time.Second)
+	// Keep the authenticated IPC session alive during interactive OS keychain prompts
+	// without acquiring a write lease or starting the execution timeout yet (Issue #41).
+	hbCtx, hbCancel := context.WithCancel(context.Background())
+	defer hbCancel()
+	client.StartHeartbeat(hbCtx, 5*time.Second)
 
-	var lease ipc.LeaseResponse
-	if err := client.Call(ctx, ipc.MsgLeaseAcquire, ipc.LeaseRequest{}, &lease); err != nil {
-		logger.Error("acquire write lease failed", "err", err)
-		return 1
-	}
-
-	if strings.TrimSpace(taskID) == "" {
-		taskID = fmt.Sprintf("task_rt_%d", time.Now().UnixNano())
-	}
-	// Fail-closed task creation & fenced ClaimTask (Codex P1-3, ZCode P2-3).
-	if err := client.Call(ctx, ipc.MsgTaskCreate, ipc.TaskCreateRequest{
-		ID:     taskID,
-		Title:  taskID,
-		Prompt: effectivePrompt,
-	}, nil); err != nil {
-		logger.Error("fail-closed: durable task creation failed", "task_id", taskID, "err", err)
-		return 1
-	}
-	var claim ipc.TaskClaimResponse
-	if err := client.Call(ctx, ipc.MsgTaskClaim, ipc.TaskClaimRequest{TaskID: taskID}, &claim); err != nil {
-		logger.Error("fail-closed: fenced task claim failed", "task_id", taskID, "err", err)
-		return 1
-	}
-
-	secReader := keychain.NewReader(config.DefaultServiceID)
+	secReader := &timedSecretReader{inner: keychain.NewReader(config.DefaultServiceID)}
 	resolved, persistedCfg, rErr := resolveClassicPlannerSettings(classicPlannerResolveOpts{
 		ConfigPath:   configPath,
 		FlagProvider: provider,
@@ -867,13 +894,6 @@ func runClassicTask(
 	if resolved.CLIBridge != "" {
 		if !CLIBridgeSupportedOnBuild() {
 			logger.Error("classic CLI bridge unsupported on this build", "cli_bridge", resolved.CLIBridge, "err", ErrCLIBridgeUnsupportedOnStore)
-			_ = client.Call(ctx, ipc.MsgTaskUpdateStatus, ipc.TaskStatusUpdateRequest{
-				TaskID:        taskID,
-				ClaimGen:      claim.ClaimGen,
-				Status:        "failed",
-				SpokenSummary: "cli_bridge unsupported",
-				ResumeNote:    ErrCLIBridgeUnsupportedOnStore.Error(),
-			}, nil)
 			return 1
 		}
 		plannerSendImage = persistedCfg.Planner.SendImage && groundingMode != string(config.GroundingModeAXOnly) && cliBridgeMaySupportVision(resolved.CLIBridge)
@@ -999,6 +1019,44 @@ func runClassicTask(
 	}
 	decider := buildRuntimeDecisionRouterWithPolicy(persistedCfg.Decision, persistedCfg.LocalLLM, secReader, persistedCfg.Privacy.AllowLANPlaintextHTTP, logger)
 	vlmGrounder := buildRuntimeVLMGrounderWithPolicy(persistedCfg.Grounding, persistedCfg.LocalLLM, secReader, persistedCfg.Privacy.AllowLANPlaintextHTTP, logger)
+
+	if settle := postCredentialPromptSettleDelay(secReader.Elapsed()); settle > 0 {
+		logger.Info("waiting for OS credential prompt quiet period before acquiring write lease", "settle_ms", settle.Milliseconds())
+		timer := time.NewTimer(settle)
+		select {
+		case <-hbCtx.Done():
+			timer.Stop()
+			return 1
+		case <-timer.C:
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+	defer cancel()
+
+	var lease ipc.LeaseResponse
+	if err := client.Call(ctx, ipc.MsgLeaseAcquire, ipc.LeaseRequest{}, &lease); err != nil {
+		logger.Error("acquire write lease failed", "err", err)
+		return 1
+	}
+
+	if strings.TrimSpace(taskID) == "" {
+		taskID = fmt.Sprintf("task_rt_%d", time.Now().UnixNano())
+	}
+	// Fail-closed task creation & fenced ClaimTask (Codex P1-3, ZCode P2-3).
+	if err := client.Call(ctx, ipc.MsgTaskCreate, ipc.TaskCreateRequest{
+		ID:     taskID,
+		Title:  taskID,
+		Prompt: effectivePrompt,
+	}, nil); err != nil {
+		logger.Error("fail-closed: durable task creation failed", "task_id", taskID, "err", err)
+		return 1
+	}
+	var claim ipc.TaskClaimResponse
+	if err := client.Call(ctx, ipc.MsgTaskClaim, ipc.TaskClaimRequest{TaskID: taskID}, &claim); err != nil {
+		logger.Error("fail-closed: fenced task claim failed", "task_id", taskID, "err", err)
+		return 1
+	}
 
 	fullAutoVM := persistedCfg.Execution.EffectiveStartupMode() == config.ExecutionModeAuto &&
 		persistedCfg.Execution.EffectiveApprovalTier() == config.ApprovalPolicyFullAuto

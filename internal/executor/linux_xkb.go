@@ -103,10 +103,30 @@ func linuxModifierBit(token string) uint32 {
 	}
 }
 
+var linuxNamedOEMRune = map[string]rune{
+	"semicolon":    ';',
+	"equal":        '=',
+	"comma":        ',',
+	"minus":        '-',
+	"period":       '.',
+	"slash":        '/',
+	"backtick":     '`',
+	"bracketleft":  '[',
+	"backslash":    '\\',
+	"bracketright": ']',
+	"quote":        '\'',
+}
+
 func linuxTokenToKeysym(token string) (uint32, bool) {
 	norm := domain.CanonicalKeyToken(token)
 	if ks, ok := linuxSpecialKeysyms[norm]; ok {
 		return ks, true
+	}
+	if lat, ok := domain.PhysicalLatinEquivalentKey(norm); ok {
+		norm = lat
+	}
+	if r, ok := linuxNamedOEMRune[norm]; ok {
+		return runeToX11Keysym(r)
 	}
 	rs := []rune(norm)
 	if len(rs) == 1 {

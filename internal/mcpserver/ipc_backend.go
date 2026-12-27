@@ -83,6 +83,14 @@ func (b *IPCBackend) ProposeAction(ctx context.Context, proposal domain.ActionPr
 	return resp.Result, nil
 }
 
+func (b *IPCBackend) ActionResult(ctx context.Context, actionID string) (ipc.ActionResultResponse, error) {
+	var resp ipc.ActionResultResponse
+	if err := b.client.Call(ctx, ipc.MsgActionResult, ipc.ActionResultRequest{ActionID: actionID}, &resp); err != nil {
+		return ipc.ActionResultResponse{}, err
+	}
+	return resp, nil
+}
+
 func (b *IPCBackend) ListTasks(ctx context.Context, limit int) (ipc.TaskListResponse, error) {
 	var resp ipc.TaskListResponse
 	if err := b.client.Call(ctx, ipc.MsgTaskList, ipc.TaskListRequest{Limit: limit}, &resp); err != nil {

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -96,6 +97,8 @@ var (
 	procMonitorFromPoint           = modUser32.NewProc("MonitorFromPoint")
 	procMonitorFromWindow          = modUser32.NewProc("MonitorFromWindow")
 	procWindowFromPoint            = modUser32.NewProc("WindowFromPoint")
+	procVkKeyScanExW               = modUser32.NewProc("VkKeyScanExW")
+	procGetKeyboardLayout          = modUser32.NewProc("GetKeyboardLayout")
 	procOpenClipboard              = modUser32.NewProc("OpenClipboard")
 	procCloseClipboard             = modUser32.NewProc("CloseClipboard")
 	procEmptyClipboard             = modUser32.NewProc("EmptyClipboard")
@@ -1070,39 +1073,33 @@ func winMouseFlags(name string) (down, up uint32) {
 	return uint32(d), uint32(u)
 }
 
-var winKeyMap = map[string]struct {
-	vk  uint16
-	ext bool
-}{
-	"backspace": {0x08, false}, "tab": {0x09, false}, "enter": {0x0D, false}, "return": {0x0D, false},
-	"shift": {0x10, false}, "lshift": {0xA0, false}, "rshift": {0xA1, true}, "shiftleft": {0xA0, false}, "shiftright": {0xA1, true},
-	"ctrl": {0x11, false}, "control": {0x11, false}, "lctrl": {0xA2, false}, "rctrl": {0xA3, true}, "controlleft": {0xA2, false}, "controlright": {0xA3, true},
-	"alt": {0x12, false}, "option": {0x12, false}, "lalt": {0xA4, false}, "ralt": {0xA5, true}, "altleft": {0xA4, false}, "altright": {0xA5, true},
-	"capslock": {0x14, false}, "pause": {0x13, false}, "escape": {0x1B, false}, "esc": {0x1B, false}, "space": {0x20, false},
-	"pageup": {0x21, true}, "pagedown": {0x22, true}, "end": {0x23, true}, "home": {0x24, true},
-	"left": {0x25, true}, "up": {0x26, true}, "right": {0x27, true}, "down": {0x28, true},
-	"printscreen": {0x2C, true}, "insert": {0x2D, true}, "delete": {0x2E, true}, "del": {0x2E, true},
-	"cmd": {0x5B, true}, "command": {0x5B, true}, "meta": {0x5B, true}, "super": {0x5B, true}, "win": {0x5B, true},
-	"lcmd": {0x5B, true}, "rcmd": {0x5C, true}, "metaleft": {0x5B, true}, "metaright": {0x5C, true}, "menu": {0x5D, true},
-	"numlock": {0x90, true}, "scrolllock": {0x91, false},
-	"f1": {0x70, false}, "f2": {0x71, false}, "f3": {0x72, false}, "f4": {0x73, false},
-	"f5": {0x74, false}, "f6": {0x75, false}, "f7": {0x76, false}, "f8": {0x77, false},
-	"f9": {0x78, false}, "f10": {0x79, false}, "f11": {0x7A, false}, "f12": {0x7B, false},
-}
-
 func winVirtualKey(token string) (uint16, bool, bool) {
-	t := domain.CanonicalKeyToken(token)
-	if entry, ok := winKeyMap[t]; ok {
-		return entry.vk, entry.ext, true
+	if vk, ext, ok := winStaticVirtualKey(token); ok {
+		return vk, ext, true
 	}
-	if len(t) == 1 {
-		ch := t[0]
-		if ch >= 'a' && ch <= 'z' {
-			return uint16('A' + (ch - 'a')), false, true
-		}
-		if ch >= '0' && ch <= '9' {
-			return uint16(ch), false, true
-		}
+	t := domain.CanonicalKeyToken(token)
+	if utf8.RuneCountInString(t) != 1 {
+		return 0, false, false
+	}
+	r, _ := utf8.DecodeRuneInString(t)
+	if r > 0xFFFF || unicode.IsControl(r) {
+		return 0, false, false
+	}
+	var tid uintptr
+	if fg, _, _ := procGetForegroundWindow.Call(); fg != 0 {
+		var pid uint32
+		tid, _, _ = procGetWindowThreadProcessId.Call(fg, uintptr(unsafe.Pointer(&pid)))
+	}
+	hkl, _, _ := procGetKeyboardLayout.Call(tid)
+	if hkl == 0 && tid != 0 {
+		hkl, _, _ = procGetKeyboardLayout.Call(0)
+	}
+	if hkl == 0 {
+		return 0, false, false
+	}
+	ret, _, _ := procVkKeyScanExW.Call(uintptr(uint16(r)), hkl)
+	if vk, ok := acceptVkKeyScanResult(uint16(ret & 0xFFFF)); ok {
+		return vk, false, true
 	}
 	return 0, false, false
 }
