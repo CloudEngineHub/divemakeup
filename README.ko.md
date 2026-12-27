@@ -29,6 +29,10 @@
 </p>
 
 <p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
+</p>
+
+<p>
   <a href="#이렇게-말하면-됩니다">이렇게 말하면 됩니다</a> ·
   <a href="#돕는-방식-두-가지">돕는 방식 두 가지</a> ·
   <a href="#다운로드">다운로드</a> ·
@@ -99,7 +103,7 @@
 - **이미 쓰는 구독**: Codex, OpenCode, Claude Code 같은 CLI를 연결(안내만 하고 조작하지 않음).
 - **다른 에이전트용**: `stdio` 또는 HTTP 방식의 MCP 2.0 서버.
 
-<details>
+<details open>
 <summary><strong>실측: Windows 11 실기의 Skydive-Arena 벤치마크</strong></summary>
 
 격리된 실제 **Windows 11 LTSC 2024(`26100.1742`)** 데스크톱에서 순수 스크린샷, 네이티브 `SendInput`, `SafetyBroker`만으로 측정했습니다(**DOM/CDP 주입 0건**, 업스트림 `MiG-NJU/MiniSkydive` @ `ff8065f`):
@@ -157,14 +161,6 @@ go build -o bin/ ./cmd/...
 </details>
 
 ---
-
-<div align="center">
-
-<p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-</div>
 
 <p align="center">
   <sub><a href="LICENSE">Apache-2.0</a> 오픈소스 · OpenAI 및 Skydive와 무관한 독립 프로젝트입니다.</sub>

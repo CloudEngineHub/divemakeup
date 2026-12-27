@@ -29,6 +29,10 @@
 </p>
 
 <p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
+</p>
+
+<p>
   <a href="#il-suffit-de-le-dire">Il suffit de le dire</a> ·
   <a href="#deux-façons-daider">Deux façons d’aider</a> ·
   <a href="#téléchargements">Téléchargements</a> ·
@@ -99,7 +103,7 @@
 - **Vos abonnements actuels :** reliez des CLI comme Codex, OpenCode ou Claude Code (guidage seul, sans action).
 - **Pour d’autres agents :** un serveur MCP 2.0 en `stdio` ou HTTP.
 
-<details>
+<details open>
 <summary><strong>Mesuré sous un vrai Windows 11 : le benchmark Skydive-Arena</strong></summary>
 
 Évalué de bout en bout sur un bureau réel **Windows 11 LTSC 2024 (`26100.1742`)** par captures d'écran pures, `SendInput` natif et `SafetyBroker` (**zéro injection DOM/CDP**, upstream `MiG-NJU/MiniSkydive` @ `ff8065f`) :
@@ -157,14 +161,6 @@ go build -o bin/ ./cmd/...
 </details>
 
 ---
-
-<div align="center">
-
-<p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-</div>
 
 <p align="center">
   <sub>Open source <a href="LICENSE">Apache-2.0</a> · Projet indépendant, non affilié à OpenAI ni Skydive.</sub>

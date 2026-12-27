@@ -29,6 +29,10 @@
 </p>
 
 <p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
+</p>
+
+<p>
   <a href="#这些话直接说就行">这些话，直接说就行</a> ·
   <a href="#两种帮法">两种帮法</a> ·
   <a href="#下载安装">下载安装</a> ·
@@ -111,7 +115,7 @@ Dive Makeup 将原生 GPU 界面与 **Zero-MyGo 纯 Go 核心**按 7 个独立�
 - **用已有的订阅**：桥接 Codex、OpenCode、Claude Code 等命令行工具（只做引导，不代操作）。
 - **给其他智能体用**：提供 MCP 2.0 服务（`stdio` 或 HTTP）。
 
-<details>
+<details open>
 <summary><strong>模型实测：Windows 11 真机上的 Skydive-Arena 评测</strong></summary>
 
 在真实隔离的 **Windows 11 LTSC 2024（`26100.1742`）** 桌面上，以纯截图 + 原生 `SendInput` + `SafetyBroker` 完整黑盒实测（**零 DOM/CDP 注入**，上游锁定 `MiG-NJU/MiniSkydive` @ `ff8065f`）：
@@ -184,14 +188,6 @@ VERSION=0.10.0 ARCH=amd64 ./scripts/package_linux.sh
 </details>
 
 ---
-
-<div align="center">
-
-<p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-</div>
 
 <p align="center">
   <sub><a href="LICENSE">Apache-2.0</a> 开源项目 · 独立开源实现，与 OpenAI 或 Skydive 无关联。</sub>

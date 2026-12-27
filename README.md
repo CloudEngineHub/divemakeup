@@ -29,6 +29,10 @@
 </p>
 
 <p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
+</p>
+
+<p>
   <a href="#just-say-it">Just say it</a> ·
   <a href="#two-ways-to-help">Two ways to help</a> ·
   <a href="#downloads">Downloads</a> ·
@@ -111,7 +115,7 @@ Dive Makeup splits its native GPU UI from a **Zero-MyGo pure-Go core** across 7 
 - **Subscriptions you already have:** bridge CLIs such as Codex, OpenCode or Claude Code (guidance only, no actions).
 - **For other agents:** an MCP 2.0 server over `stdio` or HTTP.
 
-<details>
+<details open>
 <summary><strong>Measured on real Windows 11: the Skydive-Arena benchmark</strong></summary>
 
 Evaluated end-to-end on a real **Windows 11 LTSC 2024 (`26100.1742`)** desktop via pure screenshots, native `SendInput`, and `SafetyBroker` (**zero DOM/CDP injection**, upstream `MiG-NJU/MiniSkydive` @ `ff8065f`):
@@ -184,14 +188,6 @@ VERSION=0.10.0 ARCH=amd64 ./scripts/package_linux.sh
 </details>
 
 ---
-
-<div align="center">
-
-<p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-</div>
 
 <p align="center">
   <sub><a href="LICENSE">Apache-2.0</a> Open Source · Independent project, not affiliated with OpenAI or Skydive.</sub>

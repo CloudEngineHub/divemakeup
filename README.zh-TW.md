@@ -29,6 +29,10 @@
 </p>
 
 <p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
+</p>
+
+<p>
   <a href="#這些話直接說就行">這些話，直接說就行</a> ·
   <a href="#兩種幫法">兩種幫法</a> ·
   <a href="#下載安裝">下載安裝</a> ·
@@ -99,7 +103,7 @@
 - **用現有的訂閱**：橋接 Codex、OpenCode、Claude Code 等命令列工具（只做指引，不代操作）。
 - **給其他代理用**：提供 MCP 2.0 服務（`stdio` 或 HTTP）。
 
-<details>
+<details open>
 <summary><strong>模型實測：Windows 11 實機上的 Skydive-Arena 評測</strong></summary>
 
 於真實隔離的 **Windows 11 LTSC 2024（`26100.1742`）** 桌面環境，以純截圖 + 原生 `SendInput` + `SafetyBroker` 全黑盒實測（**零 DOM/CDP 注入**，上游鎖定 `MiG-NJU/MiniSkydive` @ `ff8065f`）：
@@ -158,14 +162,6 @@ go build -o bin/ ./cmd/...
 </details>
 
 ---
-
-<div align="center">
-
-<p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-</div>
 
 <p align="center">
   <sub><a href="LICENSE">Apache-2.0</a> 開源專案 · 獨立開源實作，與 OpenAI 或 Skydive 無關。</sub>

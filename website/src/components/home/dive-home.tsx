@@ -6,20 +6,29 @@ import { SiteHeader } from '@/components/layout/site-header';
 import { SiteFooter } from '@/components/layout/site-footer';
 import { latestReleaseUrl, latestVersion, repoUrl } from '@/lib/shared';
 import { SITE_LOCALE_META, type SiteLocale } from '@/lib/site-locales';
-import { getHomeCopy } from '@/lib/home-i18n';
-import { getDiveCopy } from '@/lib/dive-copy';
-import { THEATER } from '@/lib/dive-scenarios';
+import type { HomeLocaleCopy } from '@/lib/home-i18n-types';
+import type { TheaterCopy } from '@/lib/dive-scenarios';
 import type { DiveCopy } from '@/lib/dive-copy-types';
 import { Theater } from './theater';
 
 const MCP_SNIPPET = `{
   "mcpServers": {
-    "dive-makeup": {
+    "divemakeup": {
       "command": "dive-launcher",
       "args": ["--mcp-stdio"]
     }
   }
 }`;
+
+export interface DiveHomeSharedCopy {
+  liveBarStop: string;
+  approvalCard: HomeLocaleCopy['interactive']['approvalCard'];
+  ecosystemLabel: string;
+  mcpConsentNote: string;
+  compare: HomeLocaleCopy['compare'];
+  downloads: HomeLocaleCopy['downloads'];
+  faq: HomeLocaleCopy['faq'];
+}
 
 // Where each card of the feature map leads.
 const GROUP_TARGETS = ['island', 'ways', 'safety', 'models', 'privacy', 'extend'];
@@ -39,10 +48,17 @@ type ShotName = keyof typeof SHOT_SIZE;
 
 const ISLAND_STATES: ShotName[] = ['island-idle', 'island-listening', 'island-thinking', 'island-working', 'island-reply'];
 
-export function DiveHome({ locale }: { locale: SiteLocale }) {
-  const copy = getHomeCopy(locale);
-  const dive = getDiveCopy(locale);
-  const theater = THEATER[locale];
+export function DiveHome({
+  locale,
+  dive,
+  theater,
+  shared: copy,
+}: {
+  locale: SiteLocale;
+  dive: DiveCopy;
+  theater: TheaterCopy;
+  shared: DiveHomeSharedCopy;
+}) {
   const meta = SITE_LOCALE_META[locale];
 
   const shot = (name: ShotName, alt: string, className = '') => {
@@ -88,7 +104,7 @@ export function DiveHome({ locale }: { locale: SiteLocale }) {
             <h2 className="text-balance text-[clamp(1.6rem,3vw,2.1rem)] font-semibold tracking-[-0.025em]">{theater.title}</h2>
             <p className="mt-2 text-[15px] text-dm-muted">{theater.sub}</p>
           </header>
-          <Theater copy={theater} stopLabel={copy.interactive.liveBarStop} locale={locale} />
+          <Theater copy={theater} stopLabel={copy.liveBarStop} locale={locale} />
         </div>
       </section>
 
@@ -142,7 +158,7 @@ export function DiveHome({ locale }: { locale: SiteLocale }) {
         <div className="mt-12 grid items-start gap-10 lg:grid-cols-[minmax(0,1fr)_400px]">
           <div className="space-y-6">
             <SafetyModes safety={dive.safety} />
-            <ApprovalTry card={copy.interactive.approvalCard} />
+            <ApprovalTry card={copy.approvalCard} />
           </div>
           <div className="dm-plate mx-auto flex w-full max-w-[400px] justify-center">{shot('quick-settings', dive.safety.title)}</div>
         </div>
@@ -194,7 +210,7 @@ export function DiveHome({ locale }: { locale: SiteLocale }) {
               {dive.extend.skillsLink} →
             </Link>
           </div>
-          <McpCard title={dive.extend.mcp.t} body={dive.extend.mcp.d} copyLabel={copy.downloads.copyBtn} copiedLabel={copy.downloads.copiedBtn} />
+          <McpCard title={dive.extend.mcp.t} body={dive.extend.mcp.d} note={copy.mcpConsentNote} copyLabel={copy.downloads.copyBtn} copiedLabel={copy.downloads.copiedBtn} />
           <div className="dm-card flex flex-col p-6">
             <h3 className="text-[18px] font-semibold">{dive.extend.replay.t}</h3>
             <p className="mt-2 text-[14px] leading-relaxed text-dm-ink-2">{dive.extend.replay.d}</p>
@@ -339,7 +355,7 @@ function SafetyModes({ safety }: { safety: DiveCopy['safety'] }) {
   );
 }
 
-type ApprovalCopy = ReturnType<typeof getHomeCopy>['interactive']['approvalCard'];
+type ApprovalCopy = DiveHomeSharedCopy['approvalCard'];
 
 /** The separate approval window: it accepts only a press held long enough. */
 function ApprovalTry({ card }: { card: ApprovalCopy }) {
@@ -368,7 +384,7 @@ function ApprovalTry({ card }: { card: ApprovalCopy }) {
   );
 }
 
-function McpCard({ title, body, copyLabel, copiedLabel }: { title: string; body: string; copyLabel: string; copiedLabel: string }) {
+function McpCard({ title, body, note, copyLabel, copiedLabel }: { title: string; body: string; note: string; copyLabel: string; copiedLabel: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="dm-card flex flex-col p-6">
@@ -390,11 +406,12 @@ function McpCard({ title, body, copyLabel, copiedLabel }: { title: string; body:
       <pre className="mt-4 overflow-x-auto rounded-xl bg-dm-subtle p-3 font-mono text-[11.5px] leading-relaxed">
         <code>{MCP_SNIPPET}</code>
       </pre>
+      <p className="mt-3 text-[12px] leading-relaxed text-dm-muted">{note}</p>
     </div>
   );
 }
 
-type DownloadCopy = ReturnType<typeof getHomeCopy>['downloads'];
+type DownloadCopy = DiveHomeSharedCopy['downloads'];
 
 function Downloads({ copy, docsHref }: { copy: DownloadCopy; docsHref: string }) {
   const systems = [['macos', 'macOS 14+'], ['windows', 'Windows 10/11'], ['linux', 'Linux']] as const;

@@ -382,7 +382,7 @@ function Video({ ui, progress }: AppProps) {
 const VIDEOS = ['video-repot', 'video-care', 'video-roots'];
 
 function Thumb({ seed, tall = false }: { seed: number; tall?: boolean }) {
-  return <img src={`/scenes/${VIDEOS[seed]}.webp`} alt="" className={`w-full rounded-lg object-cover ${tall ? 'h-[222px]' : 'aspect-[16/10]'}`} />;
+  return <img src={`/scenes/${VIDEOS[seed]}.webp`} alt="" loading="lazy" decoding="async" className={`w-full rounded-lg object-cover ${tall ? 'h-[222px]' : 'aspect-[16/10]'}`} />;
 }
 function Booking({ ui, progress }: AppProps) {
   const [title, heading, thu, fri, sat, nameLabel, name, phoneLabel, phone, pay] = ui;
@@ -452,7 +452,7 @@ function FileIcon({ label, tone, photo, selected = false }: { label: string; ton
   return (
     <span className={`flex min-w-0 flex-col items-center gap-1.5 rounded-lg p-2 ${selected ? 'bg-[#e3efff]' : ''}`}>
       {photo ? (
-        <img src={`/scenes/${photo}.webp`} alt="" className="h-11 w-11 rounded-md object-cover shadow-sm" />
+        <img src={`/scenes/${photo}.webp`} alt="" loading="lazy" decoding="async" className="h-11 w-11 rounded-md object-cover shadow-sm" />
       ) : (
       <svg viewBox="0 0 32 40" className="h-11 w-9" aria-hidden="true">
         <path d="M2 4a3 3 0 0 1 3-3h15l10 10v25a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z" fill="#fff" stroke="#d4d7dd" />
@@ -558,7 +558,7 @@ function Screenshots({ ui, progress, locale }: AppProps & { locale: string }) {
             data-aim={index === 0 ? '0' : index === 5 ? '1' : index === 6 ? '2' : undefined}
             className={`flex min-w-0 flex-col items-center gap-1 rounded-lg p-1.5 transition-opacity duration-500 ${progress >= 1 && progress < 3 ? 'bg-[#e3efff]' : ''} ${progress >= 3 ? 'opacity-0' : ''}`}
           >
-            <img src={`/shots/${locale}/${CAPTURES[index]}.webp`} alt="" className="h-14 w-full max-w-[96px] rounded-md border border-[#e1e3e8] object-cover object-top" />
+            <img src={`/shots/${locale}/${CAPTURES[index]}.webp`} alt="" loading="lazy" decoding="async" className="h-14 w-full max-w-[96px] rounded-md border border-[#e1e3e8] object-cover object-top" />
             <span className="w-full truncate text-center text-[11px]">
               {prefix} {index + 1}
             </span>

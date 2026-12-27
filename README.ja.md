@@ -29,6 +29,10 @@
 </p>
 
 <p>
+  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
+</p>
+
+<p>
   <a href="#こう話しかけるだけ">こう話しかけるだけ</a> ·
   <a href="#2-つの手伝い方">2 つの手伝い方</a> ·
   <a href="#ダウンロード">ダウンロード</a> ·
@@ -99,7 +103,7 @@
 - **契約中のサブスク**：Codex、OpenCode、Claude Code などの CLI を接続（案内のみ、操作はしません）。
 - **他のエージェント向け**：`stdio` / HTTP の MCP 2.0 サーバー。
 
-<details>
+<details open>
 <summary><strong>実機計測：Windows 11 での Skydive-Arena ベンチマーク</strong></summary>
 
 隔離された実機 **Windows 11 LTSC 2024（`26100.1742`）** デスクトップ上で、純粋なスクリーンショット・ネイティブ `SendInput`・`SafetyBroker` 経由のみで計測（**DOM/CDP 注入ゼロ**、上流 `MiG-NJU/MiniSkydive` @ `ff8065f`）：
@@ -157,14 +161,6 @@ go build -o bin/ ./cmd/...
 </details>
 
 ---
-
-<div align="center">
-
-<p>
-  <a href="https://www.aat.ee/projects/dive-makeup" target="_blank" rel="noopener" title="aat.ee Top 1 Daily Winner"><picture><source media="(prefers-color-scheme: dark)" srcset="https://www.aat.ee/images/badges/top1-dark.svg" /><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="aat.ee Top 1 Daily Winner" height="44" /></picture></a>&nbsp;&nbsp;<a href="https://hicyou.com" target="_blank" rel="dofollow" title="Featured on HiCyou"><picture><source media="(prefers-color-scheme: dark)" srcset="https://hicyou.com/badge/featured-dark.svg" /><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on HiCyou" height="44" /></picture></a>
-</p>
-
-</div>
 
 <p align="center">
   <sub><a href="LICENSE">Apache-2.0</a> オープンソース · OpenAI / Skydive とは無関係の独立プロジェクトです。</sub>

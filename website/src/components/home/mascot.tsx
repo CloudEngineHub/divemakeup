@@ -44,18 +44,3 @@ export function Mascot({ mood = 'idle', className }: { mood?: Mood; className?: 
     </svg>
   );
 }
-
-/** Two seamless swells; the parent sets the height and colors via the `--dm-wave-*` variables. */
-export function Waves({ className }: { className?: string }) {
-  const swell = 'M0 30 Q 90 6 180 30 T 360 30 T 540 30 T 720 30 T 900 30 T 1080 30 T 1260 30 T 1440 30 T 1620 30 T 1800 30 V 80 H 0 Z';
-  return (
-    <div className={`pointer-events-none overflow-hidden ${className ?? ''}`} aria-hidden="true">
-      <svg viewBox="0 0 1440 80" preserveAspectRatio="none" className="dm-swell dm-swell-back absolute inset-x-0 bottom-0 h-full w-[125%]">
-        <path d={swell} fill="var(--dm-wave-back)" transform="translate(-90 -18)" />
-      </svg>
-      <svg viewBox="0 0 1440 80" preserveAspectRatio="none" className="dm-swell absolute inset-x-0 bottom-0 h-full w-[125%]">
-        <path d={swell} fill="var(--dm-wave-front)" />
-      </svg>
-    </div>
-  );
-}
