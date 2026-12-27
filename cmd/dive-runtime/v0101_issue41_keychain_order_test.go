@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -59,9 +60,16 @@ func TestV0101Issue41PostCredentialPromptSettleDelay(t *testing.T) {
 }
 
 func TestV0101Issue41KeychainTakeoverBeforeLeaseAcquiresFreshEpoch(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "dm41-*")
+	dir, err := os.MkdirTemp("", "dm41-*")
 	if err != nil {
 		t.Fatalf("mkdtemp: %v", err)
+	}
+	if runtime.GOOS != "windows" && ipc.ValidateSocketPath(filepath.Join(dir, "b.sock")) != nil {
+		_ = os.RemoveAll(dir)
+		dir, err = os.MkdirTemp("/tmp", "dm41-*")
+		if err != nil {
+			t.Fatalf("mkdtemp(/tmp): %v", err)
+		}
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 

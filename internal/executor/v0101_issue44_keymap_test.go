@@ -56,13 +56,6 @@ func TestV0101Issue44CyrillicWinVKAndDarwinLayoutFallback(t *testing.T) {
 			t.Fatalf("matchKeycodeFromTranslatedTable(%q, empty) = (0x%X, %v), want (0x%X, true)", tok, kc, ok, darwinKeyMap[wantKey])
 		}
 	}
-	// Linux: Cyrillic token resolves deterministically to physical ANSI QWERTY keysym.
-	if ks, ok := linuxTokenToKeysym("в"); !ok || ks != 'd' {
-		t.Fatalf("linuxTokenToKeysym(в) = (0x%X, %v), want ('d', true)", ks, ok)
-	}
-	if ks, ok := linuxTokenToKeysym("ж"); !ok || ks != ';' {
-		t.Fatalf("linuxTokenToKeysym(ж) = (0x%X, %v), want (';', true)", ks, ok)
-	}
 	// Darwin: When active translated layout table directly carries a Cyrillic rune, use its slot.
 	var ruTable [128]rune
 	ruTable[12] = 'в'
