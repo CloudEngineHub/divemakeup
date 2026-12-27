@@ -187,8 +187,13 @@ VERSION=0.10.0 ARCH=amd64 ./scripts/package_linux.sh
 
 </details>
 
+## 联系我们
+
+- **邮箱**：[contact@web.casa](mailto:contact@web.casa)
+- **微信（Base64 编码，请自行解码）**：`aGctY3V0ZQ==`
+
 ---
 
 <p align="center">
-  <sub><a href="LICENSE">Apache-2.0</a> 开源项目 · 独立开源实现，与 OpenAI 或 Skydive 无关联。</sub>
+  <sub>本项目是 <a href="https://web.casa">web.casa</a> 开源组织旗下的开源项目 · <a href="LICENSE">Apache-2.0</a> 协议 · 独立开源实现，与 OpenAI 或 Skydive 无关联。</sub>
 </p>

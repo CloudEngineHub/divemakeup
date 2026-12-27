@@ -161,8 +161,13 @@ go build -o bin/ ./cmd/...
 
 </details>
 
+## 聯絡我們
+
+- **信箱**：[contact@web.casa](mailto:contact@web.casa)
+- **微信（Base64 編碼，請自行解碼）**：`aGctY3V0ZQ==`
+
 ---
 
 <p align="center">
-  <sub><a href="LICENSE">Apache-2.0</a> 開源專案 · 獨立開源實作，與 OpenAI 或 Skydive 無關。</sub>
+  <sub>本專案是 <a href="https://web.casa">web.casa</a> 開源組織旗下的開源專案 · <a href="LICENSE">Apache-2.0</a> 授權條款 · 獨立開源實作，與 OpenAI 或 Skydive 無關。</sub>
 </p>

@@ -187,8 +187,13 @@ VERSION=0.10.0 ARCH=amd64 ./scripts/package_linux.sh
 
 </details>
 
+## Contact
+
+- **Email**: [contact@web.casa](mailto:contact@web.casa)
+- **WeChat (Base64-encoded — please decode yourself)**: `aGctY3V0ZQ==`
+
 ---
 
 <p align="center">
-  <sub><a href="LICENSE">Apache-2.0</a> Open Source · Independent project, not affiliated with OpenAI or Skydive.</sub>
+  <sub>An open-source project under the <a href="https://web.casa">web.casa</a> open-source organization · <a href="LICENSE">Apache-2.0</a> License · Independent project, not affiliated with OpenAI or Skydive.</sub>
 </p>
