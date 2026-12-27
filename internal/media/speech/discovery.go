@@ -46,6 +46,7 @@ const (
 	discoveryAnthropicVersion = "2023-06-01"
 	maxDiscoveredModelIDLen   = 128
 	maxDiscoveredModelsCount  = 500
+	maxModelsListBytes        = 8 * 1024 * 1024 // Large gateways list over 1,000 models with prices and limits.
 )
 
 func isValidDiscoveredModelID(id string) bool {
@@ -121,7 +122,7 @@ func FetchModels(ctx context.Context, opts DiscoverOptions) ([]DiscoveredModel, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("discovery: /models returned HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsListBytes))
 	if err != nil {
 		return nil, err
 	}

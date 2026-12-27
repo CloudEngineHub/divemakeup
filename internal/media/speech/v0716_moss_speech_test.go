@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/web-casa/divemakeup/internal/config"
@@ -159,6 +160,32 @@ func TestV0716FetchModelsExcludesAudioOnlyAndDetectsMOSSVision(t *testing.T) {
 	}
 	if !sawNex {
 		t.Fatalf("missing nex-n2.6 in discovered models: %+v", models)
+	}
+}
+
+func TestFetchModelsAcceptsListsOverTwoMegabytes(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{
+				{"id": "google/gemini-3.8-flash", "description": strings.Repeat("x", 3*1024*1024)},
+				{"id": "anthropic/claude-sonnet-5.6"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	models, err := FetchModels(context.Background(), DiscoverOptions{BaseURL: srv.URL + "/v1", APIKeyBytes: []byte("test-key")})
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	if len(models) != 2 || models[1].ID != "google/gemini-3.8-flash" || gotAuth != "Bearer test-key" {
+		t.Fatalf("unexpected discovery result: models=%+v authSent=%v", models, gotAuth != "")
 	}
 }
 

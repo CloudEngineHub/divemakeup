@@ -32,6 +32,7 @@ const (
 	SecretKeyOpenRouterAPIKey     SecretKey = "provider.openrouter.api_key"
 	SecretKeyOpenCodeGoAPIKey     SecretKey = "provider.opencode_go.api_key"
 	SecretKeyMOSSAPIKey           SecretKey = "provider.moss.api_key"
+	SecretKeyTrustedRouterAPIKey  SecretKey = "provider.trustedrouter.api_key"
 	SecretKeyGroqAPIKey           SecretKey = "provider.groq.api_key"
 	SecretKeySiliconFlowAPIKey    SecretKey = "provider.siliconflow.api_key"
 	SecretKeyBigModelAPIKey       SecretKey = "provider.bigmodel.api_key"
@@ -67,6 +68,7 @@ func (k SecretKey) Valid() bool {
 		SecretKeyOpenRouterAPIKey,
 		SecretKeyOpenCodeGoAPIKey,
 		SecretKeyMOSSAPIKey,
+		SecretKeyTrustedRouterAPIKey,
 		SecretKeyGroqAPIKey,
 		SecretKeySiliconFlowAPIKey,
 		SecretKeyBigModelAPIKey,
@@ -239,6 +241,8 @@ func VendorFallbackSecretKeyForURL(rawURL string) SecretKey {
 	switch host {
 	case "api.anthropic.com":
 		return SecretKeyAnthropicAPIKey
+	case "api.trustedrouter.com":
+		return SecretKeyTrustedRouterAPIKey
 	case "api.groq.com":
 		return SecretKeyGroqAPIKey
 	case "api.siliconflow.com":

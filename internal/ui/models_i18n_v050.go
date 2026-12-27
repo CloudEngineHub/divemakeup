@@ -324,6 +324,16 @@ var v050Dict = map[string]locale8{
 		de: "Vision · Entscheidung · Planer · STT & TTS", ko: "시각 · 결정 · 계획 · STT 및 TTS",
 		es: "Visión · Decisión · Plan · STT y TTS", fr: "Vision · Décision · Plan · STT et TTS",
 	},
+	"vendor_trustedrouter": {
+		zh: "TrustedRouter", tw: "TrustedRouter", en: "TrustedRouter", ja: "TrustedRouter",
+		de: "TrustedRouter", ko: "TrustedRouter", es: "TrustedRouter", fr: "TrustedRouter",
+	},
+	"roles_trustedrouter": {
+		zh: "主视觉模型 · 快速决策 · 复杂规划", tw: "主視覺模型 · 快速決策 · 複雜規劃",
+		en: "Vision Primary · Decision · Planner", ja: "視覚メイン・判定・計画",
+		de: "Vision · Entscheidung · Planer", ko: "시각 기본 · 결정 · 계획",
+		es: "Visión · Decisión · Planificador", fr: "Vision · Décision · Planificateur",
+	},
 	"vendor_groq": {
 		zh: "Groq（免费超低延迟 / Whisper）", tw: "Groq（免費超低延遲 / Whisper）", en: "Groq (Free fast LPU / Whisper)", ja: "Groq（無料高速 / Whisper）",
 		de: "Groq (Gratis LPU / Whisper)", ko: "Groq (무료 초저지연 / Whisper)", es: "Groq (Gratis / Whisper)", fr: "Groq (Gratuit / Whisper)",

@@ -238,6 +238,7 @@ func GroundingCloudPresets() []GroundingCloudPreset {
 		{ID: "modelscope_qwen3vl", Label: "ModelScope Qwen3-VL", BaseURL: "https://api-inference.modelscope.cn/v1", Model: "Qwen/Qwen3-VL-8B-Instruct", FreeTier: true},
 		{ID: "vercel_gpt63", Label: "Vercel AI Gateway gpt-6.3-astra", BaseURL: "https://ai-gateway.vercel.sh/v1", Model: "gpt-6.3-astra"},
 		{ID: "vercel_gpt62", Label: "Vercel AI Gateway gpt-6.2-sol", BaseURL: "https://ai-gateway.vercel.sh/v1", Model: "gpt-6.2-sol"},
+		{ID: "trustedrouter_gemini38", Label: "TrustedRouter Gemini 3.8 Flash", BaseURL: "https://api.trustedrouter.com/v1", Model: "google/gemini-3.8-flash"},
 	}
 }
 
@@ -272,6 +273,9 @@ func PlannerCloudPresets() []CloudModelPreset {
 		{ID: "siliconflow_qwen3vl", Label: "SiliconFlow Qwen3-VL", BaseURL: "https://api.siliconflow.cn/v1", Model: "Qwen/Qwen3-VL-8B-Instruct", Protocol: CustomProtocolOpenAI, FreeTier: true},
 		{ID: "vercel_gpt63", Label: "Vercel AI Gateway gpt-6.3-astra", BaseURL: "https://ai-gateway.vercel.sh/v1", Model: "gpt-6.3-astra", Protocol: CustomProtocolOpenAI},
 		{ID: "vercel_gpt62", Label: "Vercel AI Gateway gpt-6.2-sol", BaseURL: "https://ai-gateway.vercel.sh/v1", Model: "gpt-6.2-sol", Protocol: CustomProtocolOpenAI},
+		{ID: "trustedrouter_sonnet", Label: "TrustedRouter Claude Sonnet 5.6", BaseURL: "https://api.trustedrouter.com/v1", Model: "anthropic/claude-sonnet-5.6", Protocol: CustomProtocolOpenAI},
+		{ID: "trustedrouter_gpt63", Label: "TrustedRouter gpt-6.3-astra", BaseURL: "https://api.trustedrouter.com/v1", Model: "openai/gpt-6.3-astra", Protocol: CustomProtocolOpenAI},
+		{ID: "trustedrouter_gemini38", Label: "TrustedRouter Gemini 3.8 Flash", BaseURL: "https://api.trustedrouter.com/v1", Model: "google/gemini-3.8-flash", Protocol: CustomProtocolOpenAI},
 	}
 }
 
@@ -289,6 +293,7 @@ func CustomPrimaryPresets() []CloudModelPreset {
 		{ID: "modelscope_qwen3vl", Label: "ModelScope VL", BaseURL: "https://api-inference.modelscope.cn/v1", Model: "Qwen/Qwen3-VL-8B-Instruct", Protocol: CustomProtocolOpenAI, FreeTier: true},
 		{ID: "siliconflow_qwen3vl", Label: "SiliconFlow VL", BaseURL: "https://api.siliconflow.cn/v1", Model: "Qwen/Qwen3-VL-8B-Instruct", Protocol: CustomProtocolOpenAI, FreeTier: true},
 		{ID: "vercel_gpt62", Label: "Vercel gpt-6.2", BaseURL: "https://ai-gateway.vercel.sh/v1", Model: "gpt-6.2-sol", Protocol: CustomProtocolOpenAI},
+		{ID: "trustedrouter_gemini38", Label: "Gemini 3.8 (TR)", BaseURL: "https://api.trustedrouter.com/v1", Model: "google/gemini-3.8-flash", Protocol: CustomProtocolOpenAI},
 		{ID: "anthropic_sonnet56", Label: "Claude 5.6", BaseURL: "https://api.anthropic.com/v1", Model: "claude-sonnet-5-6", Protocol: CustomProtocolAnthropic},
 	}
 }
@@ -402,6 +407,7 @@ var decisionPresets2026 = []DecisionPresetEntry{
 	{ID: "bigmodel_glm53_flash", Label: "Zhipu GLM-5.3-Flash", Backend: DecisionBackendStructured, BaseURL: "https://open.bigmodel.cn/api/paas/v4", Model: "glm-5.3-flash"},
 	{ID: "modelscope_qwen3vl", Label: "ModelScope Qwen3-VL", Backend: DecisionBackendStructured, BaseURL: "https://api-inference.modelscope.cn/v1", Model: "Qwen/Qwen3-VL-8B-Instruct", FreeTier: true},
 	{ID: "vercel_gpt62", Label: "Vercel AI Gateway gpt-6.2-sol", Backend: DecisionBackendStructured, BaseURL: "https://ai-gateway.vercel.sh/v1", Model: "gpt-6.2-sol"},
+	{ID: "trustedrouter_flash_lite", Label: "TrustedRouter Gemini 3.5 Flash-Lite", Backend: DecisionBackendStructured, BaseURL: "https://api.trustedrouter.com/v1", Model: "google/gemini-3.5-flash-lite"},
 	{ID: "local_embedded", Label: "Local Built-in", Backend: DecisionBackendStructured, BaseURL: "http://127.0.0.1:18492/v1", Model: DefaultOllamaVisionModel, Local: true},
 	{ID: "local_ollama", Label: "Ollama", Backend: DecisionBackendStructured, BaseURL: "http://127.0.0.1:11434/v1", Model: DefaultOllamaVisionModel, Local: true},
 	{ID: "local_lmstudio", Label: "LM Studio", Backend: DecisionBackendStructured, BaseURL: "http://127.0.0.1:1234/v1", Model: DefaultOllamaVisionModel, Local: true},
