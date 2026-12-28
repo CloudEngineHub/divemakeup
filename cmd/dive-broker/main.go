@@ -693,6 +693,21 @@ func applyBrokerConfigReload(
 	if len(loadRes.IgnoredUnknownFields) > 0 && logger != nil {
 		logger.Warn("broker config ignored unknown non-security fields", "fields", loadRes.IgnoredUnknownFields)
 	}
+	if b != nil {
+		if pol := b.AccessPolicy(); pol != nil {
+			if changed, err := pol.LoadConfigChanged(loadRes.Config.AccessControl); err != nil {
+				if logger != nil {
+					logger.Warn("broker config reload: access policy reload failed; keeping previous rules", "err", err)
+				}
+			} else if changed {
+				b.BumpPolicyRevision()
+			}
+		} else if nextPol, err := broker.NewAppDomainPolicy(loadRes.Config.AccessControl); err == nil {
+			b.SetAccessPolicy(nextPol)
+		} else if logger != nil {
+			logger.Warn("broker config reload: access policy init failed", "err", err)
+		}
+	}
 	if watcher != nil {
 		watcher.SetMouseMode(takeover.ParseMouseMode(loadRes.Config.UI.EffectiveMouseTakeoverMode()))
 		if loadRes.Config.UI.GentleMouseDeadZonePx > 0 {
@@ -1017,6 +1032,20 @@ func runServeDaemon(logger *slog.Logger, socketPath, sessionID, dbPath, ledgerPa
 		return obs.Capture(ctx, capReq)
 	}
 
+	var initialAccessPolicy *broker.AppDomainPolicy
+	if cfgStore != nil {
+		if loadRes, lErr := cfgStore.Load(); lErr == nil && !loadRes.ReadError && !loadRes.RecoveredFromCorrupt {
+			if pol, pErr := broker.NewAppDomainPolicy(loadRes.Config.AccessControl); pErr == nil {
+				initialAccessPolicy = pol
+			} else {
+				logger.Warn("initial access policy invalid; starting with empty policy", "err", pErr)
+			}
+		}
+	}
+	if initialAccessPolicy == nil {
+		initialAccessPolicy, _ = broker.NewAppDomainPolicy(config.AccessControlConfig{})
+	}
+
 	daemon, err := broker.NewDaemon(broker.DaemonConfig{
 		SocketPath:    socketPath,
 		Store:         taskStore,
@@ -1030,6 +1059,8 @@ func runServeDaemon(logger *slog.Logger, socketPath, sessionID, dbPath, ledgerPa
 			Verifier:               liveVerifier,
 			WindowLockObserver:     windowLockObserver,
 			ObserverFn:             brokerObserver,
+			Observer:               obs,
+			AccessPolicy:           initialAccessPolicy,
 			PreDispatchSettleDelay: 35 * time.Millisecond, // Pi Shard 1 P1-1: single-capture JPEG patch verification active in production.
 			PostApprovalFocusWait:  broker.DefaultPostApprovalFocusWait,
 			Telemetry:              rec,

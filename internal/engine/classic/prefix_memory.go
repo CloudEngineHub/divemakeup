@@ -802,7 +802,7 @@ func (m *SharedPrefixMemory) estimatedTurnTokensLocked(t PrefixTurn) int {
 			toks += estimateTextTokens(t.Protocol.RawAssistantText)
 		}
 		for _, tc := range t.Protocol.ToolCalls {
-			toks += estimateTextTokens(tc.Function.Name) + estimateTextTokens(tc.Function.Arguments) + 12
+			toks += estimateTextTokens(tc.Function.Name) + estimateTextTokens(string(tc.Function.Arguments)) + 12
 		}
 		if len(t.Protocol.AnthropicBlocksRaw) > 0 {
 			for _, rm := range t.Protocol.AnthropicBlocksRaw {

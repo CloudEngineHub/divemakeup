@@ -170,6 +170,18 @@ type ActionResultRequest struct {
 	ActionID string `json:"action_id"`
 }
 
+// ActionPreHoverRequest carries a strictly read-only visual anticipation hint from RoleRuntime
+// while an LLM planner is still streaming its output. It never moves the OS cursor, acquires a
+// write lease, touches InputLedger, or executes any OS action.
+type ActionPreHoverRequest struct {
+	Epoch      uint64       `json:"epoch"`
+	ActionKind string       `json:"action_kind"`
+	DisplayID  string       `json:"display_id,omitempty"`
+	TargetX    float64      `json:"target_x"`
+	TargetY    float64      `json:"target_y"`
+	TargetRect *domain.Rect `json:"target_rect,omitempty"`
+}
+
 // ActionResultResponse returns the sanitized, broker-authoritative state and outcome of an action.
 // NEVER exposes ChallengeNonce or challenge internals.
 // State is one of "pending", "dispatching", "finished", or "unknown".

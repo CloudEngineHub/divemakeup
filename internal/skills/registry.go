@@ -627,6 +627,11 @@ func cloneSkillDocument(d *SkillDocument) *SkillDocument {
 			ax.ParentTitleContains = append([]string(nil), ax.ParentTitleContains...)
 			s.AnchorStrategy.AX = &ax
 		}
+		if s.AnchorStrategy.OCR != nil {
+			ocr := *s.AnchorStrategy.OCR
+			ocr.TextContains = append([]string(nil), ocr.TextContains...)
+			s.AnchorStrategy.OCR = &ocr
+		}
 		if s.AnchorStrategy.VLM != nil {
 			vlm := *s.AnchorStrategy.VLM
 			s.AnchorStrategy.VLM = &vlm

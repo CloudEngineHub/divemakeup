@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"structs"
 	"sync"
 	"unsafe"
@@ -134,31 +135,33 @@ type darwinSyms struct {
 	clsSCStreamConfig      objc.Class
 	clsSCScreenshotManager objc.Class
 
-	selAlloc                objc.SEL
-	selInit                 objc.SEL
-	selDrain                objc.SEL
-	selRetain               objc.SEL
-	selRelease              objc.SEL
-	selCount                objc.SEL
-	selObjectAtIndex        objc.SEL
-	selAddObject            objc.SEL
-	selWindows              objc.SEL
-	selApplications         objc.SEL
-	selDisplays             objc.SEL
-	selDisplayID            objc.SEL
-	selWindowID             objc.SEL
-	selOwningApplication    objc.SEL
-	selProcessID            objc.SEL
-	selGetShareable         objc.SEL
-	selInitWithDispExcl     objc.SEL
-	selInitWithDispExclApps objc.SEL
-	selSetWidth             objc.SEL
-	selSetHeight            objc.SEL
-	selSetPixelFormat       objc.SEL
-	selSetShowsCursor       objc.SEL
-	selCaptureImage         objc.SEL
-	selLocalizedDesc        objc.SEL
-	selUTF8String           objc.SEL
+	selAlloc                            objc.SEL
+	selInit                             objc.SEL
+	selDrain                            objc.SEL
+	selRetain                           objc.SEL
+	selRelease                          objc.SEL
+	selCount                            objc.SEL
+	selObjectAtIndex                    objc.SEL
+	selAddObject                        objc.SEL
+	selWindows                          objc.SEL
+	selApplications                     objc.SEL
+	selDisplays                         objc.SEL
+	selDisplayID                        objc.SEL
+	selWindowID                         objc.SEL
+	selOwningApplication                objc.SEL
+	selProcessID                        objc.SEL
+	selGetShareable                     objc.SEL
+	selInitWithDispExcl                 objc.SEL
+	selInitWithDispExclApps             objc.SEL
+	selInitWithDesktopIndependentWindow objc.SEL
+	selFrame                            objc.SEL
+	selSetWidth                         objc.SEL
+	selSetHeight                        objc.SEL
+	selSetPixelFormat                   objc.SEL
+	selSetShowsCursor                   objc.SEL
+	selCaptureImage                     objc.SEL
+	selLocalizedDesc                    objc.SEL
+	selUTF8String                       objc.SEL
 }
 
 var globalDarwinSyms darwinSyms
@@ -287,6 +290,8 @@ func (d *darwinSyms) init() error {
 		d.selGetShareable = objc.RegisterName("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:")
 		d.selInitWithDispExcl = objc.RegisterName("initWithDisplay:excludingWindows:")
 		d.selInitWithDispExclApps = objc.RegisterName("initWithDisplay:excludingApplications:exceptingWindows:")
+		d.selInitWithDesktopIndependentWindow = objc.RegisterName("initWithDesktopIndependentWindow:")
+		d.selFrame = objc.RegisterName("frame")
 		d.selSetWidth = objc.RegisterName("setWidth:")
 		d.selSetHeight = objc.RegisterName("setHeight:")
 		d.selSetPixelFormat = objc.RegisterName("setPixelFormat:")
@@ -1060,12 +1065,6 @@ func (b *darwinBackend) captureOneDisplay(
 	}
 	defer filter.Send(b.syms.selRelease)
 
-	cfg := objc.ID(b.syms.clsSCStreamConfig).Send(b.syms.selAlloc).Send(b.syms.selInit)
-	if cfg == 0 {
-		return nil, errors.New("darwin: SCStreamConfiguration init failed")
-	}
-	defer cfg.Send(b.syms.selRelease)
-
 	w := uint64(math.Round(disp.PhysicalBounds.Width))
 	h := uint64(math.Round(disp.PhysicalBounds.Height))
 	if w == 0 || w > darwinMaxImageDim {
@@ -1074,6 +1073,20 @@ func (b *darwinBackend) captureOneDisplay(
 	if h == 0 || h > darwinMaxImageDim {
 		h = min(uint64(1080), darwinMaxImageDim)
 	}
+	return b.captureImageWithFilter(ctx, filter, w, h)
+}
+
+func (b *darwinBackend) captureImageWithFilter(ctx context.Context, filter objc.ID, w, h uint64) (*image.RGBA, error) {
+	if w == 0 || w > darwinMaxImageDim || h == 0 || h > darwinMaxImageDim {
+		return nil, fmt.Errorf("darwin: invalid capture dimensions %dx%d", w, h)
+	}
+
+	cfg := objc.ID(b.syms.clsSCStreamConfig).Send(b.syms.selAlloc).Send(b.syms.selInit)
+	if cfg == 0 {
+		return nil, errors.New("darwin: SCStreamConfiguration init failed")
+	}
+	defer cfg.Send(b.syms.selRelease)
+
 	cfg.Send(b.syms.selSetWidth, w)
 	cfg.Send(b.syms.selSetHeight, h)
 	cfg.Send(b.syms.selSetPixelFormat, kPixelFormatBGRA)
@@ -1143,6 +1156,272 @@ func (b *darwinBackend) captureOneDisplay(
 	defer b.syms.cgImageRelease(cgImg)
 
 	return b.cgImageToRGBA(cgImg)
+}
+
+// CaptureLockedWindow captures a single macOS window via ScreenCaptureKit's public
+// initWithDesktopIndependentWindow: content filter without modifying focus or z-order.
+// It fails closed on locked screens, own excluded windows, minimized/off-screen windows,
+// and sensitive windows so callers can fall back cleanly to display capture + masking.
+func (o *Observer) CaptureLockedWindow(ctx context.Context, windowID string) (*image.RGBA, domain.Rect, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, domain.Rect{}, err
+	}
+	if o == nil || o.backend == nil {
+		return nil, domain.Rect{}, ErrSingleWindowCaptureUnsupported
+	}
+	if o.closing.Load() {
+		return nil, domain.Rect{}, errObserverClosed()
+	}
+	db, ok := o.backend.(*darwinBackend)
+	if !ok {
+		return nil, domain.Rect{}, ErrSingleWindowCaptureUnsupported
+	}
+
+	o.capMu.Lock()
+	defer o.capMu.Unlock()
+	if o.closing.Load() {
+		return nil, domain.Rect{}, errObserverClosed()
+	}
+	capCtx, cancel := context.WithTimeout(ctx, o.captureTimeout)
+	defer cancel()
+
+	pol := o.privacySnapshot()
+	return db.captureLockedWindow(
+		capCtx,
+		windowID,
+		o.currentExcludePIDs(),
+		o.excludeWindowIDs,
+		pol,
+		o.allowSensitiveCapture.Load(),
+	)
+}
+
+func (b *darwinBackend) displayScaleForRect(bounds domain.Rect) float64 {
+	if !bounds.Valid() || b.syms.cgGetActiveDisplayList == nil || b.syms.cgDisplayBounds == nil {
+		return 1.0
+	}
+	center := domain.Point{
+		X: bounds.X + bounds.Width/2.0,
+		Y: bounds.Y + bounds.Height/2.0,
+	}
+	var ids [darwinMaxActiveDisplays]uint32
+	var count uint32
+	if rc := b.syms.cgGetActiveDisplayList(uint32(len(ids)), &ids[0], &count); rc != 0 {
+		return 1.0
+	}
+	bestScale := 1.0
+	bestArea := 0.0
+	for i := uint32(0); i < count; i++ {
+		id := ids[i]
+		db := b.syms.cgDisplayBounds(id)
+		logRect := domain.Rect{
+			X:      db.Origin.X,
+			Y:      db.Origin.Y,
+			Width:  db.Size.Width,
+			Height: db.Size.Height,
+		}
+		if !logRect.Valid() {
+			continue
+		}
+		scale := 1.0
+		if mode := b.syms.cgDisplayCopyDisplayMode(id); mode != 0 {
+			pw := float64(b.syms.cgDisplayModeGetPixelWidth(mode))
+			ph := float64(b.syms.cgDisplayModeGetPixelHeight(mode))
+			b.syms.cgDisplayModeRelease(mode)
+			if pw > 0 && ph > 0 && logRect.Width > 0 {
+				if s := pw / logRect.Width; s >= 0.5 && s <= 4.0 && !math.IsNaN(s) && !math.IsInf(s, 0) {
+					scale = s
+				}
+			}
+		}
+		if logRect.Contains(center) {
+			return scale
+		}
+		x0 := max(bounds.X, logRect.X)
+		y0 := max(bounds.Y, logRect.Y)
+		x1 := min(bounds.X+bounds.Width, logRect.X+logRect.Width)
+		y1 := min(bounds.Y+bounds.Height, logRect.Y+logRect.Height)
+		if x1 > x0 && y1 > y0 {
+			if area := (x1 - x0) * (y1 - y0); area > bestArea {
+				bestArea = area
+				bestScale = scale
+			}
+		}
+	}
+	return bestScale
+}
+
+func (b *darwinBackend) captureLockedWindow(
+	ctx context.Context,
+	windowID string,
+	excludePIDs []int,
+	excludeWindowIDs []uint64,
+	pol privacy.Policy,
+	allowSensitive bool,
+) (*image.RGBA, domain.Rect, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, domain.Rect{}, err
+	}
+	targetWID, err := strconv.ParseUint(strings.TrimSpace(windowID), 10, 64)
+	if err != nil || targetWID == 0 {
+		return nil, domain.Rect{}, fmt.Errorf("observe: invalid darwin window id %q", windowID)
+	}
+	if slices.Contains(excludeWindowIDs, targetWID) {
+		return nil, domain.Rect{}, fmt.Errorf("observe: darwin window %d is excluded", targetWID)
+	}
+	if err := b.syms.init(); err != nil {
+		return nil, domain.Rect{}, err
+	}
+	if lockState := b.syms.sessionLockState(); lockState.BlocksCapture() {
+		return nil, domain.Rect{}, privacy.NewSensitiveBlockError(privacy.CategorySystemAuthAndLock, "system_auth_or_lock_matched")
+	}
+
+	secureInput := b.syms.isSecureEventInputEnabled()
+	entries, err := b.listOnScreenWindows(secureInput)
+	if err != nil {
+		return nil, domain.Rect{}, err
+	}
+	var (
+		meta  domain.WindowIdentity
+		found bool
+	)
+	for _, e := range entries {
+		wid, perr := strconv.ParseUint(e.ident.WindowID, 10, 64)
+		if perr == nil && wid == targetWID {
+			meta = e.ident
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, domain.Rect{}, fmt.Errorf("observe: darwin window %d not on-screen", targetWID)
+	}
+	if slices.Contains(excludePIDs, meta.PID) {
+		return nil, domain.Rect{}, fmt.Errorf("observe: darwin window %d belongs to excluded pid", targetWID)
+	}
+	if isLockscreenWindow(meta) {
+		return nil, domain.Rect{}, privacy.NewSensitiveBlockError(privacy.CategorySystemAuthAndLock, "system_auth_or_lock_matched")
+	}
+	if !allowSensitive && (meta.IsSecureInput || pol.IsSensitiveWindow(meta)) {
+		cls := pol.ClassifyBlockingWindows(meta, nil)
+		return nil, domain.Rect{}, privacy.NewSensitiveBlockError(cls.Category, cls.ReasonCode)
+	}
+	if !meta.Bounds.Valid() {
+		return nil, domain.Rect{}, fmt.Errorf("observe: darwin window %d has invalid bounds", targetWID)
+	}
+
+	var (
+		img    *image.RGBA
+		bounds = meta.Bounds
+	)
+	capErr := b.syms.withAutoreleasePool(func() error {
+		content, err := b.fetchShareableContent(ctx)
+		if err != nil {
+			return err
+		}
+		defer content.Send(b.syms.selRelease)
+
+		scWindows := content.Send(b.syms.selWindows)
+		winCount := objc.Send[uint64](scWindows, b.syms.selCount)
+		var scTarget objc.ID
+		for i := uint64(0); i < winCount; i++ {
+			scWin := objc.Send[objc.ID](scWindows, b.syms.selObjectAtIndex, i)
+			if scWin == 0 {
+				continue
+			}
+			wid := uint64(objc.Send[uint32](scWin, b.syms.selWindowID))
+			if wid == targetWID {
+				scTarget = scWin
+				break
+			}
+		}
+		if scTarget == 0 {
+			return fmt.Errorf("observe: darwin SCWindow %d unavailable", targetWID)
+		}
+
+		var scPID int
+		if app := scTarget.Send(b.syms.selOwningApplication); app != 0 {
+			scPID = int(objc.Send[int32](app, b.syms.selProcessID))
+		}
+		if scPID <= 0 || slices.Contains(excludePIDs, scPID) || scPID != meta.PID {
+			return fmt.Errorf("observe: darwin SCWindow %d owner mismatch or excluded", targetWID)
+		}
+
+		frame := objc.Send[cgRect](scTarget, b.syms.selFrame)
+		scBounds := domain.Rect{
+			X:      frame.Origin.X,
+			Y:      frame.Origin.Y,
+			Width:  frame.Size.Width,
+			Height: frame.Size.Height,
+		}
+		if scBounds.Valid() {
+			bounds = scBounds
+		}
+
+		scale := b.displayScaleForRect(bounds)
+		capW := uint64(math.Round(bounds.Width * scale))
+		capH := uint64(math.Round(bounds.Height * scale))
+		if capW == 0 {
+			capW = 1
+		}
+		if capH == 0 {
+			capH = 1
+		}
+		if capW > darwinMaxImageDim || capH > darwinMaxImageDim {
+			ratio := min(float64(darwinMaxImageDim)/float64(capW), float64(darwinMaxImageDim)/float64(capH))
+			capW = max(uint64(1), uint64(math.Floor(float64(capW)*ratio)))
+			capH = max(uint64(1), uint64(math.Floor(float64(capH)*ratio)))
+		}
+
+		filter := objc.ID(b.syms.clsSCContentFilter).Send(b.syms.selAlloc).Send(b.syms.selInitWithDesktopIndependentWindow, scTarget)
+		if filter == 0 {
+			return errors.New("darwin: SCContentFilter initWithDesktopIndependentWindow: failed")
+		}
+		defer filter.Send(b.syms.selRelease)
+
+		captured, err := b.captureImageWithFilter(ctx, filter, capW, capH)
+		if err != nil {
+			return err
+		}
+		img = captured
+		return nil
+	})
+	if capErr != nil {
+		return nil, domain.Rect{}, capErr
+	}
+
+	// Post-capture re-verification prevents TOCTOU if the target locked, turned sensitive, or changed owner mid-capture.
+	if lockState := b.syms.sessionLockState(); lockState.BlocksCapture() {
+		return nil, domain.Rect{}, privacy.NewSensitiveBlockError(privacy.CategorySystemAuthAndLock, "system_auth_or_lock_matched")
+	}
+	postSecure := b.syms.isSecureEventInputEnabled()
+	postEntries, err := b.listOnScreenWindows(postSecure)
+	if err != nil {
+		return nil, domain.Rect{}, err
+	}
+	var (
+		postMeta  domain.WindowIdentity
+		postFound bool
+	)
+	for _, e := range postEntries {
+		wid, perr := strconv.ParseUint(e.ident.WindowID, 10, 64)
+		if perr == nil && wid == targetWID {
+			postMeta = e.ident
+			postFound = true
+			break
+		}
+	}
+	if !postFound || postMeta.PID != meta.PID || postMeta.ProcessStartUnixNano != meta.ProcessStartUnixNano {
+		return nil, domain.Rect{}, fmt.Errorf("observe: darwin window %d changed during capture", targetWID)
+	}
+	if isLockscreenWindow(postMeta) {
+		return nil, domain.Rect{}, privacy.NewSensitiveBlockError(privacy.CategorySystemAuthAndLock, "system_auth_or_lock_matched")
+	}
+	if !allowSensitive && (postMeta.IsSecureInput || pol.IsSensitiveWindow(postMeta)) {
+		cls := pol.ClassifyBlockingWindows(postMeta, nil)
+		return nil, domain.Rect{}, privacy.NewSensitiveBlockError(cls.Category, cls.ReasonCode)
+	}
+	return img, bounds, nil
 }
 
 func (b *darwinBackend) cgImageToRGBA(cgImg uintptr) (*image.RGBA, error) {

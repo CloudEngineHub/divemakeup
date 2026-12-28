@@ -2487,6 +2487,7 @@ func (a *DesktopApp) wireSkillsPanel(smokeExit bool) {
 			TotalSteps:            snap.TotalSteps,
 			StepTitle:             snap.Title,
 			Instruction:           snap.Instruction,
+			EffectiveMode:         snap.EffectiveMode,
 			DowngradedToGuideOnly: snap.DowngradedToGuideOnly,
 			Completed:             snap.Completed,
 			DryRun:                dryRun,
@@ -2574,6 +2575,7 @@ func (a *DesktopApp) wireSkillsPanel(smokeExit bool) {
 				ObservedAt:     recObs.ObservedAt,
 				ActiveWindow:   activeWin,
 				AfterFrame:     recObs.FrameRGBA,
+				OCRBlocks:      recObs.OCRBlocks,
 				SensitiveRects: recObs.SensitiveRects,
 			},
 			winBounds,
@@ -2810,6 +2812,7 @@ func (a *DesktopApp) wireSkillsPanel(smokeExit bool) {
 							ActiveWindow:   recObs.ActiveWindow,
 							BeforeFrame:    prevFrame,
 							AfterFrame:     recObs.FrameRGBA,
+							OCRBlocks:      recObs.OCRBlocks,
 							SensitiveRects: recObs.SensitiveRects,
 						}
 						adv, aerr := b.EvaluateObservation("desktop-skill", a.Epochs.Current(), stepObs)
@@ -2930,6 +2933,7 @@ func (a *DesktopApp) wireSkillsPanel(smokeExit bool) {
 				ObservedAt:     recObs.ObservedAt,
 				ActiveWindow:   activeWin,
 				AfterFrame:     recObs.FrameRGBA,
+				OCRBlocks:      recObs.OCRBlocks,
 				SensitiveRects: recObs.SensitiveRects,
 			}
 
@@ -3061,7 +3065,78 @@ func (a *DesktopApp) wireSkillsPanel(smokeExit bool) {
 		startGuidedSkillWithResult(skillName, false, onStarted)
 	}
 	a.Settings.Skills.OnStartSkill = func(skillName string) {
-		startGuidedSkill(skillName, false)
+		a.skillsMu.Lock()
+		r := a.skillsReg
+		a.skillsMu.Unlock()
+		var doc *skills.SkillDocument
+		var ok bool
+		if r != nil {
+			_ = r.Reload()
+			doc, ok = r.Get(skillName)
+		}
+		trust := skills.TrustWorkspaceUntrusted
+		if ok && doc != nil {
+			trust = doc.Trust
+		}
+		mode := skills.ExecModeGuideOnly
+		if a.Settings != nil && a.Settings.Skills != nil {
+			mode = a.Settings.Skills.SelectedRunMode(skillName, trust)
+		}
+		switch mode {
+		case skills.ExecutionModeDryRun:
+			startGuidedSkill(skillName, true)
+		case skills.ExecutionModeAutoReplay:
+			if !ok || doc == nil || doc.Trust != skills.TrustUserLocal || doc.Unverified {
+				a.Dispatcher.Post(WindowRoleSettings, func() {
+					if a.Settings != nil && a.Settings.Skills != nil {
+						a.Settings.Skills.StatusTone.Set(toneWarn)
+						a.Settings.Skills.StatusText.Set(skillsLabel(a.Settings.Skills.Lang.Get(), "mode_auto_replay_requires_dryrun"))
+					}
+				})
+				return
+			}
+			if !a.isExecModeActive() {
+				a.Dispatcher.Post(WindowRoleSettings, func() {
+					if a.Settings != nil && a.Settings.Skills != nil {
+						a.Settings.Skills.StatusTone.Set(toneWarn)
+						a.Settings.Skills.StatusText.Set(skillsLabel(a.Settings.Skills.Lang.Get(), "mode_auto_replay_requires_exec"))
+					}
+				})
+				return
+			}
+			replayPrompt := buildVerifiedLocalSkillReplayPrompt(doc)
+			if strings.TrimSpace(replayPrompt) == "" {
+				a.Dispatcher.Post(WindowRoleSettings, func() {
+					if a.Settings != nil && a.Settings.Skills != nil {
+						a.Settings.Skills.StatusTone.Set(toneWarn)
+						a.Settings.Skills.StatusText.Set(skillsLabel(a.Settings.Skills.Lang.Get(), "err_skill_unavailable"))
+					}
+				})
+				return
+			}
+			go func(prompt string) {
+				if _, err := a.SubmitActivePrompt(context.Background(), prompt); err != nil {
+					if errors.Is(err, context.Canceled) {
+						return
+					}
+					a.Dispatcher.Post(WindowRoleSettings, func() {
+						if a.Settings != nil && a.Settings.Skills != nil {
+							a.Settings.Skills.StatusTone.Set(toneDanger)
+							a.Settings.Skills.StatusText.Set(err.Error())
+						}
+					})
+					return
+				}
+				a.Dispatcher.Post(WindowRoleSettings, func() {
+					if a.Settings != nil && a.Settings.Skills != nil {
+						a.Settings.Skills.StatusTone.Set(toneAccent)
+						a.Settings.Skills.StatusText.Set(skillsLabel(a.Settings.Skills.Lang.Get(), "status_auto_replay_started"))
+					}
+				})
+			}(replayPrompt)
+		default:
+			startGuidedSkill(skillName, false)
+		}
 	}
 	a.Settings.Skills.OnStopSkill = stopGuidedSkill
 	a.Settings.Skills.OnPrevStep = stepPrevSkill
@@ -4075,6 +4150,135 @@ func (a *DesktopApp) resolveExecutionDisplay(av *uiclient.ActionVisualFeedback) 
 	return "", tutor.OverlayGeometry{}, overlayDisplayMeta{}, false
 }
 
+// buildVerifiedLocalSkillReplayPrompt formats a deterministic, secret-scrubbed replay prompt
+// from a verified user_local SkillDocument. It NEVER emits secret parameter values/defaults or
+// raw markdown/script bodies.
+func buildVerifiedLocalSkillReplayPrompt(doc *skills.SkillDocument) string {
+	if doc == nil {
+		return ""
+	}
+	var secretNames []string
+	var secretDefaults []string
+	for _, p := range doc.Desktop.Parameters {
+		if !p.Secret {
+			continue
+		}
+		if name := strings.TrimSpace(p.Name); name != "" {
+			secretNames = append(secretNames, name)
+		}
+		if def := strings.TrimSpace(p.Default); def != "" {
+			secretDefaults = append(secretDefaults, def)
+		}
+	}
+	scrub := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return ""
+		}
+		for _, name := range secretNames {
+			s = strings.ReplaceAll(s, "{{"+name+"}}", "[REDACTED_SECRET_PARAM]")
+		}
+		for _, def := range secretDefaults {
+			s = strings.ReplaceAll(s, def, "[REDACTED_SECRET]")
+		}
+		cleaned, _ := skills.ScrubSensitiveText(s)
+		return strings.TrimSpace(cleaned)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Replay verified local Desktop Skill %q step by step under normal safety approvals.", scrub(doc.Name))
+	if len(doc.Desktop.Apps) > 0 {
+		var apps []string
+		for _, app := range doc.Desktop.Apps {
+			label := scrub(app.DisplayName)
+			var ids []string
+			for _, id := range app.BundleIDs {
+				if clean := scrub(id); clean != "" {
+					ids = append(ids, clean)
+				}
+			}
+			for _, exe := range app.Executables {
+				if clean := scrub(exe); clean != "" {
+					ids = append(ids, clean)
+				}
+			}
+			for _, wm := range app.WMClasses {
+				if clean := scrub(wm); clean != "" {
+					ids = append(ids, clean)
+				}
+			}
+			if label != "" && len(ids) > 0 {
+				apps = append(apps, fmt.Sprintf("%s (%s)", label, strings.Join(ids, ", ")))
+			} else if label != "" {
+				apps = append(apps, label)
+			} else if len(ids) > 0 {
+				apps = append(apps, strings.Join(ids, ", "))
+			}
+		}
+		if len(apps) > 0 {
+			fmt.Fprintf(&b, "\nAllowed target apps: %s", strings.Join(apps, "; "))
+		}
+	}
+	for i, st := range doc.Desktop.Steps {
+		title := scrub(st.Title)
+		if title == "" {
+			title = scrub(st.ID)
+		}
+		fmt.Fprintf(&b, "\nStep %d: %s", i+1, title)
+		if instr := scrub(st.Instruction); instr != "" {
+			fmt.Fprintf(&b, "\n  Instruction: %s", instr)
+		}
+		if ax := st.AnchorStrategy.AX; ax != nil {
+			var parts []string
+			if role := scrub(ax.Role); role != "" {
+				parts = append(parts, "role="+role)
+			}
+			var names []string
+			for _, nc := range ax.NameContains {
+				if clean := scrub(nc); clean != "" {
+					names = append(names, clean)
+				}
+			}
+			if len(names) > 0 {
+				parts = append(parts, "name="+strings.Join(names, "|"))
+			}
+			if len(parts) > 0 {
+				fmt.Fprintf(&b, "\n  AX target: %s", strings.Join(parts, ", "))
+			}
+		}
+		if ocr := st.AnchorStrategy.OCR; ocr != nil && len(ocr.TextContains) > 0 {
+			var texts []string
+			for _, tc := range ocr.TextContains {
+				if clean := scrub(tc); clean != "" {
+					texts = append(texts, clean)
+				}
+			}
+			if len(texts) > 0 {
+				fmt.Fprintf(&b, "\n  OCR target: %s", strings.Join(texts, "|"))
+			}
+		}
+		if ah := st.ActionHint; ah != nil && ah.Kind != "" {
+			parts := []string{fmt.Sprintf("kind=%s", ah.Kind)}
+			if len(ah.Keys) > 0 {
+				var keys []string
+				for _, k := range ah.Keys {
+					if clean := scrub(k); clean != "" {
+						keys = append(keys, clean)
+					}
+				}
+				if len(keys) > 0 {
+					parts = append(parts, "keys="+strings.Join(keys, "+"))
+				}
+			}
+			if ah.DeltaY != 0 {
+				parts = append(parts, fmt.Sprintf("deltaY=%g", ah.DeltaY))
+			}
+			fmt.Fprintf(&b, "\n  Action hint: %s", strings.Join(parts, ", "))
+		}
+	}
+	return b.String()
+}
+
 // localizeActionVisualBadge converts a sanitized broker ActionVisualFeedback event into a short
 // localized micro-badge. Raw typed text is NEVER echoed: type actions always display ActionBadgeTyping.
 func localizeActionVisualBadge(lang Language, av *uiclient.ActionVisualFeedback) string {
@@ -4083,6 +4287,8 @@ func localizeActionVisualBadge(lang Language, av *uiclient.ActionVisualFeedback)
 	}
 	c := copyFor(lang)
 	switch av.Phase {
+	case "pre_hover":
+		return actionFeedbackDefaultLabel("pre_hover", lang)
 	case "pending_approval":
 		return c.ActionBadgePending
 	case "denied":
@@ -4126,6 +4332,8 @@ const execVisualMaxConsecFailures = 5
 
 func executionVisualTerminalTTL(phase string) time.Duration {
 	switch phase {
+	case "pre_hover":
+		return 1200 * time.Millisecond
 	case "completed":
 		return 650 * time.Millisecond
 	case "denied":

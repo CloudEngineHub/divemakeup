@@ -72,7 +72,7 @@
 </picture>
 
 - **Do it for me** — it clicks and types for you. Except in Full Auto, it asks first for terminal commands, payments and deletions.
-- **Just show me** — it circles the spot and explains each step while you keep the mouse and keyboard. 13 signed desktop skills give you something to practise.
+- **Just show me** — it circles the spot and explains each step while you keep the mouse and keyboard. 14 signed desktop skills give you something to practise.
 
 ## Safe to hand over
 
@@ -180,9 +180,9 @@ make bench
 make visual-offline
 
 # Local installers
-VERSION=0.10.0 ARCH=arm64 ./scripts/package_macos.sh
-VERSION=0.10.0 ARCH=amd64 ./scripts/package_windows.sh
-VERSION=0.10.0 ARCH=amd64 ./scripts/package_linux.sh
+VERSION=0.10.1 ARCH=arm64 ./scripts/package_macos.sh
+VERSION=0.10.1 ARCH=amd64 ./scripts/package_windows.sh
+VERSION=0.10.1 ARCH=amd64 ./scripts/package_linux.sh
 ```
 
 </details>

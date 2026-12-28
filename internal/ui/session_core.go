@@ -3503,7 +3503,7 @@ func (c *SessionCore) CaptureReadOnlySkillObservation(ctx context.Context) (skil
 		obsAt = now
 	}
 	win := snap.ActiveWindow
-	if !win.Bounds.Valid() && rgba != nil {
+	if !win.Bounds.Valid() && win.WindowID != "off-display" && rgba != nil {
 		win.Bounds = domain.Rect{
 			X:      0,
 			Y:      0,
@@ -3511,12 +3511,87 @@ func (c *SessionCore) CaptureReadOnlySkillObservation(ctx context.Context) (skil
 			Height: float64(rgba.Bounds().Dy()),
 		}
 	}
+	var ocrBlocks []skills.OCRTextBlock
+	if rgba != nil && !snap.SelfPolluted && !win.IsSecureInput &&
+		snap.ActiveWindow.WindowID != "off-display" && snap.ActiveWindow.Bounds.Valid() &&
+		len(snap.Layout.Tiles) == 1 && snap.Layout.Tiles[0].RotationDegrees == 0 {
+		tile := snap.Layout.Tiles[0]
+		targetBounds := tile.LogicalBounds
+		if snap.WindowBoundsInPhysical && tile.PhysicalBounds.Valid() {
+			targetBounds = tile.PhysicalBounds
+		}
+		imgW := float64(rgba.Bounds().Dx())
+		imgH := float64(rgba.Bounds().Dy())
+		srcRect := domain.Rect{X: 0, Y: 0, Width: imgW, Height: imgH}
+		tileOutOfBounds := false
+		if tile.TileRect.Valid() {
+			if tile.TileRect.X >= 0 && tile.TileRect.Y >= 0 &&
+				tile.TileRect.X+tile.TileRect.Width <= imgW+1e-6 &&
+				tile.TileRect.Y+tile.TileRect.Height <= imgH+1e-6 {
+				srcRect = tile.TileRect
+			} else {
+				tileOutOfBounds = true
+			}
+		}
+		if !tileOutOfBounds && srcRect.Valid() && targetBounds.Valid() {
+			if rawOCR, oerr := observe.RecognizeTextBlocks(ctx, rgba, observe.OCROptions{Accurate: false, MaxBlocks: 256}); oerr == nil && len(rawOCR) > 0 {
+				sx := targetBounds.Width / srcRect.Width
+				sy := targetBounds.Height / srcRect.Height
+				ox := targetBounds.X
+				oy := targetBounds.Y
+				ocrBlocks = make([]skills.OCRTextBlock, 0, len(rawOCR))
+				for _, blk := range rawOCR {
+					if !blk.Bounds.Valid() {
+						continue
+					}
+					mapped := domain.Rect{
+						X:      ox + (blk.Bounds.X-srcRect.X)*sx,
+						Y:      oy + (blk.Bounds.Y-srcRect.Y)*sy,
+						Width:  blk.Bounds.Width * sx,
+						Height: blk.Bounds.Height * sy,
+					}
+					if !mapped.Valid() {
+						continue
+					}
+					center := domain.Point{X: mapped.X + mapped.Width/2, Y: mapped.Y + mapped.Height/2}
+					if !snap.ActiveWindow.Bounds.Contains(center) {
+						continue
+					}
+					if rectOverlapsAny(mapped, snap.SensitiveRects) {
+						continue
+					}
+					ocrBlocks = append(ocrBlocks, skills.OCRTextBlock{
+						Text:       blk.Text,
+						Bounds:     mapped,
+						Confidence: blk.Confidence,
+					})
+				}
+			}
+		}
+	}
 	return skills.RecordObservationInput{
 		ObservedAt:     obsAt,
 		ActiveWindow:   win,
 		FrameRGBA:      rgba,
+		OCRBlocks:      ocrBlocks,
 		SensitiveRects: append([]domain.Rect(nil), snap.SensitiveRects...),
 	}, nil
+}
+
+func rectOverlapsAny(r domain.Rect, rects []domain.Rect) bool {
+	if !r.Valid() {
+		return false
+	}
+	for _, other := range rects {
+		if !other.Valid() {
+			continue
+		}
+		if r.X < other.X+other.Width && r.X+r.Width > other.X &&
+			r.Y < other.Y+other.Height && r.Y+r.Height > other.Y {
+			return true
+		}
+	}
+	return false
 }
 
 // BeginPTT acquires the single-owner microphone lease after passing all fail-closed pre-gates

@@ -386,6 +386,20 @@ func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgTyp
 		}
 		return d.broker.QueryActionResult(vp, req.ActionID)
 
+	case ipc.MsgActionPreHover:
+		if vp.Role != domain.RoleRuntime {
+			return nil, ipc.ErrForbiddenRole
+		}
+		var req ipc.ActionPreHoverRequest
+		if err := decodeStrictPayload(payload, &req); err != nil {
+			return nil, fmt.Errorf("broker: decode action pre_hover request: %w", err)
+		}
+		applied, err := d.broker.SetActionPreHover(req.Epoch, req)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"applied": applied}, nil
+
 	case ipc.MsgCancelAction:
 		var req ipc.CancelActionRequest
 		if len(payload) > 0 {

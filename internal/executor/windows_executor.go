@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"structs"
 	"sync"
@@ -692,6 +691,35 @@ func (e *windowsExecutor) ExecuteWithProgress(ctx context.Context, act domain.Ac
 		return domain.OutcomeSubmitted, broker.ExecProgress{}, nil
 
 	case domain.ActionClick, domain.ActionDoubleClick, domain.ActionRightClick:
+		btnLower := strings.ToLower(strings.TrimSpace(act.MouseButton))
+		if act.Kind == domain.ActionClick && (btnLower == "" || btnLower == "left") && !act.Hold {
+			var expectedHWND uintptr
+			targetVerified := false
+			if strings.TrimSpace(act.TargetWindowID) != "" {
+				if h, hErr := parseWindowsHWND(act.TargetWindowID); hErr == nil {
+					if act.TargetPID > 0 {
+						var actualPID uint32
+						_, _, _ = procGetWindowThreadProcessId.Call(h, uintptr(unsafe.Pointer(&actualPID)))
+						if actualPID != 0 && actualPID == uint32(act.TargetPID) {
+							expectedHWND = h
+							targetVerified = true
+						}
+					} else {
+						expectedHWND = h
+						targetVerified = true
+					}
+				}
+			}
+			if targetVerified {
+				switch tryUIADirectInvoke(act.TargetPoint, expectedHWND) {
+				case uiaStatusSucceeded:
+					return domain.OutcomeSubmitted, broker.ExecProgress{}, nil
+				case uiaStatusUncertainTimeout:
+					return domain.OutcomeUnknown, broker.ExecProgress{ProgressUnconfirmed: true}, errors.New("windows uia: invoke timed out after commit; refusing physical fallback")
+				}
+			}
+		}
+
 		prevFG, _, _ := procGetForegroundWindow.Call()
 		packedPt := packWinPoint(int32(math.Round(act.TargetPoint.X)), int32(math.Round(act.TargetPoint.Y)))
 		var prevMon, targetMon uintptr
@@ -870,6 +898,30 @@ func (e *windowsExecutor) ExecuteWithProgress(ctx context.Context, act domain.Ac
 		return domain.OutcomeSubmitted, broker.ExecProgress{}, nil
 
 	case domain.ActionText:
+		if act.Text != "" && strings.TrimSpace(act.TargetWindowID) != "" {
+			hwnd, hErr := parseWindowsHWND(act.TargetWindowID)
+			if hErr != nil {
+				return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("windows text: %w", hErr)
+			}
+			if act.TargetPID > 0 {
+				var actualPID uint32
+				_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&actualPID)))
+				if actualPID == 0 || actualPID != uint32(act.TargetPID) {
+					return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("windows text: hwnd pid mismatch (want=%d got=%d)", act.TargetPID, actualPID)
+				}
+			}
+			fg, _, _ := procGetForegroundWindow.Call()
+			if fg != hwnd {
+				switch tryUIADirectSetValue(hwnd, act.TargetPID, act.Text) {
+				case uiaStatusSucceeded:
+					return domain.OutcomeSubmitted, broker.ExecProgress{DispatchedRunes: utf8.RuneCountInString(act.Text)}, nil
+				case uiaStatusUncertainTimeout:
+					return domain.OutcomeUnknown, broker.ExecProgress{ProgressUnconfirmed: true}, errors.New("windows uia: set_value timed out after commit; refusing physical fallback")
+				default:
+					return domain.OutcomeFailed, broker.ExecProgress{}, errors.New("windows text: target window is not foreground and UIA direct SetValue could not handle it")
+				}
+			}
+		}
 		if shouldUseClipboardFastPasteForChunkedTyping(act.Text) {
 			if err := ctx.Err(); err != nil {
 				return domain.OutcomeNotStarted, broker.ExecProgress{}, err
@@ -935,17 +987,9 @@ func (e *windowsExecutor) ExecuteWithProgress(ctx context.Context, act domain.Ac
 }
 
 func parseWindowsHWND(raw string) (uintptr, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0, fmt.Errorf("windows focus: empty target window id")
-	}
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "hwnd:") {
-		s = strings.TrimSpace(s[5:])
-	}
-	v, err := strconv.ParseUint(s, 0, 64)
-	if err != nil || v == 0 {
-		return 0, fmt.Errorf("windows focus: invalid hwnd %q", raw)
+	v, err := parseWindowsHWNDString(raw)
+	if err != nil {
+		return 0, err
 	}
 	return uintptr(v), nil
 }

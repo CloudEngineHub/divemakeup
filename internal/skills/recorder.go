@@ -79,6 +79,7 @@ type RecordObservationInput struct {
 	ActiveWindow   domain.WindowIdentity
 	CursorPos      *domain.Point      // Display-space cursor position (immediately converted to normalized [0..1]!)
 	UnderCursorAX  *grounding.Element // Optional read-only AX control under cursor
+	OCRBlocks      []OCRTextBlock     // Optional local native OCR text detections (scrubbed & sensitive-filtered)
 	FrameRGBA      *image.RGBA        // Optional raw RGBA keyframe (SensitiveRects masked immediately in memory)
 	SensitiveRects []domain.Rect      // Frame-local sensitive/password rects to black-mask irreversibly
 	ManualBookmark bool               // Optional explicit "Mark as step" trigger
@@ -91,6 +92,7 @@ type RecordedFrameEvent struct {
 	ActiveWindow     domain.WindowIdentity
 	CursorRelPos     *domain.Point // Window-normalized [0..1]
 	UnderCursorAX    *grounding.Element
+	OCRBlocks        []OCRTextBlock
 	SensitiveOmitted bool
 	LumaGrid         [decision.DirtyGridRows * decision.DirtyGridCols]uint8
 	HasGrid          bool
@@ -125,6 +127,7 @@ type RecordedStepDraft struct {
 	VoiceAligned    string        `json:"voice_aligned,omitempty"`
 	AXRole          string        `json:"ax_role,omitempty"`
 	AXName          string        `json:"ax_name,omitempty"`
+	OCR             *OCRAnchor    `json:"ocr,omitempty"`
 	RelativeROI     RelativeROI   `json:"relative_roi"`
 	VisualCueKind   VisualCueKind `json:"visual_cue_kind"`
 	ExpectedWindow  string        `json:"expected_window,omitempty"`
@@ -336,6 +339,34 @@ func (r *SkillRecorder) ObserveFrame(in RecordObservationInput) (RecordedFrameEv
 		}
 	}
 
+	// 7b. Filter and scrub optional local OCR blocks (drop sensitive overlaps immediately).
+	var cleanOCR []OCRTextBlock
+	if len(in.OCRBlocks) > 0 {
+		cleanOCR = make([]OCRTextBlock, 0, len(in.OCRBlocks))
+		for _, blk := range in.OCRBlocks {
+			if !blk.Bounds.Valid() || !isFinite(blk.Confidence) || blk.Confidence < MinOCRConfidence {
+				continue
+			}
+			if overlapsAnyRect(blk.Bounds, in.SensitiveRects) {
+				r.privacyReport.OmittedSensitiveAX++
+				continue
+			}
+			scrubbed, red := ScrubSensitiveText(strings.TrimSpace(blk.Text))
+			if red {
+				r.privacyReport.RedactedTextCount++
+			}
+			scrubbed = trimRunes(strings.TrimSpace(scrubbed), MaxOCRTextContainsRunes)
+			if scrubbed == "" || containsSecretOrPII(scrubbed) {
+				continue
+			}
+			cleanOCR = append(cleanOCR, OCRTextBlock{
+				Text:       scrubbed,
+				Bounds:     blk.Bounds,
+				Confidence: blk.Confidence,
+			})
+		}
+	}
+
 	// 8. Compute 64x36 grayscale luma grid & BFS dirty rects on the ALREADY-MASKED image.
 	var grid [decision.DirtyGridRows * decision.DirtyGridCols]uint8
 	hasGrid := false
@@ -352,6 +383,7 @@ func (r *SkillRecorder) ObserveFrame(in RecordObservationInput) (RecordedFrameEv
 		ActiveWindow:     cleanWin,
 		CursorRelPos:     relCursor,
 		UnderCursorAX:    cleanAX,
+		OCRBlocks:        cleanOCR,
 		SensitiveOmitted: sensitiveOmitted,
 		LumaGrid:         grid,
 		HasGrid:          hasGrid,
@@ -579,6 +611,7 @@ func CoalesceToDraft(
 			axRole = NormalizeAXRole(ev.UnderCursorAX.Role)
 			axName = strings.TrimSpace(ev.UnderCursorAX.Name)
 		}
+		ocrAnc := deriveOCRAnchor(ev, roi, &report)
 
 		stepNum++
 		title := fmt.Sprintf("Step %d", stepNum)
@@ -612,6 +645,7 @@ func CoalesceToDraft(
 			VoiceAligned:    voiceText,
 			AXRole:          axRole,
 			AXName:          axName,
+			OCR:             ocrAnc,
 			RelativeROI:     roi,
 			VisualCueKind:   cueKind,
 			ExpectedWindow:  expectedWin,
@@ -770,6 +804,26 @@ func RenderSkillMarkdown(draft RecordedSkillDraft) (string, error) {
 				fmt.Fprintf(&b, "          name_contains: [%s]\n", yamlQuote(st.AXName))
 			}
 		}
+		if st.OCR != nil && len(st.OCR.TextContains) > 0 {
+			var safeItems []string
+			for _, raw := range st.OCR.TextContains {
+				scrubbed, _ := ScrubSensitiveText(strings.TrimSpace(raw))
+				scrubbed = trimRunes(strings.TrimSpace(scrubbed), MaxOCRTextContainsRunes)
+				if scrubbed != "" && !containsSecretOrPII(scrubbed) {
+					safeItems = append(safeItems, yamlQuote(scrubbed))
+				}
+				if len(safeItems) >= MaxOCRTextContainsEntries {
+					break
+				}
+			}
+			if len(safeItems) > 0 {
+				b.WriteString("        ocr:\n")
+				fmt.Fprintf(&b, "          text_contains: [%s]\n", strings.Join(safeItems, ", "))
+				if st.OCR.ExactMatch {
+					b.WriteString("          exact_match: true\n")
+				}
+			}
+		}
 		b.WriteString("        vlm:\n")
 		fmt.Fprintf(&b, "          visual_desc: %s\n", yamlQuote(fmt.Sprintf("Target region for %s in %s", title, draft.TargetApp.DisplayName)))
 		b.WriteString("          zoom_crop_hint: true\n")
@@ -888,7 +942,15 @@ func cloneRecordedSkillDraft(d RecordedSkillDraft) RecordedSkillDraft {
 	cp.TargetApp.Executables = append([]string(nil), d.TargetApp.Executables...)
 	cp.TargetApp.WMClasses = append([]string(nil), d.TargetApp.WMClasses...)
 	cp.TargetApp.TitlePatterns = append([]string(nil), d.TargetApp.TitlePatterns...)
-	cp.Steps = append([]RecordedStepDraft(nil), d.Steps...)
+	cp.Steps = make([]RecordedStepDraft, len(d.Steps))
+	for i, st := range d.Steps {
+		if st.OCR != nil {
+			ocr := *st.OCR
+			ocr.TextContains = append([]string(nil), ocr.TextContains...)
+			st.OCR = &ocr
+		}
+		cp.Steps[i] = st
+	}
 	return cp
 }
 
@@ -1196,6 +1258,82 @@ func buildAppRuleFromWindow(win domain.WindowIdentity) AppMatchRule {
 		rule.TitlePatterns = []string{rule.DisplayName}
 	}
 	return rule
+}
+
+func deriveOCRAnchor(ev RecordedFrameEvent, roi RelativeROI, report *RecorderPrivacyReport) *OCRAnchor {
+	if ev.SensitiveOmitted || ev.PrivacyGap || len(ev.OCRBlocks) == 0 {
+		return nil
+	}
+	winBounds := ev.ActiveWindow.Bounds
+	var hasCursor bool
+	var cursorPt domain.Point
+	if ev.CursorRelPos != nil && winBounds.Valid() {
+		hasCursor = true
+		cursorPt = domain.Point{
+			X: winBounds.X + clamp01(ev.CursorRelPos.X)*winBounds.Width,
+			Y: winBounds.Y + clamp01(ev.CursorRelPos.Y)*winBounds.Height,
+		}
+	}
+	var hasTargetRect bool
+	var targetRect domain.Rect
+	if winBounds.Valid() {
+		if proj, err := roi.ProjectToRect(winBounds); err == nil {
+			hasTargetRect = true
+			targetRect = proj
+		}
+	}
+
+	var containing []OCRTextBlock
+	var overlapping []OCRTextBlock
+	for _, blk := range ev.OCRBlocks {
+		if !blk.Bounds.Valid() || !isFinite(blk.Confidence) || blk.Confidence < MinOCRConfidence {
+			continue
+		}
+		if strings.TrimSpace(blk.Text) == "" {
+			continue
+		}
+		if hasCursor && blk.Bounds.Contains(cursorPt) {
+			containing = append(containing, blk)
+		} else if hasTargetRect && overlapsAnyRect(blk.Bounds, []domain.Rect{targetRect}) {
+			overlapping = append(overlapping, blk)
+		}
+	}
+
+	var chosen *OCRTextBlock
+	if len(containing) > 0 {
+		best := containing[0]
+		for _, c := range containing[1:] {
+			ba := best.Bounds.Width * best.Bounds.Height
+			ca := c.Bounds.Width * c.Bounds.Height
+			if ca < ba-1e-6 || (math.Abs(ca-ba) <= 1e-6 && c.Confidence > best.Confidence) {
+				best = c
+			}
+		}
+		chosen = &best
+	} else if len(overlapping) > 0 {
+		best := overlapping[0]
+		for _, c := range overlapping[1:] {
+			if c.Confidence > best.Confidence+1e-6 ||
+				(math.Abs(c.Confidence-best.Confidence) <= 1e-6 && c.Bounds.Width*c.Bounds.Height < best.Bounds.Width*best.Bounds.Height) {
+				best = c
+			}
+		}
+		chosen = &best
+	}
+	if chosen == nil {
+		return nil
+	}
+	scrubbed, redacted := ScrubSensitiveText(strings.TrimSpace(chosen.Text))
+	if redacted && report != nil {
+		report.RedactedTextCount++
+	}
+	scrubbed = trimRunes(strings.TrimSpace(scrubbed), MaxOCRTextContainsRunes)
+	if scrubbed == "" || containsSecretOrPII(scrubbed) {
+		return nil
+	}
+	return &OCRAnchor{
+		TextContains: []string{scrubbed},
+	}
 }
 
 func deriveRelativeROI(anchorEv, settledEv RecordedFrameEvent) RelativeROI {

@@ -84,6 +84,97 @@ func (l LocalLLMConfig) EffectiveRuntimeMode() LocalRuntimeMode {
 // an image because the multimodal projector (--mmproj) was not loaded.
 const ErrLlamaCppMMProjMissingMsg = "llama.cpp server rejected image input because no vision projector (--mmproj) is loaded; restart llama-server with --mmproj <mmproj.gguf>"
 
+// LlamaCppActionGBNF is a static, prefix-cache-friendly GBNF grammar constraining llama.cpp
+// server outputs to Dive Makeup's JSON plan object schema.
+const LlamaCppActionGBNF = `root ::= "{" ws plan-members "}" ws
+plan-members ::= plan-kv ("," ws plan-kv)*
+plan-kv ::=
+    "\"done\"" ws ":" ws boolean
+  | "\"summary\"" ws ":" ws string
+  | "\"thought\"" ws ":" ws string
+  | "\"working_memory\"" ws ":" ws string
+  | "\"recall_step\"" ws ":" ws nonneg-int
+  | "\"clarify_question\"" ws ":" ws string
+  | "\"refused\"" ws ":" ws boolean
+  | "\"inspect_roi\"" ws ":" ws (inspect-roi | null)
+  | "\"action\"" ws ":" ws (action | null)
+  | "\"actions\"" ws ":" ws (actions-array | null)
+inspect-roi ::= "{" ws roi-members "}" ws
+roi-members ::= roi-kv ("," ws roi-kv)*
+roi-kv ::= ("\"x\"" | "\"y\"" | "\"width\"" | "\"height\"") ws ":" ws number
+actions-array ::= "[" ws (action ("," ws action)*)? "]" ws
+action ::= "{" ws action-members "}" ws
+action-members ::= action-kv ("," ws action-kv)*
+action-kv ::=
+    "\"kind\"" ws ":" ws action-kind
+  | "\"element_id\"" ws ":" ws nonneg-int
+  | "\"x\"" ws ":" ws number
+  | "\"y\"" ws ":" ws number
+  | "\"end_x\"" ws ":" ws number
+  | "\"end_y\"" ws ":" ws number
+  | "\"waypoints\"" ws ":" ws waypoints-array
+  | "\"delta_x\"" ws ":" ws number
+  | "\"delta_y\"" ws ":" ws number
+  | "\"wait_ms\"" ws ":" ws nonneg-int
+  | "\"wait_until_ms\"" ws ":" ws nonneg-int
+  | "\"lead_ms\"" ws ":" ws nonneg-int
+  | "\"hold\"" ws ":" ws boolean
+  | "\"text\"" ws ":" ws string
+  | "\"app\"" ws ":" ws string
+  | "\"keys\"" ws ":" ws string-array
+  | "\"mouse_button\"" ws ":" ws mouse-button
+  | "\"target_window_id\"" ws ":" ws string
+  | "\"display_id\"" ws ":" ws string
+  | "\"summary\"" ws ":" ws string
+action-kind ::= ("\"move\"" | "\"click\"" | "\"double_click\"" | "\"right_click\"" | "\"drag\"" | "\"scroll\"" | "\"press\"" | "\"hotkey\"" | "\"text\"" | "\"release\"" | "\"focus_window\"" | "\"open_url\"" | "\"open_app\"" | "\"wait\"") ws
+mouse-button ::= ("\"left\"" | "\"right\"" | "\"middle\"" | "\"\"") ws
+waypoints-array ::= "[" ws (waypoint ("," ws waypoint)*)? "]" ws
+waypoint ::= ("[" ws number "," ws number "]" | "{" ws "\"x\"" ws ":" ws number "," ws "\"y\"" ws ":" ws number "}") ws
+string-array ::= "[" ws (string ("," ws string)*)? "]" ws
+string ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))* "\"" ws
+hex ::= [0-9a-fA-F]
+nonneg-int ::= ("0" | [1-9] [0-9]*) ws
+number ::= ("-"? ("0" | [1-9] [0-9]*)) ("." [0-9]+)? ([eE] [-+]? [0-9]+)? ws
+boolean ::= ("true" | "false") ws
+null ::= "null" ws
+ws ::= [ \t\n\r]*
+`
+
+// ShouldAttachLlamaCppGBNF reports whether attaching LlamaCppActionGBNF is safe for endpoint.
+// It stays conservative so Ollama (:11434), LM Studio (:1234), Lemonade (:13305), oMLX (:8000),
+// OpenCode proxy paths, and cloud APIs are never sent an unsupported "grammar" field.
+func ShouldAttachLlamaCppGBNF(localCfg LocalLLMConfig, endpoint string) bool {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" || !IsLoopbackEndpoint(trimmed) || IsOpenCodeEndpoint(trimmed) {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.User != nil {
+		return false
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1024 || port > 65535 {
+		return false
+	}
+	if port == DefaultOllamaPort || port == localCfg.EffectiveOllamaPort() ||
+		port == DefaultLMStudioPort || port == localCfg.EffectiveLMStudioPort() ||
+		port == DefaultLemonadePort ||
+		port == DefaultOMLXPort || port == localCfg.EffectiveOMLXPort() {
+		return false
+	}
+	if mode, ok := localCfg.MatchManagedLocalEndpointURL(trimmed); ok {
+		return localCfg.Enabled && localCfg.EffectiveRuntimeMode() == LocalRuntimeEmbedded && mode == LocalRuntimeEmbedded
+	}
+	if localCfg.Enabled && localCfg.EffectiveRuntimeMode() == LocalRuntimeEmbedded && port == localCfg.EffectivePort() {
+		return true
+	}
+	return port == 8080 || port == 8081
+}
+
 // IsLlamaCppMissingMMProjStatus reports whether statusCode is an HTTP status that llama-server
 // may return when rejecting an image due to missing --mmproj (never masking 401/403/404/429).
 func IsLlamaCppMissingMMProjStatus(statusCode int) bool {

@@ -1002,7 +1002,7 @@ func (bc *BrokerReadClient) Status(ctx context.Context) (BrokerStatus, error) {
 
 func isValidActionVisualPhase(phase string) bool {
 	switch phase {
-	case "idle", "pending_approval", "executing", "completed", "denied", "takeover":
+	case "idle", "pre_hover", "pending_approval", "executing", "completed", "denied", "takeover":
 		return true
 	default:
 		return false

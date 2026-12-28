@@ -133,7 +133,7 @@ func resolveEffectiveActionMotion(mode config.ActionMotionMode, reduceMotion boo
 
 func isActiveActionPhase(phase string) bool {
 	switch phase {
-	case "thinking", "pending_approval", "executing", "verifying", "completed", "denied", "takeover":
+	case "thinking", "pre_hover", "pending_approval", "executing", "verifying", "completed", "denied", "takeover":
 		return true
 	default:
 		return false
@@ -936,6 +936,25 @@ func paintActionBadgePillAligned(p *ui.Painter, bounds ui.Rect, rawX, rawY float
 func actionFeedbackDefaultLabel(phase string, lang Language) string {
 	c := copyFor(lang)
 	switch phase {
+	case "pre_hover":
+		switch lang {
+		case LangZH:
+			return "瞄准中"
+		case LangZHTW:
+			return "瞄準中"
+		case LangJA:
+			return "照準中"
+		case LangKO:
+			return "조준 중"
+		case LangES:
+			return "Apuntando"
+		case LangDE:
+			return "Zielen"
+		case LangFR:
+			return "Visée"
+		default:
+			return "Aiming"
+		}
 	case "pending_approval":
 		return c.ActionBadgePending
 	case "executing":
@@ -1040,7 +1059,7 @@ func paintActionFeedback(p *ui.Painter, bounds ui.Rect, fb *ActionFeedbackVisual
 	}
 
 	switch fb.Phase {
-	case "thinking":
+	case "thinking", "pre_hover":
 		ringCol := s.Hex(LogoRingMidHex)
 		ringStart := s.Hex(LogoRingStartHex)
 		cursorCol := s.Hex(LogoCursorMidHex)

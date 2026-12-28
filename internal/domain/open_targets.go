@@ -36,6 +36,17 @@ func ValidateOpenURLTarget(raw string) (string, error) {
 			return "", fmt.Errorf("%w: URL must not contain raw quotes or backslashes", ErrInvalidOpenURL)
 		}
 	}
+	if sep := strings.Index(s, "://"); sep >= 0 {
+		authority := s[sep+3:]
+		if cut := strings.IndexAny(authority, "/?#"); cut >= 0 {
+			authority = authority[:cut]
+		}
+		for _, r := range authority {
+			if r == '%' || r > 0x7F {
+				return "", fmt.Errorf("%w: percent-encoded or non-ASCII hostname is forbidden", ErrInvalidOpenURL)
+			}
+		}
+	}
 	u, err := url.Parse(s)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalidOpenURL, err)
@@ -46,6 +57,11 @@ func ValidateOpenURLTarget(raw string) (string, error) {
 	}
 	if u.User != nil {
 		return "", fmt.Errorf("%w: embedded userinfo credentials are forbidden", ErrInvalidOpenURL)
+	}
+	for _, r := range u.Host {
+		if r == '%' || r > 0x7F {
+			return "", fmt.Errorf("%w: percent-encoded or non-ASCII hostname is forbidden", ErrInvalidOpenURL)
+		}
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "" {

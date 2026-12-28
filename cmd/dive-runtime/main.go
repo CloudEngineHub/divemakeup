@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -954,6 +955,8 @@ func runClassicTask(
 					ReasoningEffort:       effReasoningEffort,
 					UserInstructions:      userInstructions,
 					ServiceTier:           target.ServiceTier,
+					LocalLLM:              persistedCfg.LocalLLM,
+					EnableStreamPreHover:  true,
 				})
 				if pErr != nil {
 					return nil, nil, pErr
@@ -1039,6 +1042,9 @@ func runClassicTask(
 		logger.Error("acquire write lease failed", "err", err)
 		return 1
 	}
+	var activeLeaseEpoch atomic.Uint64
+	activeLeaseEpoch.Store(lease.Epoch)
+	var preHoverInFlight atomic.Bool
 
 	if strings.TrimSpace(taskID) == "" {
 		taskID = fmt.Sprintf("task_rt_%d", time.Now().UnixNano())
@@ -1247,6 +1253,26 @@ func runClassicTask(
 		},
 		OnStage: func(stage string, step int, detail string) {
 			emitProgressLine(os.Stderr, &progressMu, stage, step, detail)
+		},
+		OnStreamPreHover: func(kind string, x, y float64, elemID int) {
+			ep := activeLeaseEpoch.Load()
+			if ep == 0 || (x == 0 && y == 0 && elemID > 0) {
+				return
+			}
+			if !preHoverInFlight.CompareAndSwap(false, true) {
+				return
+			}
+			go func() {
+				defer preHoverInFlight.Store(false)
+				preCtx, preCancel := context.WithTimeout(hbCtx, 150*time.Millisecond)
+				defer preCancel()
+				_ = client.Call(preCtx, ipc.MsgActionPreHover, ipc.ActionPreHoverRequest{
+					Epoch:      ep,
+					ActionKind: kind,
+					TargetX:    x,
+					TargetY:    y,
+				}, nil)
+			}()
 		},
 		// Multi-signal PostVerifierEx: rejects self-polluted frames and missing post-action screenshots,
 		// checks window/revision/digest/local-patch/global-frame changes, polls boundedly (<=2 x 180ms)

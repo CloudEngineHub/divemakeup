@@ -63,6 +63,14 @@ func run() int {
 	jsonFlag := fs.Bool("json", false, "Emit machine-readable JSON output for --doctor, --bench, --check-update, --skills-list, or --skills-validate")
 	skillsListFlag := fs.Bool("skills-list", false, "List discovered Desktop Skills (built-in, user, workspace) and exit")
 	skillsValidateFlag := fs.String("skills-validate", "", "Validate a Desktop Skill file or directory against dive_desktop v1 schema and exit")
+	policyListFlag := fs.Bool("policy-list", false, "List unified app and domain access policy rules from config.json and exit")
+	policyAllowAppFlag := fs.String("policy-allow-app", "", "Persist an allow rule for an app in config.json and exit")
+	policyDenyAppFlag := fs.String("policy-deny-app", "", "Persist a deny rule for an app in config.json and exit")
+	policyAllowDomainFlag := fs.String("policy-allow-domain", "", "Persist an allow rule for a domain in config.json and exit")
+	policyDenyDomainFlag := fs.String("policy-deny-domain", "", "Persist a deny rule for a domain in config.json and exit")
+	policyIncludeSubdomainsFlag := fs.Bool("policy-include-subdomains", false, "Apply --policy-allow-domain / --policy-deny-domain to subdomains as well")
+	policyRemoveAppFlag := fs.String("policy-remove-app", "", "Remove an app access policy rule from config.json and exit")
+	policyRemoveDomainFlag := fs.String("policy-remove-domain", "", "Remove a domain access policy rule from config.json and exit")
 	benchFlag := fs.Bool("bench", false, "Run deterministic local latency and precision benchmark and exit")
 	checkUpdateFlag := fs.Bool("check-update", false, "Opt-in read-only GitHub Release check (<=3s, zero telemetry, no auto-download)")
 	evalFlag := fs.Bool("eval", false, "Run deterministic offline evaluation suite via sibling dive binary and exit")
@@ -71,11 +79,22 @@ func run() int {
 	versionFlag := fs.Bool("version", false, "Print Dive Makeup version and exit")
 	reapPGIDFlag := fs.Int("internal-reap-pgid", 0, "Internal parent-death guardian for managed local inference child")
 	restoreCursorsFlag := fs.Bool("restore-system-cursors", false, "Restore Windows system cursors via SPI_SETCURSORS and exit")
+	setKeyFlag := fs.String("set-key", "", "Store an API key for <provider> read strictly from stdin (never argv): printf '%s' \"$API_KEY\" | dive-launcher --set-key <provider>")
 	if err := fs.Parse(filterLaunchArgs(os.Args[1:])); err != nil {
 		if err == flag.ErrHelp {
 			return 0
 		}
 		return 2
+	}
+
+	setKeySpecified := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "set-key" {
+			setKeySpecified = true
+		}
+	})
+	if setKeySpecified {
+		return runSetKeyCLI(*setKeyFlag, fs.NArg(), *configFlag, os.Stdin, os.Stderr, execSiblingDiveSetKey)
 	}
 
 	if handled, code := handleRestoreSystemCursorsArgs(*restoreCursorsFlag, os.Stderr); handled {
@@ -97,6 +116,38 @@ func run() int {
 
 	if validatePath := strings.TrimSpace(*skillsValidateFlag); validatePath != "" {
 		return runSkillsValidateCLI(validatePath, *jsonFlag)
+	}
+
+	policyOpts := policyCLIOptions{
+		List:              *policyListFlag,
+		AllowApp:          *policyAllowAppFlag,
+		DenyApp:           *policyDenyAppFlag,
+		AllowDomain:       *policyAllowDomainFlag,
+		DenyDomain:        *policyDenyDomainFlag,
+		RemoveApp:         *policyRemoveAppFlag,
+		RemoveDomain:      *policyRemoveDomainFlag,
+		IncludeSubdomains: *policyIncludeSubdomainsFlag,
+		AsJSON:            *jsonFlag,
+		ConfigPath:        *configFlag,
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "policy-allow-app":
+			policyOpts.AllowAppSet = true
+		case "policy-deny-app":
+			policyOpts.DenyAppSet = true
+		case "policy-allow-domain":
+			policyOpts.AllowDomainSet = true
+		case "policy-deny-domain":
+			policyOpts.DenyDomainSet = true
+		case "policy-remove-app":
+			policyOpts.RemoveAppSet = true
+		case "policy-remove-domain":
+			policyOpts.RemoveDomainSet = true
+		}
+	})
+	if policyOpts.anySpecified() {
+		return runPolicyCLI(policyOpts, os.Stdout, os.Stderr)
 	}
 
 	if *benchFlag {

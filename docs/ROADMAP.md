@@ -6,9 +6,16 @@
 
 ---
 
-## Current Release — `v0.10.0` (Deep/Shallow Water, Xiaoqian, KV-Cache + Reflector & `Skydive-Arena`)
+## Current Release — `v0.10.1` (Community Fixes, TrustedRouter, 14th Signed Skill & Docs Overhaul)
 
-Full release notes: [docs/releases/v0.10.0.md](releases/v0.10.0.md) · Benchmark report: [docs/SKYDIVE_ARENA_BENCHMARK.md](SKYDIVE_ARENA_BENCHMARK.md)
+Full release notes: [docs/releases/v0.10.1.md](releases/v0.10.1.md) · Previous major release: [v0.10.0](releases/v0.10.0.md) · Benchmark report: [docs/SKYDIVE_ARENA_BENCHMARK.md](SKYDIVE_ARENA_BENCHMARK.md)
+
+- **Cross-Platform Fixes (`#39`–`#44`, `#46`–`#47`)**: Linux `gtk-launch` pipe detach (`#39`), MCP `divemakeup_propose_action` scroll delta alignment (`#40`), macOS Keychain prompt-before-lease ordering (`#41`), Wayland KDE post-approval target settle + 10th MCP tool `divemakeup_action_result` (`#42`), Windows >1920×1080 HiDPI grounding unprojection (`#43`), Russian Cyrillic hotkey token mapping (`#44`), `llama.cpp` vision modality/loopback `/props` & fail-fast `--mmproj` errors (`#46`), and Linux transparent HUD menu bar/outline removal + `libgtk4-layer-shell0` / `gtk4-layer-shell` recommendations (`#47`).
+- **Speed, Safety, Background CUA & Native OCR Skill Replay**: Escaped-JSON secret redaction & double-click takeover guard; `FlexibleToolArguments` & premature `done` rejection; 8-locale 0-token named control clicks; `--doctor` `fix_commands` & `stdin`-only `--set-key`; `llama.cpp` GBNF `grammar`, compact `@verb` protocol + `lead_ms`, and read-only streaming `MsgActionPreHover`; pure-Go two-frame / 2×2 motion velocity extrapolation (`[MOTION_TRACKS]`); macOS `SCContentFilter(desktopIndependentWindow)` & Windows `PrintWindow` single-window capture, Windows `IUIAutomation` background actions, unified cross-agent `AppDomainPolicy` (`--policy-*`), and in-memory native offline OCR (`Vision` / `Windows.Media.Ocr`) semantic replay (`Dry-run / Guide / Auto Replay` strictly for verified `user_local` skills).
+- **TrustedRouter Preset (PR `#48`)**: OpenAI-compatible multi-model preset with OS Keychain storage and `8 MiB` `/v1/models` discovery cap.
+- **14 Official Signed Desktop Skills & Docs Overhaul**: Includes Ed25519-signed read-only `skydive-arena-challenge` (`release_seq: 5`), refreshed website hero, published `Skydive-Arena` benchmark guide, and `web.casa` organization footer.
+
+### `v0.10.0` Highlights (Deep/Shallow Water, Xiaoqian, KV-Cache + Reflector & `Skydive-Arena`)
 
 - **Deep/Shallow Water Redesign & Xiaoqian (小潜) Mascot (`#38`)**: Calm Shallow Water (Light) and Deep Water (Dark) themes meeting WCAG AA contrast, unified Xiaoqian mascot (`0fps` idle rest) across Floating Island, Onboarding, Practice Sheets, App Icon, and tray glyph, plus crisp vector practice sandboxes.
 - **3-Step Onboarding & 4-Card Quick Settings**: Layered sea Onboarding with one clear recommended AI choice, plain-language permission/issue cards, and a compact single-scroll 4-card Quick Settings drawer (inline language dropdown, Response Style selector, DeepSeek · Flash screen-task preset, preserved `custom.api_key` OS Keychain slot).

@@ -1,15 +1,22 @@
 ---
 title: Changelog
-description: Milestone-by-milestone release history for Dive Makeup, from Foundation (v0.5.0) through Deep/Shallow Water & Skydive-Arena (v0.10.0).
+description: Milestone-by-milestone release history for Dive Makeup, from Foundation (v0.5.0) through v0.10.1 cross-platform fixes and TrustedRouter.
 icon: git
 ---
 
 Release binaries and `SHA256SUMS.txt` are published exclusively on [GitHub Releases](https://github.com/web-casa/divemakeup/releases).
 
-## Docs & Registry Update (`2026-12-28`, post-`v0.10.0`)
+## `v0.10.1` (`2026-12-28`)
 
+Focused quality and community fix release shipping eight cross-platform fixes (`#39`–`#44`, `#46`, `#47`), **TrustedRouter** OpenAI-compatible provider support (PR `#48`), the **14th official Ed25519-signed Desktop Skill** (`skydive-arena-challenge`), a refreshed homepage hero, and a full documentation overhaul.
+
+- **Cross-Platform Fixes (`#39`–`#44`, `#46`, `#47`)**: Detached Linux `gtk-launch` stdio pipes (`#39`); aligned and documented MCP `divemakeup_propose_action` scroll delta direction (`#40`); resolved OS Keychain credentials before acquiring write lease/timeout in `dive-runtime` on macOS (`#41`); added cancellable post-approval target re-sampling (up to 5 attempts), 8-locale `"Target changed"` abort reason, and the 10th read-only MCP tool `divemakeup_action_result` (`#42`); unified Windows >1920×1080 HiDPI grounding coordinate space (`#43`); mapped Russian YCUKEN Cyrillic single-key tokens consistently across policy/broker/executors (`#44`); added `llama.cpp` `/v1/models` + loopback-only `/props` vision detection, fail-fast `--mmproj` errors, `<think>` stripping, and cumulative probe timing (`#46`); and removed Linux transparent HUD menu bar/outline with `AutoHideMenuBar`, `inputWin`-scoped `mygo.NewMenu(nil)`, `LinuxTransparentWindowGTKCSS`, and `libgtk4-layer-shell0` / `gtk4-layer-shell` packaging recommendations (`#47`).
+- **Speed, Safety, Background CUA & Native OCR Skill Replay**: Escaped-JSON/`\u0022`/`%22` secret redaction & `!lowerILInjected` double-click takeover guard; `FlexibleToolArguments` & premature `done` rejection; 8-locale 0-token named control click fast-path; `--doctor` 1-line `fix_commands` & `stdin`-only `--set-key`; `llama.cpp` GBNF `grammar`, compact `@verb` protocol + `lead_ms`, and read-only streaming `MsgActionPreHover`; pure-Go motion velocity extrapolation (`[MOTION_TRACKS]`); macOS `SCContentFilter(desktopIndependentWindow)` & Windows `PrintWindow` single-window capture, Windows `IUIAutomation` background execution, and unified cross-agent `AppDomainPolicy` (`--policy-*`); plus in-memory OS-native offline OCR (`Vision` / `Windows.Media.Ocr`) powering `AX → ocr_native → VLM/RelativeROI` and `Dry-run / Guide / Auto Replay` for verified `user_local` skills (all 14 signed catalog skills remain `guide_only`).
+- **TrustedRouter Provider Preset (PR `#48`)**: Native OpenAI-compatible preset (`api.trustedrouter.com/v1`) with OS Keychain Vault storage, 8-locale UI labels, and an `8 MiB` `/v1/models` discovery response limit.
 - **14th Official Signed Desktop Skill (`skydive-arena-challenge`)**: Added an Ed25519-signed read-only coaching pack for the live [Skydive-Arena](/docs/benchmarks/skydive-arena) browser challenge ([open skill](/skills/skydive-arena-challenge)).
-- **New Docs Pages**: Published the full `Skydive-Arena` real-OS benchmark report and this milestone changelog on `dive.makeup`.
+- **Docs & Website Overhaul**: Shipped the split ceramic workbench homepage hero, full `Skydive-Arena` benchmark guide, milestone changelog, and `web.casa` open-source organization footer.
+
+[View on GitHub Releases →](https://github.com/web-casa/divemakeup/releases/tag/v0.10.1)
 
 ---
 

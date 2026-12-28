@@ -24,6 +24,10 @@ var (
 	// ErrUnsupportedPlatform indicates native desktop capture is unavailable on this OS or headless desktop session.
 	ErrUnsupportedPlatform = errors.New("observe: native desktop capture unavailable on this OS or headless desktop session")
 
+	// ErrSingleWindowCaptureUnsupported indicates OS-native single-window capture is unavailable
+	// on this platform so callers should fall back to display capture with masking.
+	ErrSingleWindowCaptureUnsupported = errors.New("observe: single-window capture unsupported on this platform")
+
 	// ErrCaptureTimeout indicates the OS screen capture backend failed to produce a frame before deadline.
 	ErrCaptureTimeout = errors.New("observe: screen capture timed out")
 

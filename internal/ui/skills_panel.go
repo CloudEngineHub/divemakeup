@@ -71,6 +71,7 @@ type SkillRunStatus struct {
 	TotalSteps            int
 	StepTitle             string
 	Instruction           string
+	EffectiveMode         skills.ExecutionMode
 	DowngradedToGuideOnly bool
 	Completed             bool
 	DryRun                bool
@@ -104,6 +105,7 @@ type SkillsPanelState struct {
 	Items         *ui.Signal[*SkillListSnapshot]
 	SelectedName  *ui.Signal[string]
 	ActiveSession *ui.Signal[*SkillRunStatus]
+	RunModes      *ui.Signal[*map[string]skills.ExecutionMode]
 
 	// M1 Zero-Hook Record a Skill workflow signals with hash-bound immutable draft approval.
 	Recording           *ui.Signal[bool]
@@ -130,6 +132,7 @@ type SkillsPanelState struct {
 	StatusTone *ui.Signal[statusTone]
 
 	OnStartSkill         func(skillName string)
+	OnSelectRunMode      func(skillName string, mode skills.ExecutionMode)
 	OnStopSkill          func()
 	OnPrevStep           func()
 	OnNextStep           func()
@@ -158,6 +161,7 @@ func NewSkillsPanelState(langSig *ui.Signal[Language], reg *skills.Registry) *Sk
 		Items:               ui.NewSignal(&SkillListSnapshot{}),
 		SelectedName:        ui.NewSignal(""),
 		ActiveSession:       ui.NewSignal[*SkillRunStatus](nil),
+		RunModes:            ui.NewSignal[*map[string]skills.ExecutionMode](nil),
 		Recording:           ui.NewSignal(false),
 		RecordedSteps:       ui.NewSignal(0),
 		PrivacyGaps:         ui.NewSignal(0),
@@ -554,6 +558,86 @@ func (st *SkillsPanelState) ConfirmAndSaveDraft(skillsRootDir string) (string, e
 	return st.ConfirmAndSaveApprovedDraft(skillsRootDir, false)
 }
 
+// SelectedRunMode returns the effective selected run mode for a skill card.
+// Non-user_local skills (all 14 remote signed catalog, built-in, and workspace untrusted skills)
+// are strictly clamped to guide_only.
+func (st *SkillsPanelState) SelectedRunMode(skillName string, trust skills.TrustTier) skills.ExecutionMode {
+	if trust != skills.TrustUserLocal {
+		return skills.ExecModeGuideOnly
+	}
+	if st == nil || st.RunModes == nil {
+		return skills.ExecModeGuideOnly
+	}
+	if mPtr := st.RunModes.Get(); mPtr != nil {
+		switch (*mPtr)[skillName] {
+		case skills.ExecutionModeDryRun, skills.ExecModeGuideOnly, skills.ExecutionModeAutoReplay:
+			return (*mPtr)[skillName]
+		}
+	}
+	return skills.ExecModeGuideOnly
+}
+
+// SetSelectedRunMode updates the selected run mode for a user_local skill only.
+// Refuses non-user_local skills and blocks auto_replay until local dry-run verification passes.
+func (st *SkillsPanelState) SetSelectedRunMode(skillName string, trust skills.TrustTier, verified bool, mode skills.ExecutionMode) bool {
+	if st == nil || st.RunModes == nil || trust != skills.TrustUserLocal {
+		return false
+	}
+	switch mode {
+	case skills.ExecutionModeDryRun, skills.ExecModeGuideOnly, skills.ExecutionModeAutoReplay:
+	default:
+		return false
+	}
+	if mode == skills.ExecutionModeAutoReplay && !verified {
+		lang := LangEN
+		if st.Lang != nil {
+			lang = st.Lang.Get()
+		}
+		st.StatusTone.Set(toneWarn)
+		st.StatusText.Set(skillsLabel(lang, "mode_auto_replay_requires_dryrun"))
+		return false
+	}
+	var next map[string]skills.ExecutionMode
+	if cur := st.RunModes.Get(); cur != nil {
+		next = make(map[string]skills.ExecutionMode, len(*cur)+1)
+		for k, v := range *cur {
+			next[k] = v
+		}
+	} else {
+		next = make(map[string]skills.ExecutionMode, 1)
+	}
+	next[skillName] = mode
+	st.RunModes.Set(&next)
+	if st.OnSelectRunMode != nil {
+		st.OnSelectRunMode(skillName, mode)
+	}
+	return true
+}
+
+func skillModeBadge(mode skills.ExecutionMode) (string, statusTone) {
+	switch mode {
+	case skills.ExecutionModeDryRun:
+		return "mode_dry_run", toneAccent
+	case skills.ExecutionModeAutoReplay:
+		return "mode_auto_replay", toneWarn
+	case skills.ExecModeAssistedConfirm:
+		return "mode_assisted", toneWarn
+	default:
+		return "mode_guide_only", toneOK
+	}
+}
+
+func skillRunModeHintKey(mode skills.ExecutionMode) string {
+	switch mode {
+	case skills.ExecutionModeDryRun:
+		return "mode_dry_run_hint"
+	case skills.ExecutionModeAutoReplay:
+		return "mode_auto_replay_hint"
+	default:
+		return "mode_guide_hint"
+	}
+}
+
 // SetActiveSession updates the live guided walkthrough banner from a SkillSession snapshot.
 func (st *SkillsPanelState) SetActiveSession(snap *skills.StepSnapshot) {
 	if st == nil {
@@ -584,6 +668,7 @@ func (st *SkillsPanelState) SetActiveSession(snap *skills.StepSnapshot) {
 		TotalSteps:            snap.TotalSteps,
 		StepTitle:             snap.Title,
 		Instruction:           snap.Instruction,
+		EffectiveMode:         snap.EffectiveMode,
 		DowngradedToGuideOnly: snap.DowngradedToGuideOnly,
 		Completed:             snap.Completed,
 		CanGoBack:             snap.CanGoBack,
@@ -761,10 +846,15 @@ func RenderSkillsPanel(st *SkillsPanelState) {
 					}
 				})
 
-				if run.DryRun || run.DowngradedToGuideOnly || run.StandardFallback {
+				if run.DryRun || run.DowngradedToGuideOnly || run.StandardFallback ||
+					run.EffectiveMode == skills.ExecutionModeDryRun || run.EffectiveMode == skills.ExecutionModeAutoReplay {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
 						if run.DryRun {
 							renderStatusPill(func() string { return skillsLabel(lang, "badge_dryrun") }, func() statusTone { return toneAccent })
+						} else if run.EffectiveMode == skills.ExecutionModeDryRun {
+							renderStatusPill(func() string { return skillsLabel(lang, "mode_dry_run") }, func() statusTone { return toneAccent })
+						} else if run.EffectiveMode == skills.ExecutionModeAutoReplay {
+							renderStatusPill(func() string { return skillsLabel(lang, "mode_auto_replay") }, func() statusTone { return toneWarn })
 						}
 						if run.DowngradedToGuideOnly {
 							renderStatusPill(func() string { return skillsLabel(lang, "badge_downgraded") }, func() statusTone { return toneWarn })
@@ -1217,13 +1307,8 @@ func renderRemoteSkillCard(st *SkillsPanelState, lang Language, cat *skills.Veri
 				}
 			})
 
-			modeKey := "mode_guide_only"
-			modeTone := toneOK
-			if e.ExecutionMode == skills.ExecModeAssistedConfirm {
-				modeKey = "mode_assisted"
-				modeTone = toneWarn
-			}
-			renderStatusPill(func() string { return skillsLabel(lang, modeKey) }, func() statusTone { return modeTone })
+			// Remote signed catalog skills strictly remain read-only Guide Only.
+			renderStatusPill(func() string { return skillsLabel(lang, "mode_guide_only") }, func() statusTone { return toneOK })
 
 			if e.RiskCeiling == skills.RiskL0 || e.RiskCeiling == "" {
 				renderStatusPill(func() string { return skillsLabel(lang, "risk_l0_badge") }, func() statusTone { return toneNeutral })
@@ -1236,6 +1321,7 @@ func renderRemoteSkillCard(st *SkillsPanelState, lang Language, cat *skills.Veri
 		})
 
 		ui.Text(desc).Style(styleBodySub)
+		ui.Text(func() string { return skillsLabel(lang, "mode_catalog_readonly_hint") }).Style(styleMutedCaption)
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 			ui.Text(e.Author).Style(styleMutedCaption, s.Grow(1))
@@ -1298,13 +1384,26 @@ func renderSkillCard(st *SkillsPanelState, lang Language, it SkillListItem) {
 				}
 			})
 
-			modeKey := "mode_guide_only"
-			modeTone := toneOK
-			if it.ExecutionMode == skills.ExecModeAssistedConfirm {
-				modeKey = "mode_assisted"
-				modeTone = toneWarn
+			modeFn := func() (string, statusTone) {
+				if it.Trust == skills.TrustUserLocal {
+					sel := st.SelectedRunMode(it.Name, it.Trust)
+					if sel == skills.ExecModeGuideOnly && it.ExecutionMode == skills.ExecModeAssistedConfirm {
+						return skillModeBadge(skills.ExecModeAssistedConfirm)
+					}
+					return skillModeBadge(sel)
+				}
+				if it.Trust == skills.TrustRegistrySigned || it.Trust == skills.TrustBuiltinVerified || it.Trust == skills.TrustWorkspaceUntrusted {
+					return "mode_guide_only", toneOK
+				}
+				return skillModeBadge(it.ExecutionMode)
 			}
-			renderStatusPill(func() string { return skillsLabel(lang, modeKey) }, func() statusTone { return modeTone })
+			renderStatusPill(func() string {
+				key, _ := modeFn()
+				return skillsLabel(lang, key)
+			}, func() statusTone {
+				_, tone := modeFn()
+				return tone
+			})
 
 			if it.StandardFallback {
 				renderStatusPill(func() string { return skillsLabel(lang, "badge_standard_fallback") }, func() statusTone { return toneNeutral })
@@ -1320,6 +1419,47 @@ func renderSkillCard(st *SkillsPanelState, lang Language, it SkillListItem) {
 		})
 
 		ui.Text(desc).Style(styleBodySub)
+
+		// 3-mode selector strictly for user_local recorded skills (hidden on remote catalog / built-in / workspace skills).
+		ui.Show(func() bool { return it.Trust == skills.TrustUserLocal }, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+					ui.Text(func() string { return skillsLabel(lang, "run_mode_selector_label") }).Style(styleMutedCaption, s.NoShrink(true))
+					modeOpts := []struct {
+						mode skills.ExecutionMode
+						key  string
+					}{
+						{skills.ExecutionModeDryRun, "mode_dry_run"},
+						{skills.ExecModeGuideOnly, "mode_guide_only"},
+						{skills.ExecutionModeAutoReplay, "mode_auto_replay"},
+					}
+					for _, opt := range modeOpts {
+						optMode := opt.mode
+						optKey := opt.key
+						ui.Dynamic(func() {
+							active := st.SelectedRunMode(it.Name, it.Trust) == optMode
+							lbl := skillsLabel(lang, optKey)
+							btnSt := styleGhostPillBtn
+							txtCol := tokInkSecondary
+							if active {
+								btnSt = stylePrimaryPillBtn
+								txtCol = tokOnPrimary
+							} else if optMode == skills.ExecutionModeAutoReplay && !it.Verified {
+								txtCol = tokInkMuted
+							}
+							ui.Row().Style(btnSt, s.NoShrink(true)).Label(lbl).OnClick(func() {
+								st.SetSelectedRunMode(it.Name, it.Trust, it.Verified, optMode)
+							}).Children(func() {
+								ui.Text(lbl).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(txtCol), s.NoWrap(true))
+							})
+						})
+					}
+				})
+				ui.Text(func() string {
+					return skillsLabel(lang, skillRunModeHintKey(st.SelectedRunMode(it.Name, it.Trust)))
+				}).Style(styleMutedCaption)
+			})
+		})
 
 		if it.HasScriptsDir {
 			renderStatusPill(func() string { return skillsLabel(lang, "badge_scripts_warn") }, func() statusTone { return toneDanger })
@@ -1341,17 +1481,28 @@ func renderSkillCard(st *SkillsPanelState, lang Language, it SkillListItem) {
 					ui.Text(dryLbl).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.NoWrap(true))
 				})
 			}
-			startLbl := skillsLabel(lang, "start_guide_btn")
-			ui.Row().Style(stylePrimaryPillBtn, s.NoShrink(true)).Label(startLbl).OnClick(func() {
-				st.SelectedName.Set(it.Name)
-				if st.OnStartSkill == nil {
-					st.StatusTone.Set(toneWarn)
-					st.StatusText.Set(skillsLabel(lang, "err_skill_unavailable"))
-					return
+			ui.Dynamic(func() {
+				startKey := "start_guide_btn"
+				if it.Trust == skills.TrustUserLocal {
+					switch st.SelectedRunMode(it.Name, it.Trust) {
+					case skills.ExecutionModeDryRun:
+						startKey = "draft_dryrun_btn"
+					case skills.ExecutionModeAutoReplay:
+						startKey = "start_auto_replay_btn"
+					}
 				}
-				st.OnStartSkill(it.Name)
-			}).Children(func() {
-				ui.Text(startLbl).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
+				startLbl := skillsLabel(lang, startKey)
+				ui.Row().Style(stylePrimaryPillBtn, s.NoShrink(true)).Label(startLbl).OnClick(func() {
+					st.SelectedName.Set(it.Name)
+					if st.OnStartSkill == nil {
+						st.StatusTone.Set(toneWarn)
+						st.StatusText.Set(skillsLabel(lang, "err_skill_unavailable"))
+						return
+					}
+					st.OnStartSkill(it.Name)
+				}).Children(func() {
+					ui.Text(startLbl).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
+				})
 			})
 		})
 	})

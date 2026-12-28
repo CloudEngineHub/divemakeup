@@ -55,6 +55,9 @@ const (
 	sameActionAdvisoryText        = "Reflection [Level 2/3]: Exact previous action produced zero screen change; DO NOT repeat the same click/scroll/key — try inspect_roi (2x zoom), wait (for loading/animation), a keyboard shortcut, scrolling, switching window focus, open_url/open_app, or ask clarify_question"
 	oscillationReflectionHint     = "Reflection [Oscillation Detected]: Recent actions repeated in an A-A-A or A-B-A-B loop without completing the goal. DO NOT repeat the same coordinates or toggle between the same two actions; try inspect_roi (2x zoom), wait (for loading/animation), a keyboard shortcut, scrolling, or switching window focus."
 	somPlannerJPEGQuality         = 88
+	maxTwoFrameMotionDT           = 5 * time.Second
+	motionLeadCaptureRadiusPx     = 72.0
+	motionLeadMinConfidence       = 0.35
 )
 
 var (
@@ -276,6 +279,7 @@ type Config struct {
 	WaitApproval           func(ctx context.Context, actionID string, expectedEpoch uint64) (domain.ActionResult, error)
 	OnProgress             func(stage string, step int, detail string)
 	OnStage                func(stage string, step int, detail string)
+	OnStreamPreHover       func(kind string, x, y float64, elemID int)
 }
 
 // RunResult summarizes a completed or safely paused Classic Engine run.
@@ -622,8 +626,14 @@ func (e *Engine) runInternal(
 	var hasHeldInput bool
 	var lastLandingPt *domain.Point
 	var lastLandingWinID string
-	var nextWaitMotionJPEG []byte
+	var nextWaitMotionMeta waitMotionMeta
 	var pendingHistExtraImg []byte
+	var prevMotionImg image.Image
+	var prevMotionCapturedAt time.Time
+	var prevMotionMono time.Time
+	var prevMotionWindowID string
+	var prevMotionDisplayRev uint64
+	var prevMotionDispSig string
 
 	if resumeState != nil {
 		doneRejections = resumeState.doneRejections
@@ -756,6 +766,9 @@ func (e *Engine) runInternal(
 			handleTargetSwitch(meta.Target)
 		}
 	}
+	lastSideEffectFailed := false
+	lastSideEffectErrSummary := ""
+	sideEffectDoneRejections := 0
 	syncGoalUpdateSnapshot := func(snapPrompt string, snapGoalVer int) (changed bool, curPrompt string, curGoalVer int) {
 		curPrompt = snapPrompt
 		if curPrompt == "" {
@@ -769,6 +782,9 @@ func (e *Engine) runInternal(
 				syncMetrics()
 			}
 			doneRejections = 0
+			lastSideEffectFailed = false
+			lastSideEffectErrSummary = ""
+			sideEffectDoneRejections = 0
 			lastSeenGoalVer = curGoalVer
 			lastPromptSeen = curPrompt
 		}
@@ -861,6 +877,10 @@ func (e *Engine) runInternal(
 			}
 			startSeq = nextSeq
 			stepCeiling = e.cfg.MaxSteps + res.StepsRun
+			if isSideEffectActionKind(microAct.Kind) {
+				lastSideEffectFailed = true
+				lastSideEffectErrSummary = sanitizeSideEffectErrSummary(fmt.Sprintf("%s %q not found", microAct.Kind, microAct.Text))
+			}
 			advisoryHint = fmt.Sprintf(
 				"Local desktop application %q is not installed on this computer; fulfill the user's goal via open_url (if %q is a website or web service) or another appropriate desktop action instead of open_app.",
 				microAct.Text,
@@ -869,6 +889,10 @@ func (e *Engine) runInternal(
 		} else if hoverTarget, hoverHint, ok := MatchHoverTargetCommand(prompt); ok && (e.cfg.AXSnapshotFn != nil || e.cfg.AXElementsFn != nil) {
 			if hoverRes, handled, hoverErr := e.tryRunAXHoverFastPath(ctx, taskID, prompt, startEpoch, startSeq, hoverTarget, hoverHint, &res, &nextSeq, buildCheckpoint, commitOpenedBrowser); handled {
 				return hoverRes, hoverErr
+			}
+		} else if clickTarget, clickKind, ok := MatchNamedControlClickCommand(prompt); ok && (e.cfg.AXSnapshotFn != nil || e.cfg.AXElementsFn != nil) {
+			if clickRes, handled, clickErr := e.tryRunAXNamedClickFastPath(ctx, taskID, prompt, startEpoch, startSeq, clickTarget, clickKind, &res, &nextSeq, buildCheckpoint, commitOpenedBrowser); handled {
+				return clickRes, clickErr
 			}
 		}
 	}
@@ -1308,8 +1332,9 @@ func (e *Engine) runInternal(
 			before.ObservationID = fmt.Sprintf("%s-obs-%03d", taskID, seq)
 		}
 		frameCapturedMS := max(time.Since(taskStartMono).Milliseconds(), 0)
-		activeWaitMotionJPEG := nextWaitMotionJPEG
-		nextWaitMotionJPEG = nil
+		activeWaitMotionMeta := nextWaitMotionMeta
+		activeWaitMotionJPEG := activeWaitMotionMeta.jpeg
+		nextWaitMotionMeta = waitMotionMeta{}
 		pendingHistExtraImg = nil
 		if len(before.EncodedJPEG) > 0 {
 			curObsDigest := computeInteriorPerceptualDigest(before.EncodedJPEG)
@@ -1458,6 +1483,73 @@ func (e *Engine) runInternal(
 		isSensObs := IsSensitiveObservation(before)
 		if !isSensObs && !before.SelfPolluted && len(before.EncodedJPEG) > 0 {
 			recordRecallFrame(seq, before.EncodedJPEG)
+		}
+		var currMotionW, currMotionH int
+		var activeTracks []decision.MotionTrack
+		curDispSig := displayTopologySignature(before)
+		nowMono := time.Now()
+		if isSensObs || before.SelfPolluted || len(before.EncodedJPEG) == 0 {
+			prevMotionImg = nil
+			prevMotionCapturedAt = time.Time{}
+			prevMotionMono = time.Time{}
+			prevMotionWindowID = ""
+			prevMotionDisplayRev = 0
+			prevMotionDispSig = ""
+			activeWaitMotionMeta = waitMotionMeta{}
+		} else {
+			sameMotionCtx := prevMotionImg != nil &&
+				prevMotionWindowID == before.ActiveWindow.WindowID &&
+				prevMotionDisplayRev == before.DisplayRevision &&
+				prevMotionDispSig == curDispSig
+			if !sameMotionCtx {
+				prevMotionImg = nil
+				prevMotionCapturedAt = time.Time{}
+				prevMotionMono = time.Time{}
+			}
+			sameWaitCtx := len(activeWaitMotionMeta.jpeg) > 0 &&
+				activeWaitMotionMeta.winID == before.ActiveWindow.WindowID &&
+				activeWaitMotionMeta.dispRev == before.DisplayRevision &&
+				activeWaitMotionMeta.dispSig == curDispSig
+			if currImg, w, h, ok := decodeSafeMotionJPEG(before.EncodedJPEG); ok {
+				currMotionW = w
+				currMotionH = h
+				if sameWaitCtx && activeWaitMotionMeta.span > 0 && activeWaitMotionMeta.fullW > 0 && activeWaitMotionMeta.fullH > 0 {
+					if sheetImg, _, _, sheetOK := decodeSafeMotionJPEG(activeWaitMotionMeta.jpeg); sheetOK {
+						activeTracks = decision.TrackMotionContactSheet2x2(
+							sheetImg,
+							activeWaitMotionMeta.span,
+							activeWaitMotionMeta.fullW,
+							activeWaitMotionMeta.fullH,
+						)
+					}
+				} else if sameMotionCtx && prevMotionImg != nil && prevMotionImg.Bounds().Dx() == w && prevMotionImg.Bounds().Dy() == h {
+					var dt time.Duration
+					if !prevMotionCapturedAt.IsZero() && !before.CapturedAt.IsZero() {
+						dt = before.CapturedAt.Sub(prevMotionCapturedAt)
+					} else if !prevMotionMono.IsZero() {
+						dt = nowMono.Sub(prevMotionMono)
+					}
+					if dt > 0 && dt <= maxTwoFrameMotionDT {
+						activeTracks = decision.TrackMotionBetweenFrames(prevMotionImg, currImg, dt, decision.DefaultMotionTrackOptions())
+					}
+				}
+				prevMotionImg = currImg
+				prevMotionCapturedAt = before.CapturedAt
+				prevMotionMono = nowMono
+				prevMotionWindowID = before.ActiveWindow.WindowID
+				prevMotionDisplayRev = before.DisplayRevision
+				prevMotionDispSig = curDispSig
+			} else {
+				prevMotionImg = nil
+				prevMotionCapturedAt = time.Time{}
+				prevMotionMono = time.Time{}
+				prevMotionWindowID = ""
+				prevMotionDisplayRev = 0
+				prevMotionDispSig = ""
+			}
+		}
+		if len(activeTracks) > 0 {
+			stepAdvisory = appendMotionTracksAdvisory(stepAdvisory, decision.FormatMotionTracksForPrompt(activeTracks))
 		}
 		var activeRecall *recallFrameRecord
 		if pendingRecall != nil {
@@ -1734,6 +1826,44 @@ func (e *Engine) runInternal(
 			// Surface working memory across single-turn mode, post-compaction turns, and cross-provider fallbacks
 			// (without mutating prior committed turns in prefix_cache mode).
 			reqWorkingMem := latestWorkingMemory
+			var onStreamPreHover func(kind string, x, y float64, elemID int)
+			if e.cfg.OnStreamPreHover != nil && planAttempt == 0 && !isSensObs {
+				axCopy := topAX
+				preHoverObs := reqObs
+				preHoverTransform := reqInspectTransform
+				cb := e.cfg.OnStreamPreHover
+				onStreamPreHover = func(kind string, x, y float64, elemID int) {
+					if elemID > 0 && elemID <= len(axCopy) {
+						c := axCopy[elemID-1].Center()
+						if !c.Valid() {
+							return
+						}
+						x, y = c.X, c.Y
+					} else if elemID == 0 {
+						tmp := domain.Action{
+							Kind:        domain.ActionMove,
+							TargetPoint: domain.Point{X: x, Y: y},
+						}
+						if !tmp.TargetPoint.Valid() {
+							return
+						}
+						if preHoverTransform != nil {
+							if err := mapActionCropToFull(&tmp, *preHoverTransform); err != nil || !tmp.TargetPoint.Valid() {
+								return
+							}
+						}
+						if len(preHoverObs.Layout.Tiles) > 0 {
+							if err := mapActionFrameToDesktopForOS(&tmp, preHoverObs, runtime.GOOS); err != nil || !tmp.TargetPoint.Valid() {
+								return
+							}
+						}
+						x, y = tmp.TargetPoint.X, tmp.TargetPoint.Y
+					} else {
+						return
+					}
+					cb(kind, x, y, elemID)
+				}
+			}
 			planReq := PlanRequest{
 				TaskID:           taskID,
 				Prompt:           curPrompt,
@@ -1758,6 +1888,7 @@ func (e *Engine) runInternal(
 				AdvisoryHint:     repairHint,
 				SkillGuidance:    reqSkillGuidance,
 				OmitScreenshot:   omitScreenshot,
+				OnStreamPreHover: onStreamPreHover,
 			}
 			tInf := time.Now()
 			var pErr error
@@ -1992,6 +2123,40 @@ func (e *Engine) runInternal(
 			}
 			consecutiveRefusals = 0
 			if plan.Done {
+				if len(plan.Actions) == 0 && plan.Action == nil && lastSideEffectFailed {
+					errSummary := sanitizeSideEffectErrSummary(lastSideEffectErrSummary)
+					if errSummary == "" {
+						errSummary = "unknown error"
+					}
+					if sideEffectDoneRejections < maxReflectDoneRejections {
+						sideEffectDoneRejections++
+						doneRejections++
+						adv := fmt.Sprintf("Previous side-effect action failed and was not completed (%s); verify and retry an alternative action or ask a clarify_question instead of declaring done.", errSummary)
+						if usePrefix && !turnCommitted {
+							commitTurnPair(seq, curGoalVer, turnReqUserText, turnHistImg, isSensObs, turnUsedZoomCrop, turnCallTarget, plan, turnCallMeta, firstNonEmpty(plan.Summary, "premature done rejected after failed side-effect"), "rejected", false)
+							turnCommitted = true
+						}
+						advisoryHint = appendAdvisoryIfMissing(advisoryHint, adv)
+						seq++
+						nextSeq = seq
+						if extraDoneLoopMargin < maxReflectDoneRejections {
+							extraDoneLoopMargin++
+							maxLoopTurns++
+							if res.StepsRun >= stepCeiling {
+								stepCeiling++
+							}
+						}
+						planDiscardedForSteer = true
+						break
+					}
+					cq := fmt.Sprintf("Previous side-effect action failed and was not completed (%s)", errSummary)
+					res.Status = RunPausedClarification
+					res.ClarifyQuestion = cq
+					res.Summary = sanitizePlannerText(plan.Summary)
+					res.Detail = cq
+					res.Checkpoint = buildCheckpoint(false, true)
+					return res, nil
+				}
 				if usePrefix && reflectMode != config.PlannerReflectOff {
 					doneReflectObs := before
 					if !baseBudgetOmit && len(inspectJPEG) == 0 && len(plannerObs.EncodedJPEG) > 0 {
@@ -2484,14 +2649,14 @@ func (e *Engine) runInternal(
 				}
 				e.emitProgress("planning", seq, waitSum)
 				if !batchHasNonWait && len(batchActions) == 1 && waitMS >= 400 && e.cfg.Observer != nil && imageAllowed && !isSensObs {
-					strip, sErr := e.sleepAndCaptureWaitMotionStrip(ctx, startEpoch, time.Duration(waitMS)*time.Millisecond, before)
+					wm, sErr := e.sleepAndCaptureWaitMotionStripWithMeta(ctx, startEpoch, time.Duration(waitMS)*time.Millisecond, before)
 					if sErr != nil {
 						res.Status = RunStoppedEpoch
 						res.Detail = sErr.Error()
 						res.Checkpoint = buildCheckpoint(false, true)
 						return res, sErr
 					}
-					nextWaitMotionJPEG = strip
+					nextWaitMotionMeta = wm
 				} else if err := sleepCtx(ctx, time.Duration(waitMS)*time.Millisecond); err != nil {
 					res.Status = RunStoppedEpoch
 					res.Detail = err.Error()
@@ -2604,6 +2769,13 @@ func (e *Engine) runInternal(
 				if stopBatch {
 					pendingVerifiedBefore = nil
 					break
+				}
+			}
+			if bi == 0 && act.LeadMS > 0 {
+				if batchElemIDs[bi] > 0 {
+					act.LeadMS = 0
+				} else if len(activeTracks) > 0 && !isSensObs && !before.SelfPolluted {
+					applyMotionLeadToAction(&act, activeTracks, before, currMotionW, currMotionH, runtime.GOOS)
 				}
 			}
 			// Toggle / Checkbox Idempotency (P1-8): skip clicking an already-satisfied toggle/checkbox
@@ -2806,6 +2978,11 @@ func (e *Engine) runInternal(
 						return res, fErr
 					}
 					consecutiveDriftRetries++
+					if isSideEffectActionKind(act.Kind) {
+						lastSideEffectFailed = true
+						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(propErr.Error())
+						sideEffectDoneRejections = 0
+					}
 					batchTurnOutcome = "rejected"
 					batchTurnVerified = false
 					batchHadRejectedOrFailed = true
@@ -2946,6 +3123,11 @@ func (e *Engine) runInternal(
 					return res, fErr
 				}
 				consecutiveDriftRetries = 0
+				if act.Kind != domain.ActionWait {
+					lastSideEffectFailed = false
+					lastSideEffectErrSummary = ""
+					sideEffectDoneRejections = 0
+				}
 				if isVerifiedOSMutatingStep(act.Kind, "verified", true) {
 					metrics.VerifiedMutatingSteps++
 				}
@@ -3139,6 +3321,11 @@ func (e *Engine) runInternal(
 						softUnchangedAntiRepeatActive = true
 						lastStepWasVerifiedProgress = false
 						lastActionUnconfirmedHighRisk = false
+						if isSideEffectActionKind(act.Kind) {
+							lastSideEffectFailed = true
+							lastSideEffectErrSummary = sanitizeSideEffectErrSummary(firstNonEmpty(detail, "no visible UI change"))
+							sideEffectDoneRejections = 0
+						}
 						consecutiveWaits = 0
 						pendingWaitBaseline = nil
 						batchHasNonWait = true
@@ -3202,6 +3389,11 @@ func (e *Engine) runInternal(
 					softUnchangedAntiRepeatActive = true
 					lastStepWasVerifiedProgress = false
 					lastActionUnconfirmedHighRisk = false
+					if isSideEffectActionKind(act.Kind) {
+						lastSideEffectFailed = true
+						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(firstNonEmpty(detail, "no confirmed directional change"))
+						sideEffectDoneRejections = 0
+					}
 					consecutiveWaits = 0
 					pendingWaitBaseline = nil
 					batchHasNonWait = true
@@ -3250,6 +3442,11 @@ func (e *Engine) runInternal(
 					return res, nil
 				}
 				consecutiveDriftRetries = 0
+				if act.Kind != domain.ActionWait {
+					lastSideEffectFailed = false
+					lastSideEffectErrSummary = ""
+					sideEffectDoneRejections = 0
+				}
 				if isVerifiedOSMutatingStep(act.Kind, "submitted", ok) {
 					metrics.VerifiedMutatingSteps++
 				}
@@ -3609,6 +3806,127 @@ func (e *Engine) tryRunAXHoverFastPath(
 	}
 	hoverRes, _, hoverErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq, moveAct, summary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
 	return hoverRes, true, hoverErr
+}
+
+func isSideEffectActionKind(kind domain.ActionKind) bool {
+	switch kind {
+	case domain.ActionClick,
+		domain.ActionDoubleClick,
+		domain.ActionRightClick,
+		domain.ActionDrag,
+		domain.ActionScroll,
+		domain.ActionText,
+		domain.ActionPress,
+		domain.ActionHotkey,
+		domain.ActionOpenApp,
+		domain.ActionOpenURL,
+		domain.ActionFocusWindow:
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeSideEffectErrSummary(raw string) string {
+	clean := strings.ToValidUTF8(strings.TrimSpace(raw), "")
+	clean = milestoneURLRe.ReplaceAllStringFunc(clean, sanitizeMilestoneURL)
+	clean = telemetry.RedactString(clean)
+	clean = sanitizePlannerText(clean)
+	return truncateRunesEllipsis(clean, 200)
+}
+
+func isPasswordLikeAXElement(el grounding.Element) bool {
+	if el.Sensitive {
+		return true
+	}
+	r := strings.ToLower(strings.TrimSpace(el.Role))
+	return strings.Contains(r, "password") || strings.Contains(r, "securetext") || strings.Contains(r, "secure")
+}
+
+func (e *Engine) tryRunAXNamedClickFastPath(
+	ctx context.Context,
+	taskID string,
+	prompt string,
+	startEpoch uint64,
+	seq int,
+	targetLabel string,
+	clickKind domain.ActionKind,
+	res *RunResult,
+	nextSeq *int,
+	buildCheckpoint func(ambiguous bool, safe bool) CheckpointState,
+	commitOpenedBrowser func(act domain.Action, explicitBrowser string),
+) (RunResult, bool, error) {
+	if err := ctx.Err(); err != nil || !e.epochValid(startEpoch) {
+		return RunResult{}, false, nil
+	}
+	obs, err := e.captureSafeObservation(ctx, startEpoch)
+	if err != nil || obs.SelfPolluted || obs.ActiveWindow.PID <= 0 || IsSensitiveObservation(obs) {
+		return RunResult{}, false, nil
+	}
+	var axEls []grounding.Element
+	var axTruncated bool
+	if e.cfg.AXSnapshotFn != nil {
+		axEls, axTruncated = e.cfg.AXSnapshotFn(ctx, obs.ActiveWindow.PID)
+	} else if e.cfg.AXElementsFn != nil {
+		axEls = e.cfg.AXElementsFn(ctx, obs.ActiveWindow.PID)
+	}
+	if axTruncated || len(axEls) == 0 {
+		return RunResult{}, false, nil
+	}
+
+	wantLabel := strings.ToLower(stripSurroundingQuotesBrackets(targetLabel))
+	if wantLabel == "" {
+		return RunResult{}, false, nil
+	}
+	visibleBounds := visibleAXFilterBounds(obs)
+
+	var match *grounding.Element
+	for i := range axEls {
+		el := &axEls[i]
+		if !el.Enabled || isPasswordLikeAXElement(*el) || !isInteractiveAXRole(el.Role) {
+			continue
+		}
+		if !el.Bounds.Valid() {
+			continue
+		}
+		if visibleBounds.Valid() && !rectsIntersect(el.Bounds, visibleBounds) {
+			continue
+		}
+		center := el.Center()
+		if !center.Valid() {
+			continue
+		}
+		candLabel := strings.ToLower(stripSurroundingQuotesBrackets(el.Name))
+		if candLabel != wantLabel {
+			continue
+		}
+		if match != nil {
+			// Ambiguous (>=2 matches): fall through to VLM planner.
+			return RunResult{}, false, nil
+		}
+		match = el
+	}
+	if match == nil {
+		return RunResult{}, false, nil
+	}
+
+	cleanName := sanitizePlannerText(stripSurroundingQuotesBrackets(match.Name))
+	if cleanName == "" {
+		cleanName = sanitizePlannerText(targetLabel)
+	}
+	summary := "Click " + cleanName
+	if clickKind == domain.ActionDoubleClick {
+		summary = "Double-click " + cleanName
+	}
+	clickAct := domain.Action{
+		Kind:           clickKind,
+		TargetWindowID: obs.ActiveWindow.WindowID,
+		TargetPoint:    match.Center(),
+		Summary:        summary,
+		BaseRisk:       domain.RiskL1LowImpact,
+	}
+	clickRes, _, clickErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq, clickAct, summary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
+	return clickRes, true, clickErr
 }
 
 func (e *Engine) runMicroCommandFastPath(
@@ -5138,19 +5456,217 @@ func computeClassicObservedTargetGrid(act domain.Action, obs domain.ObservationS
 	return privacy.ComputeObservedTargetGrid(img, displayID, obs.ActiveWindow, targetPx, 48)
 }
 
-func (e *Engine) sleepAndCaptureWaitMotionStrip(ctx context.Context, epoch uint64, dur time.Duration, initial domain.ObservationSnapshot) ([]byte, error) {
+type waitMotionMeta struct {
+	jpeg    []byte
+	span    time.Duration
+	fullW   int
+	fullH   int
+	winID   string
+	dispRev uint64
+	dispSig string
+}
+
+func decodeSafeMotionJPEG(raw []byte) (image.Image, int, int, bool) {
+	if len(raw) == 0 {
+		return nil, 0, 0, false
+	}
+	cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(raw))
+	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 32_000_000 {
+		return nil, 0, 0, false
+	}
+	img, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil || img == nil {
+		return nil, 0, 0, false
+	}
+	return img, cfg.Width, cfg.Height, true
+}
+
+func displayTopologySignature(obs domain.ObservationSnapshot) string {
+	if len(obs.Layout.Tiles) == 0 && !obs.Layout.EncodedSize.Valid() {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "enc=%.0fx%.0f;", obs.Layout.EncodedSize.Width, obs.Layout.EncodedSize.Height)
+	for _, t := range obs.Layout.Tiles {
+		fmt.Fprintf(&b, "%s|p=%.0f,%.0f,%.0f,%.0f|l=%.0f,%.0f,%.0f,%.0f|r=%.0f,%.0f,%.0f,%.0f|rot=%d;",
+			t.DisplayID,
+			t.PhysicalBounds.X, t.PhysicalBounds.Y, t.PhysicalBounds.Width, t.PhysicalBounds.Height,
+			t.LogicalBounds.X, t.LogicalBounds.Y, t.LogicalBounds.Width, t.LogicalBounds.Height,
+			t.TileRect.X, t.TileRect.Y, t.TileRect.Width, t.TileRect.Height,
+			t.RotationDegrees,
+		)
+	}
+	return b.String()
+}
+
+func appendMotionTracksAdvisory(cur, formatted string) string {
+	if formatted == "" || strings.Contains(cur, "[MOTION_TRACKS]") {
+		return cur
+	}
+	if cur == "" {
+		return formatted
+	}
+	return cur + "\n" + formatted
+}
+
+func applyMotionLeadToAction(act *domain.Action, tracks []decision.MotionTrack, obs domain.ObservationSnapshot, frameW, frameH int, goos string) bool {
+	if act == nil || act.LeadMS <= 0 || len(tracks) == 0 || !act.TargetPoint.Valid() {
+		return false
+	}
+	switch act.Kind {
+	case domain.ActionClick, domain.ActionDoubleClick, domain.ActionRightClick, domain.ActionMove:
+	default:
+		return false
+	}
+
+	targetFrame := act.TargetPoint
+	if len(obs.Layout.Tiles) > 0 {
+		fw, fh := frameW, frameH
+		if fw <= 0 && tracks[0].FrameWidth > 0 {
+			fw = tracks[0].FrameWidth
+		}
+		if fh <= 0 && tracks[0].FrameHeight > 0 {
+			fh = tracks[0].FrameHeight
+		}
+		mapped, ok := projectDesktopPointToFrameFloatForOS(act.TargetPoint, obs, fw, fh, goos)
+		if !ok || !mapped.Valid() {
+			return false
+		}
+		targetFrame = mapped
+	}
+
+	bestIdx := -1
+	bestDist := math.Inf(1)
+	for i, tr := range tracks {
+		if tr.Confidence < motionLeadMinConfidence || !tr.Position.Valid() {
+			continue
+		}
+		if math.IsNaN(tr.VX) || math.IsInf(tr.VX, 0) || math.IsNaN(tr.VY) || math.IsInf(tr.VY, 0) {
+			continue
+		}
+		dist := math.Hypot(tr.Position.X-targetFrame.X, tr.Position.Y-targetFrame.Y)
+		if dist > motionLeadCaptureRadiusPx {
+			continue
+		}
+		if bestIdx < 0 ||
+			dist < bestDist-1e-6 ||
+			(math.Abs(dist-bestDist) <= 1e-6 && (tr.Confidence > tracks[bestIdx].Confidence || (tr.Confidence == tracks[bestIdx].Confidence && tr.ID < tracks[bestIdx].ID))) {
+			bestIdx = i
+			bestDist = dist
+		}
+	}
+	if bestIdx < 0 {
+		return false
+	}
+
+	leadMS := min(act.LeadMS, domain.MaxActionLeadMS)
+	best := tracks[bestIdx]
+	predCenter := best.PredictAt(time.Duration(leadMS) * time.Millisecond)
+	if !predCenter.Valid() {
+		return false
+	}
+	fwClamp, fhClamp := frameW, frameH
+	if fwClamp <= 0 {
+		fwClamp = best.FrameWidth
+	}
+	if fhClamp <= 0 {
+		fhClamp = best.FrameHeight
+	}
+	dx := predCenter.X - best.Position.X
+	dy := predCenter.Y - best.Position.Y
+	predFrame := domain.Point{
+		X: targetFrame.X + dx,
+		Y: targetFrame.Y + dy,
+	}
+	if fwClamp > 1 {
+		predFrame.X = clampCoord(predFrame.X, 0, float64(fwClamp-1))
+	} else if fwClamp == 1 {
+		predFrame.X = 0
+	}
+	if fhClamp > 1 {
+		predFrame.Y = clampCoord(predFrame.Y, 0, float64(fhClamp-1))
+	} else if fhClamp == 1 {
+		predFrame.Y = 0
+	}
+	if !predFrame.Valid() {
+		return false
+	}
+
+	predDesktop := predFrame
+	var dispID string
+	if len(obs.Layout.Tiles) > 0 {
+		fw, fh := frameW, frameH
+		if fw <= 0 {
+			fw = best.FrameWidth
+		}
+		if fh <= 0 {
+			fh = best.FrameHeight
+		}
+		if obs.Layout.EncodedSize.Valid() && fw > 0 && fh > 0 {
+			encPt := domain.Point{
+				X: predFrame.X * (obs.Layout.EncodedSize.Width / float64(fw)),
+				Y: predFrame.Y * (obs.Layout.EncodedSize.Height / float64(fh)),
+			}
+			mapped, dID, err := mapFramePointToDesktopForOS(encPt, obs, goos)
+			if err != nil || !mapped.Valid() {
+				return false
+			}
+			predDesktop = mapped
+			dispID = dID
+		} else if len(obs.Layout.Tiles) == 1 && fw > 0 && fh > 0 {
+			dispBounds := tileDesktopBoundsForOS(obs.Layout.Tiles[0], goos)
+			if !dispBounds.Valid() {
+				return false
+			}
+			dx := dispBounds.X + (predFrame.X/float64(fw))*dispBounds.Width
+			dy := dispBounds.Y + (predFrame.Y/float64(fh))*dispBounds.Height
+			if dispBounds.Width > 1 {
+				dx = clampCoord(dx, dispBounds.X, dispBounds.X+dispBounds.Width-1)
+			}
+			if dispBounds.Height > 1 {
+				dy = clampCoord(dy, dispBounds.Y, dispBounds.Y+dispBounds.Height-1)
+			}
+			predDesktop = domain.Point{X: dx, Y: dy}
+			dispID = obs.Layout.Tiles[0].DisplayID
+		} else {
+			return false
+		}
+	}
+	if !predDesktop.Valid() {
+		return false
+	}
+	act.TargetPoint = predDesktop
+	if act.DisplayID == "" && dispID != "" {
+		act.DisplayID = dispID
+	}
+	act.LeadMS = 0
+	return true
+}
+
+func (e *Engine) sleepAndCaptureWaitMotionStripWithMeta(ctx context.Context, epoch uint64, dur time.Duration, initial domain.ObservationSnapshot) (waitMotionMeta, error) {
 	if dur < 400*time.Millisecond || e.cfg.Observer == nil {
-		return nil, sleepCtx(ctx, dur)
+		return waitMotionMeta{}, sleepCtx(ctx, dur)
 	}
 	type motionSample struct {
 		jpeg   []byte
 		digest screenPerceptualDigest
+		at     time.Time
+		w      int
+		h      int
 	}
+	start := time.Now()
 	var collected []motionSample
 	if !IsSensitiveObservation(initial) && !initial.SelfPolluted && len(initial.EncodedJPEG) > 0 {
+		w, h := 0, 0
+		if cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(initial.EncodedJPEG)); cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+			w, h = cfg.Width, cfg.Height
+		}
 		collected = append(collected, motionSample{
 			jpeg:   initial.EncodedJPEG,
 			digest: computeInteriorPerceptualDigest(initial.EncodedJPEG),
+			at:     start,
+			w:      w,
+			h:      h,
 		})
 	}
 	samples := 4
@@ -5162,7 +5678,6 @@ func (e *Engine) sleepAndCaptureWaitMotionStrip(ctx context.Context, epoch uint6
 		samples = max(2, int(dur/(120*time.Millisecond)))
 		interval = dur / time.Duration(samples)
 	}
-	start := time.Now()
 	for i := 1; i <= samples; i++ {
 		target := start.Add(time.Duration(i) * interval)
 		if i == samples {
@@ -5170,11 +5685,11 @@ func (e *Engine) sleepAndCaptureWaitMotionStrip(ctx context.Context, epoch uint6
 		}
 		if wait := time.Until(target); wait > 0 {
 			if err := sleepCtx(ctx, wait); err != nil {
-				return nil, err
+				return waitMotionMeta{}, err
 			}
 		}
 		if !e.epochValid(epoch) {
-			return nil, errEpochRevokedDuringCapture
+			return waitMotionMeta{}, errEpochRevokedDuringCapture
 		}
 		if len(collected) >= 4 {
 			continue
@@ -5183,13 +5698,20 @@ func (e *Engine) sleepAndCaptureWaitMotionStrip(ctx context.Context, epoch uint6
 		if err != nil || IsSensitiveObservation(snap) || snap.SelfPolluted || len(snap.EncodedJPEG) == 0 {
 			continue
 		}
+		w, h := 0, 0
+		if cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(snap.EncodedJPEG)); cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+			w, h = cfg.Width, cfg.Height
+		}
 		collected = append(collected, motionSample{
 			jpeg:   snap.EncodedJPEG,
 			digest: computeInteriorPerceptualDigest(snap.EncodedJPEG),
+			at:     time.Now(),
+			w:      w,
+			h:      h,
 		})
 	}
 	if len(collected) < 2 {
-		return nil, nil
+		return waitMotionMeta{}, nil
 	}
 	hasChange := false
 	for i := 1; i < len(collected); i++ {
@@ -5199,13 +5721,33 @@ func (e *Engine) sleepAndCaptureWaitMotionStrip(ctx context.Context, epoch uint6
 		}
 	}
 	if !hasChange {
-		return nil, nil
+		return waitMotionMeta{}, nil
 	}
 	jpegs := make([][]byte, len(collected))
+	fullW, fullH := 0, 0
 	for i := range collected {
 		jpegs[i] = collected[i].jpeg
+		if collected[i].w > 0 && collected[i].h > 0 {
+			fullW, fullH = collected[i].w, collected[i].h
+		}
 	}
-	return buildMotionContactSheet2x2(jpegs), nil
+	sheet := buildMotionContactSheet2x2(jpegs)
+	if len(sheet) == 0 {
+		return waitMotionMeta{}, nil
+	}
+	span := collected[len(collected)-1].at.Sub(collected[0].at)
+	if span <= 0 {
+		span = dur
+	}
+	return waitMotionMeta{
+		jpeg:    sheet,
+		span:    span,
+		fullW:   fullW,
+		fullH:   fullH,
+		winID:   initial.ActiveWindow.WindowID,
+		dispRev: initial.DisplayRevision,
+		dispSig: displayTopologySignature(initial),
+	}, nil
 }
 
 func buildMotionContactSheet2x2(frames [][]byte) []byte {

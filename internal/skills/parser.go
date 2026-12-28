@@ -1921,6 +1921,31 @@ func decodeAnchorStrategy(node *yamlNode, stepIdx int) (AnchorStrategy, error) {
 				}
 			}
 			out.AX = ax
+		case "ocr":
+			if v.kind != yamlMap {
+				return AnchorStrategy{}, fmt.Errorf("%w: steps[%d].anchor_strategy.ocr must be a mapping", ErrInvalidSkill, stepIdx)
+			}
+			ocr := &OCRAnchor{}
+			for _, ok := range v.order {
+				ov := v.m[ok]
+				switch ok {
+				case "text_contains":
+					list, err := nodeAsStringSlice(ov, "ocr.text_contains")
+					if err != nil {
+						return AnchorStrategy{}, err
+					}
+					ocr.TextContains = list
+				case "exact_match":
+					b, err := nodeAsBool(ov, "ocr.exact_match")
+					if err != nil {
+						return AnchorStrategy{}, err
+					}
+					ocr.ExactMatch = b
+				default:
+					return AnchorStrategy{}, fmt.Errorf("%w: steps[%d].anchor_strategy.ocr.%s", ErrUnknownField, stepIdx, ok)
+				}
+			}
+			out.OCR = ocr
 		case "vlm":
 			if v.kind != yamlMap {
 				return AnchorStrategy{}, fmt.Errorf("%w: steps[%d].anchor_strategy.vlm must be a mapping", ErrInvalidSkill, stepIdx)

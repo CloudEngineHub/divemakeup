@@ -200,6 +200,12 @@ func (s *ObserveTokenStore) Consume(obsID, principalID string, role domain.Princ
 	return nil
 }
 
+// singleWindowCapturer is an optional observer extension supporting OS-level single-window
+// capture when WindowLock is enabled, falling back to full-display capture + #0F172A masking on error.
+type singleWindowCapturer interface {
+	CaptureLockedWindow(ctx context.Context, windowID string) (*image.RGBA, domain.Rect, error)
+}
+
 // Observe captures a sanitized, privacy-redacted observation snapshot and mints a single-use
 // 30s obs-<hex> token bound to the caller's role, session, epoch, display revision, and target revision.
 // Sensitive-window, SecureInput, lockscreen, and self-pollution redaction are ALWAYS enforced
@@ -216,11 +222,18 @@ func (b *SafetyBroker) Observe(ctx context.Context, caller ipc.VerifiedPrincipal
 	}
 
 	epoch := b.epochs.Current()
-	var snap domain.ObservationSnapshot
-	var err error
-	if b.observerFn != nil {
-		snap, err = b.observerFn(ctx, req.IncludeImage, req.MaxEdge)
-	} else {
+	lock := b.WindowLock()
+	var (
+		snap             domain.ObservationSnapshot
+		err              error
+		directWindowJPEG []byte
+		usedDirectWindow bool
+	)
+
+	fetchSnapshot := func(includeImage bool) (domain.ObservationSnapshot, error) {
+		if b.observerFn != nil {
+			return b.observerFn(ctx, includeImage, req.MaxEdge)
+		}
 		probe := domain.ActionProposal{
 			SessionID:     b.sessionID,
 			Epoch:         epoch,
@@ -229,7 +242,21 @@ func (b *SafetyBroker) Observe(ctx context.Context, caller ipc.VerifiedPrincipal
 			ObservationID: fmt.Sprintf("obs-probe-%d", b.nowFn().UnixNano()),
 			Action:        domain.Action{Kind: domain.ActionRelease},
 		}
-		snap, err = b.verifier(ctx, probe)
+		return b.verifier(ctx, probe)
+	}
+
+	var singleCap singleWindowCapturer
+	if lock.Enabled && req.IncludeImage {
+		if c, ok := b.observerObject().(singleWindowCapturer); ok {
+			singleCap = c
+		}
+	}
+
+	if singleCap != nil {
+		// Fetch metadata first so sensitive/lockscreen/drifted targets fail closed without capture.
+		snap, err = fetchSnapshot(false)
+	} else {
+		snap, err = fetchSnapshot(req.IncludeImage)
 	}
 
 	var redacted bool
@@ -253,19 +280,60 @@ func (b *SafetyBroker) Observe(ctx context.Context, caller ipc.VerifiedPrincipal
 	if !redacted {
 		redacted, redactionReason = classifyObserveRedaction(snap)
 	}
-	lock := b.WindowLock()
 	if !redacted && lock.Enabled {
 		if isWindowLockTargetAllowed(lock, domain.Action{Kind: domain.ActionClick}, snap) != nil {
 			redacted = true
 			redactionReason = "window_lock_focus_drifted"
-		} else if req.IncludeImage && len(snap.EncodedJPEG) > 0 && !snap.ActiveWindow.Bounds.Valid() {
+		} else if singleCap != nil {
+			winImg, winBounds, capErr := singleCap.CaptureLockedWindow(ctx, lock.WindowID)
+			switch {
+			case errors.Is(capErr, privacy.ErrCaptureBlockedSensitive):
+				redacted = true
+				redactionReason = "sensitive_window"
+			case errors.Is(capErr, privacy.ErrSelfPollutedCapture):
+				redacted = true
+				redactionReason = "self_polluted"
+			case capErr == nil && winImg != nil && !winImg.Bounds().Empty() && winBounds.Valid():
+				if encoded, ok := projectDirectWindowToCanvas(winImg, winBounds, snap.Layout, snap.WindowBoundsInPhysical, req.MaxEdge); ok && len(encoded) > 0 {
+					directWindowJPEG = encoded
+					usedDirectWindow = true
+				}
+			}
+			if !redacted && !usedDirectWindow {
+				// Seamless fallback to full-display capture + #0F172A masking.
+				snap, err = fetchSnapshot(true)
+				if err != nil {
+					switch {
+					case errors.Is(err, privacy.ErrCaptureBlockedSensitive):
+						redacted = true
+						redactionReason = "sensitive_window"
+					case errors.Is(err, privacy.ErrSelfPollutedCapture):
+						redacted = true
+						redactionReason = "self_polluted"
+					default:
+						return ipc.BrokerObserveResponse{}, err
+					}
+				}
+				if snap.Epoch != 0 {
+					epoch = snap.Epoch
+				}
+				if !redacted {
+					redacted, redactionReason = classifyObserveRedaction(snap)
+				}
+				if !redacted && isWindowLockTargetAllowed(lock, domain.Action{Kind: domain.ActionClick}, snap) != nil {
+					redacted = true
+					redactionReason = "window_lock_focus_drifted"
+				}
+			}
+		}
+		if !redacted && !usedDirectWindow && req.IncludeImage && len(snap.EncodedJPEG) > 0 && !snap.ActiveWindow.Bounds.Valid() {
 			redacted = true
 			redactionReason = "window_lock_bounds_unverified"
 		}
 	}
 
 	var maskedJPEG []byte
-	if !redacted && lock.Enabled && req.IncludeImage && len(snap.EncodedJPEG) > 0 {
+	if !redacted && lock.Enabled && req.IncludeImage && !usedDirectWindow && len(snap.EncodedJPEG) > 0 {
 		var ok bool
 		maskedJPEG, ok = maskObserveJPEGToWindowScope(snap.EncodedJPEG, snap.Layout, snap.ActiveWindow.Bounds, snap.WindowBoundsInPhysical, req.MaxEdge)
 		if !ok {
@@ -319,12 +387,16 @@ func (b *SafetyBroker) Observe(ctx context.Context, caller ipc.VerifiedPrincipal
 	}
 
 	resp.ActiveWindowTitle = sanitizeBadgeString(telemetry.RedactString(snap.ActiveWindow.Title), 256)
-	if req.IncludeImage && len(snap.EncodedJPEG) > 0 {
+	if req.IncludeImage {
 		var imgBytes []byte
-		if lock.Enabled {
-			imgBytes = maskedJPEG
-		} else {
-			imgBytes = encodeBoundedObserveJPEG(snap.EncodedJPEG, req.MaxEdge)
+		if usedDirectWindow {
+			imgBytes = directWindowJPEG
+		} else if len(snap.EncodedJPEG) > 0 {
+			if lock.Enabled {
+				imgBytes = maskedJPEG
+			} else {
+				imgBytes = encodeBoundedObserveJPEG(snap.EncodedJPEG, req.MaxEdge)
+			}
 		}
 		if len(imgBytes) > 0 && len(imgBytes) <= maxObserveJPEGBytes {
 			resp.JPEGBase64 = base64.StdEncoding.EncodeToString(imgBytes)
@@ -351,6 +423,135 @@ func classifyObserveRedaction(snap domain.ObservationSnapshot) (bool, string) {
 		return true, "sensitive_modal"
 	}
 	return false, ""
+}
+
+func projectDirectWindowToCanvas(winImg *image.RGBA, winBounds domain.Rect, layout domain.CompositionLayout, boundsInPhysical bool, maxEdge int) ([]byte, bool) {
+	if winImg == nil || winImg.Bounds().Empty() || !winBounds.Valid() {
+		return nil, false
+	}
+	if len(layout.Tiles) == 0 || !layout.EncodedSize.Valid() {
+		return nil, false
+	}
+	canvasW := int(math.Round(layout.EncodedSize.Width))
+	canvasH := int(math.Round(layout.EncodedSize.Height))
+	if canvasW <= 0 || canvasH <= 0 || canvasW > 16384 || canvasH > 16384 || int64(canvasW)*int64(canvasH) > 64_000_000 {
+		return nil, false
+	}
+	canvasB := image.Rect(0, 0, canvasW, canvasH)
+
+	// Require an unambiguous single unrotated tile projection; fall back to full-display capture + masking otherwise.
+	keepRects := projectWindowBoundsToImageRects(canvasB, layout, winBounds, boundsInPhysical)
+	if len(keepRects) != 1 {
+		return nil, false
+	}
+	var matchedTile *domain.DisplayTransform
+	var matchedSpace domain.Rect
+	matchedCount := 0
+	for i := range layout.Tiles {
+		tile := &layout.Tiles[i]
+		space := tile.LogicalBounds
+		if boundsInPhysical {
+			space = tile.PhysicalBounds
+		}
+		if !space.Valid() || !tile.ContentTileRect().Valid() {
+			continue
+		}
+		ix0 := max(winBounds.X, space.X)
+		iy0 := max(winBounds.Y, space.Y)
+		ix1 := min(winBounds.X+winBounds.Width, space.X+space.Width)
+		iy1 := min(winBounds.Y+winBounds.Height, space.Y+space.Height)
+		if ix1 <= ix0 || iy1 <= iy0 {
+			continue
+		}
+		matchedCount++
+		matchedTile = tile
+		matchedSpace = space
+	}
+	if matchedCount != 1 || matchedTile == nil || matchedTile.RotationDegrees != 0 {
+		return nil, false
+	}
+
+	// Compute the visible portion of winBounds inside matchedSpace (and CropRect if set).
+	visX0 := max(winBounds.X, matchedSpace.X)
+	visY0 := max(winBounds.Y, matchedSpace.Y)
+	visX1 := min(winBounds.X+winBounds.Width, matchedSpace.X+matchedSpace.Width)
+	visY1 := min(winBounds.Y+winBounds.Height, matchedSpace.Y+matchedSpace.Height)
+	if panel := matchedTile.EffectivePanelSize(); matchedTile.CropRect.Valid() && panel.Valid() {
+		scaleX := matchedSpace.Width / panel.Width
+		scaleY := matchedSpace.Height / panel.Height
+		cropDispX0 := matchedSpace.X + matchedTile.CropRect.X*scaleX
+		cropDispY0 := matchedSpace.Y + matchedTile.CropRect.Y*scaleY
+		cropDispX1 := matchedSpace.X + (matchedTile.CropRect.X+matchedTile.CropRect.Width)*scaleX
+		cropDispY1 := matchedSpace.Y + (matchedTile.CropRect.Y+matchedTile.CropRect.Height)*scaleY
+		visX0 = max(visX0, cropDispX0)
+		visY0 = max(visY0, cropDispY0)
+		visX1 = min(visX1, cropDispX1)
+		visY1 = min(visY1, cropDispY1)
+	}
+	if visX1 <= visX0 || visY1 <= visY0 {
+		return nil, false
+	}
+
+	srcB := winImg.Bounds()
+	srcW, srcH := float64(srcB.Dx()), float64(srcB.Dy())
+	su0 := (visX0 - winBounds.X) / winBounds.Width
+	sv0 := (visY0 - winBounds.Y) / winBounds.Height
+	su1 := (visX1 - winBounds.X) / winBounds.Width
+	sv1 := (visY1 - winBounds.Y) / winBounds.Height
+	srcX0 := float64(srcB.Min.X) + su0*srcW
+	srcY0 := float64(srcB.Min.Y) + sv0*srcH
+	srcXSpan := (su1 - su0) * srcW
+	srcYSpan := (sv1 - sv0) * srcH
+	if srcXSpan <= 0 || srcYSpan <= 0 {
+		return nil, false
+	}
+
+	dstRect := keepRects[0]
+	dstW, dstH := dstRect.Dx(), dstRect.Dy()
+	if dstW <= 0 || dstH <= 0 {
+		return nil, false
+	}
+
+	canvas := image.NewRGBA(canvasB)
+	for y := canvasB.Min.Y; y < canvasB.Max.Y; y++ {
+		off := canvas.PixOffset(canvasB.Min.X, y)
+		for x := 0; x < canvasW; x++ {
+			i := off + x*4
+			canvas.Pix[i] = windowLockMaskColor.R
+			canvas.Pix[i+1] = windowLockMaskColor.G
+			canvas.Pix[i+2] = windowLockMaskColor.B
+			canvas.Pix[i+3] = windowLockMaskColor.A
+		}
+	}
+	for y := 0; y < dstH; y++ {
+		sy := int(srcY0 + (float64(y)+0.5)*srcYSpan/float64(dstH))
+		if sy < srcB.Min.Y {
+			sy = srcB.Min.Y
+		} else if sy >= srcB.Max.Y {
+			sy = srcB.Max.Y - 1
+		}
+		dstOff := canvas.PixOffset(dstRect.Min.X, dstRect.Min.Y+y)
+		for x := 0; x < dstW; x++ {
+			sx := int(srcX0 + (float64(x)+0.5)*srcXSpan/float64(dstW))
+			if sx < srcB.Min.X {
+				sx = srcB.Min.X
+			} else if sx >= srcB.Max.X {
+				sx = srcB.Max.X - 1
+			}
+			sOff := winImg.PixOffset(sx, sy)
+			dOff := dstOff + x*4
+			canvas.Pix[dOff] = winImg.Pix[sOff]
+			canvas.Pix[dOff+1] = winImg.Pix[sOff+1]
+			canvas.Pix[dOff+2] = winImg.Pix[sOff+2]
+			canvas.Pix[dOff+3] = 255
+		}
+	}
+
+	encoded := encodeObserveRGBA(canvas, maxEdge)
+	if len(encoded) == 0 {
+		return nil, false
+	}
+	return encoded, true
 }
 
 var windowLockMaskColor = color.RGBA{R: 15, G: 23, B: 42, A: 255} // #0F172A
@@ -539,6 +740,34 @@ func projectDisplayNormRectToTileUV(tile domain.DisplayTransform, du0, dv0, du1,
 		v0, v1 = 1.0-ur1, 1.0-ur0
 	}
 	return u0, v0, u1, v1, true
+}
+
+func encodeObserveRGBA(img image.Image, maxEdge int) []byte {
+	if img == nil {
+		return nil
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	if maxEdge > maxObserveEdgePx {
+		maxEdge = maxObserveEdgePx
+	}
+	if maxEdge > 0 && maxEdge < minObserveEdgePx {
+		maxEdge = minObserveEdgePx
+	}
+	outImg := img
+	if maxEdge > 0 && max(w, h) > maxEdge {
+		outImg = downscaleImageNearest(outImg, maxEdge)
+	}
+	for _, q := range []int{78, 60, 45} {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, outImg, &jpeg.Options{Quality: q}); err == nil && buf.Len() <= maxObserveJPEGBytes {
+			return buf.Bytes()
+		}
+	}
+	return nil
 }
 
 func encodeBoundedObserveJPEG(raw []byte, maxEdge int) []byte {

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/web-casa/divemakeup/internal/domain"
+	"github.com/web-casa/divemakeup/internal/telemetry"
 )
 
 const (
@@ -21,23 +22,26 @@ const (
 	CurrentSchemaVersion = 1
 
 	// Hard parser and package resource bounds (Fail-Closed DoS protection).
-	MaxSkillFileBytes     = 64 * 1024  // 64 KiB total SKILL.md limit
-	MaxFrontmatterBytes   = 16 * 1024  // 16 KiB YAML frontmatter limit
-	MaxBodyBytes          = 48 * 1024  // 48 KiB Markdown body limit
-	MaxYAMLNestingDepth   = 6          // Max logical container depth
-	MaxSkillNameLen       = 64         // agentskills.io max name length
-	MaxDescriptionLen     = 1024       // agentskills.io max description length
-	MaxStepsPerSkill      = 64         // Hard cap on steps per skill
-	MaxAppsPerSkill       = 16         // Hard cap on app selector rules
-	MaxParamsPerSkill     = 16         // Hard cap on parameters
-	MaxChecksPerStep      = 8          // Hard cap on postcondition checks per step
-	MaxStringFieldBytes   = 2048       // Single scalar string field bound
-	MaxReferenceFileBytes = 32 * 1024  // references/ per-file cap
-	MaxAssetFileBytes     = 128 * 1024 // assets/ per-file cap
-	MaxPackageTotalBytes  = 512 * 1024 // Static registry package download cap
-	MaxStepTimeoutMS      = 600_000    // 10 minutes max per step timeout
-	MinStableDurationMS   = 100        // Minimum settle duration for roi_settled
-	MaxStableDurationMS   = 60_000     // Maximum settle duration for roi_settled
+	MaxSkillFileBytes         = 64 * 1024  // 64 KiB total SKILL.md limit
+	MaxFrontmatterBytes       = 16 * 1024  // 16 KiB YAML frontmatter limit
+	MaxBodyBytes              = 48 * 1024  // 48 KiB Markdown body limit
+	MaxYAMLNestingDepth       = 6          // Max logical container depth
+	MaxSkillNameLen           = 64         // agentskills.io max name length
+	MaxDescriptionLen         = 1024       // agentskills.io max description length
+	MaxStepsPerSkill          = 64         // Hard cap on steps per skill
+	MaxAppsPerSkill           = 16         // Hard cap on app selector rules
+	MaxParamsPerSkill         = 16         // Hard cap on parameters
+	MaxChecksPerStep          = 8          // Hard cap on postcondition checks per step
+	MaxStringFieldBytes       = 2048       // Single scalar string field bound
+	MaxReferenceFileBytes     = 32 * 1024  // references/ per-file cap
+	MaxAssetFileBytes         = 128 * 1024 // assets/ per-file cap
+	MaxPackageTotalBytes      = 512 * 1024 // Static registry package download cap
+	MaxStepTimeoutMS          = 600_000    // 10 minutes max per step timeout
+	MinStableDurationMS       = 100        // Minimum settle duration for roi_settled
+	MaxStableDurationMS       = 60_000     // Maximum settle duration for roi_settled
+	MaxOCRTextContainsEntries = 8          // Hard cap on OCR text_contains entries per step
+	MaxOCRTextContainsRunes   = 120        // Hard cap on runes per OCR text_contains entry
+	MinOCRConfidence          = 0.35       // Minimum native OCR confidence accepted by anchor chain
 )
 
 var (
@@ -57,6 +61,8 @@ type ExecutionMode string
 const (
 	ExecModeGuideOnly       ExecutionMode = "guide_only"
 	ExecModeAssistedConfirm ExecutionMode = "assisted_confirm"
+	ExecutionModeDryRun     ExecutionMode = "dry_run"
+	ExecutionModeAutoReplay ExecutionMode = "auto_replay"
 )
 
 // TrustTier records the authoritative origin trust classification of a loaded skill.
@@ -293,15 +299,29 @@ type AXAnchor struct {
 	ParentTitleContains []string `json:"parent_title_contains,omitempty"`
 }
 
+// OCRTextBlock represents one local native OCR detection in screen coordinates.
+type OCRTextBlock struct {
+	Text       string      `json:"text"`
+	Bounds     domain.Rect `json:"bounds"`
+	Confidence float64     `json:"confidence"`
+}
+
+// OCRAnchor specifies a zero-token, zero-network native OCR fallback anchor matcher.
+type OCRAnchor struct {
+	TextContains []string `json:"text_contains,omitempty"`
+	ExactMatch   bool     `json:"exact_match,omitempty"`
+}
+
 // VLMAnchor specifies a semantic visual description and optional 2x dense-UI zoom hint.
 type VLMAnchor struct {
 	VisualDesc   string `json:"visual_desc"`
 	ZoomCropHint bool   `json:"zoom_crop_hint"`
 }
 
-// AnchorStrategy defines the 3-tier resilient target resolution chain: AX -> VLM (+ ZoomCrop) -> RelativeROI.
+// AnchorStrategy defines the 3-tier resilient target resolution chain: AX -> OCR -> VLM/RelativeROI.
 type AnchorStrategy struct {
 	AX          *AXAnchor    `json:"ax,omitempty"`
+	OCR         *OCRAnchor   `json:"ocr,omitempty"`
 	VLM         *VLMAnchor   `json:"vlm,omitempty"`
 	RelativeROI *RelativeROI `json:"relative_roi,omitempty"`
 }
@@ -430,7 +450,7 @@ func (d *SkillDocument) Validate() error {
 		return fmt.Errorf("%w: unsupported dive_desktop.schema_version %d (want %d)", ErrInvalidSkill, spec.SchemaVersion, CurrentSchemaVersion)
 	}
 	switch spec.ExecutionMode {
-	case ExecModeGuideOnly, ExecModeAssistedConfirm:
+	case ExecModeGuideOnly, ExecModeAssistedConfirm, ExecutionModeDryRun, ExecutionModeAutoReplay:
 	default:
 		return fmt.Errorf("%w: unsupported execution_mode %q", ErrInvalidSkill, spec.ExecutionMode)
 	}
@@ -485,8 +505,8 @@ func (d *SkillDocument) Validate() error {
 	default:
 		return fmt.Errorf("%w: unsupported risk_ceiling %q", ErrInvalidSkill, spec.RiskCeiling)
 	}
-	if spec.ExecutionMode == ExecModeGuideOnly && spec.RiskCeiling != RiskL0 {
-		return fmt.Errorf("%w: guide_only skill must declare risk_ceiling L0 (got %q)", ErrInvalidSkill, spec.RiskCeiling)
+	if (spec.ExecutionMode == ExecModeGuideOnly || spec.ExecutionMode == ExecutionModeDryRun) && spec.RiskCeiling != RiskL0 {
+		return fmt.Errorf("%w: %s skill must declare risk_ceiling L0 (got %q)", ErrInvalidSkill, spec.ExecutionMode, spec.RiskCeiling)
 	}
 
 	switch spec.SensitivePolicy {
@@ -595,8 +615,8 @@ func validateCapabilities(mode ExecutionMode, caps []Capability) error {
 			hasScreenRead = true
 		case CapAXRead, CapMic:
 		case CapControlledInput:
-			if mode == ExecModeGuideOnly {
-				return fmt.Errorf("%w: controlled_input capability is forbidden on guide_only skills", ErrInvalidSkill)
+			if mode == ExecModeGuideOnly || mode == ExecutionModeDryRun {
+				return fmt.Errorf("%w: controlled_input capability is forbidden on %s skills", ErrInvalidSkill, mode)
 			}
 		default:
 			return fmt.Errorf("%w: unsupported capability %q", ErrInvalidSkill, c)
@@ -686,11 +706,11 @@ func validateStep(idx int, step SkillStep, mode ExecutionMode, standardFallback 
 		if step.Precondition.ActiveAppMatch {
 			return fmt.Errorf("%w: standard fallback steps[%d] (%s) must not require active_app_match", ErrInvalidSkill, idx, step.ID)
 		}
-		if a.AX != nil || a.VLM != nil || a.RelativeROI != nil {
+		if a.AX != nil || a.OCR != nil || a.VLM != nil || a.RelativeROI != nil {
 			return fmt.Errorf("%w: standard fallback steps[%d] (%s) must not declare anchor_strategy", ErrInvalidSkill, idx, step.ID)
 		}
-	} else if a.AX == nil && a.VLM == nil && a.RelativeROI == nil {
-		return fmt.Errorf("%w: steps[%d] (%s) requires at least one anchor_strategy tier (ax, vlm, or relative_roi)", ErrInvalidSkill, idx, step.ID)
+	} else if a.AX == nil && a.OCR == nil && a.VLM == nil && a.RelativeROI == nil {
+		return fmt.Errorf("%w: steps[%d] (%s) requires at least one anchor_strategy tier (ax, ocr, vlm, or relative_roi)", ErrInvalidSkill, idx, step.ID)
 	}
 	if a.AX != nil {
 		roleNorm := strings.ToLower(strings.TrimSpace(a.AX.Role))
@@ -708,6 +728,23 @@ func validateStep(idx int, step SkillStep, mode ExecutionMode, standardFallback 
 		for _, p := range a.AX.ParentTitleContains {
 			if err := checkSafeText("ax.parent_title_contains", p); err != nil {
 				return err
+			}
+		}
+	}
+	if a.OCR != nil {
+		if len(a.OCR.TextContains) == 0 || len(a.OCR.TextContains) > MaxOCRTextContainsEntries {
+			return fmt.Errorf("%w: steps[%d] (%s) ocr.text_contains must have 1..%d entries", ErrInvalidSkill, idx, step.ID, MaxOCRTextContainsEntries)
+		}
+		for _, raw := range a.OCR.TextContains {
+			if err := checkSafeText("ocr.text_contains", raw); err != nil {
+				return err
+			}
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" || utf8.RuneCountInString(trimmed) > MaxOCRTextContainsRunes {
+				return fmt.Errorf("%w: steps[%d] (%s) ocr.text_contains entry must be 1..%d runes", ErrInvalidSkill, idx, step.ID, MaxOCRTextContainsRunes)
+			}
+			if containsSecretOrPII(trimmed) {
+				return fmt.Errorf("%w: steps[%d] (%s) ocr.text_contains contains forbidden secret or PII pattern", ErrInvalidSkill, idx, step.ID)
 			}
 		}
 	}
@@ -765,8 +802,8 @@ func validateStep(idx int, step SkillStep, mode ExecutionMode, standardFallback 
 
 	// Validate optional ActionHint.
 	if step.ActionHint != nil {
-		if standardFallback || mode == ExecModeGuideOnly {
-			return fmt.Errorf("%w: steps[%d] (%s) action_hint is forbidden on guide_only skills", ErrInvalidSkill, idx, step.ID)
+		if standardFallback || mode == ExecModeGuideOnly || mode == ExecutionModeDryRun {
+			return fmt.Errorf("%w: steps[%d] (%s) action_hint is forbidden on %s skills", ErrInvalidSkill, idx, step.ID, mode)
 		}
 		if _, ok := allowedActionHintKinds[step.ActionHint.Kind]; !ok {
 			return fmt.Errorf("%w: steps[%d] (%s) disallowed action_hint.kind %q", ErrInvalidSkill, idx, step.ID, step.ActionHint.Kind)
@@ -947,4 +984,28 @@ func isForbiddenControlRune(r rune) bool {
 		return false
 	}
 	return (r >= 0x00 && r <= 0x1F) || r == 0x7F
+}
+
+func containsSecretOrPII(s string) bool {
+	return telemetry.RedactPatterns(s) != s ||
+		jwtPIIRe.MatchString(s) ||
+		emailPIIRe.MatchString(s) ||
+		ipv4PIIRe.MatchString(s) ||
+		phonePIIRe.MatchString(s)
+}
+
+func trimRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
 }

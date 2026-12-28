@@ -223,6 +223,8 @@ const (
 	DefaultActionWaitMS = 1000
 	// MaxActionWaitMS bounds read-only wait steps so planners cannot stall a run indefinitely.
 	MaxActionWaitMS = 5000
+	// MaxActionLeadMS bounds optional anticipatory pointer lead time in milliseconds.
+	MaxActionLeadMS = 1500
 	// MaxActionWaypoints bounds intermediate polyline points for ActionDrag.
 	MaxActionWaypoints = 8
 )
@@ -268,6 +270,7 @@ type Action struct {
 	TargetPID    int
 	WaitMS       int `json:"wait_ms,omitempty"`
 	WaitUntilMS  int `json:"wait_until_ms,omitempty"`
+	LeadMS       int `json:"lead_ms,omitempty"`
 	Summary      string
 	Irreversible bool
 	BaseRisk     ActionRisk
@@ -290,6 +293,9 @@ func (a Action) EffectiveWaitMS() (int, error) {
 // Validate enforces kind-specific pure-Go action invariants, keeping ActionWait strictly read-only
 // and side-effect free (no pointer coordinates, scroll deltas, keys, text, app, or target window).
 func (a Action) Validate() error {
+	if a.LeadMS < 0 || a.LeadMS > MaxActionLeadMS {
+		return fmt.Errorf("domain: invalid lead_ms %d (must be 0..%d)", a.LeadMS, MaxActionLeadMS)
+	}
 	if a.Kind == ActionWait {
 		if _, err := a.EffectiveWaitMS(); err != nil {
 			return err

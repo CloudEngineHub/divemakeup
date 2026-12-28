@@ -182,27 +182,385 @@ type ComparisonReport struct {
 	CandCacheSummary       CacheTelemetrySummary `json:"cand_cache_summary"`
 }
 
-var redactionPatterns = []struct {
-	re   *regexp.Regexp
-	repl string
-}{
-	{regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9._\-+/=]{8,}`), `${1} [REDACTED]`},
-	{regexp.MustCompile(`(?i)\b(authorization\s*:\s*)(?:basic|bearer)\s+[^\s,;]+`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`(?i)\b(x-api-key\s*:\s*)[^\s,;]+`), `${1}[REDACTED]`},
-	{regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{10,}`), `[REDACTED]`},
-	{regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{16,}`), `[REDACTED]`},
-	{regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{16,}`), `[REDACTED]`},
-	{regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|client[_-]?secret)(\s*[:=]\s*["']?)[^\s"',;\}&]{4,}`), `${1}${2}[REDACTED]`},
-	{regexp.MustCompile(`(://)[^/\s:@]+:[^/\s@]+@`), `${1}[REDACTED]@`},
+var (
+	arenaSecretKeySet = map[string]struct{}{
+		"api_key":         {},
+		"api-key":         {},
+		"apikey":          {},
+		"x-api-key":       {},
+		"x_api_key":       {},
+		"access_token":    {},
+		"access-token":    {},
+		"refresh_token":   {},
+		"refresh-token":   {},
+		"id_token":        {},
+		"id-token":        {},
+		"auth_token":      {},
+		"auth-token":      {},
+		"token":           {},
+		"secret":          {},
+		"client_secret":   {},
+		"client-secret":   {},
+		"password":        {},
+		"passwd":          {},
+		"authorization":   {},
+		"cookie":          {},
+		"set-cookie":      {},
+		"private_key":     {},
+		"private-key":     {},
+		"challenge_nonce": {},
+		"challenge-nonce": {},
+	}
+
+	arenaBearerRe = regexp.MustCompile(`(?i)(bearer)(?:\s+|%20)+[A-Za-z0-9._\-+/=~]{4,}`)
+	arenaBasicRe  = regexp.MustCompile(`(?i)(basic)(?:\s+|%20)+[A-Za-z0-9._\-+/=~]{8,}`)
+	arenaAuthRe   = regexp.MustCompile(`(?i)(authorization\s*:\s*)(?:basic|bearer)(?:\s+|%20)+[A-Za-z0-9._\-+/=~]+`)
+	arenaPrefixRe = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]{8,}|AIza[0-9A-Za-z_\-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[0-9A-Za-z\-]{12,}|AKIA[0-9A-Z]{16})`)
+	arenaURLCred  = regexp.MustCompile(`(://)[^/\s:@]+:[^/\s@]+@`)
+)
+
+type arenaQuoteKind uint8
+
+const (
+	arenaQuoteNone arenaQuoteKind = iota
+	arenaQuoteDouble
+	arenaQuoteSingle
+	arenaQuoteUnicodeDouble
+	arenaQuoteURLDouble
+	arenaQuoteURLSingle
+)
+
+type arenaQuoteDelim struct {
+	text    string
+	kind    arenaQuoteKind
+	bsCount int
+	extraBS int
 }
 
-// RedactSecrets strips common API key, Bearer token, password, and credential
-// patterns from text before it is written to any report artifact.
-func RedactSecrets(s string) string {
-	out := s
-	for _, p := range redactionPatterns {
-		out = p.re.ReplaceAllString(out, p.repl)
+func isArenaWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func arenaHasFoldPrefix(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
 	}
+	return strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func arenaHasEscapedLeftBoundary(s string, pos int) bool {
+	if pos <= 0 {
+		return true
+	}
+	if !isArenaWordByte(s[pos-1]) {
+		return true
+	}
+	if pos >= 2 && s[pos-2] == '\\' {
+		switch s[pos-1] {
+		case 'n', 'r', 't', 'N', 'R', 'T':
+			return true
+		}
+	}
+	if pos >= 3 {
+		switch strings.ToLower(s[pos-3 : pos]) {
+		case "%22", "%27", "%20", "%3a", "%3d", "%0a", "%0d", "%09":
+			return true
+		}
+	}
+	if pos >= 6 {
+		tail6 := strings.ToLower(s[pos-6 : pos])
+		if tail6[0] == '\\' {
+			switch tail6[1:] {
+			case "u0022", "u0027", "u0020", "u003a", "u003d":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func arenaMatchQuoteDelim(s string, pos int) (arenaQuoteDelim, bool) {
+	if pos >= len(s) {
+		return arenaQuoteDelim{}, false
+	}
+	bs := 0
+	for pos+bs < len(s) && s[pos+bs] == '\\' {
+		bs++
+	}
+	if pos+bs < len(s) {
+		ch := s[pos+bs]
+		if ch == '"' {
+			return arenaQuoteDelim{text: s[pos : pos+bs+1], kind: arenaQuoteDouble, bsCount: bs}, true
+		}
+		if ch == '\'' {
+			return arenaQuoteDelim{text: s[pos : pos+bs+1], kind: arenaQuoteSingle, bsCount: bs}, true
+		}
+		if bs >= 1 && arenaHasFoldPrefix(s[pos+bs:], "u0022") {
+			return arenaQuoteDelim{text: s[pos : pos+bs+5], kind: arenaQuoteUnicodeDouble, extraBS: bs - 1}, true
+		}
+	}
+	if arenaHasFoldPrefix(s[pos:], "%22") {
+		return arenaQuoteDelim{text: s[pos : pos+3], kind: arenaQuoteURLDouble}, true
+	}
+	if arenaHasFoldPrefix(s[pos:], "%27") {
+		return arenaQuoteDelim{text: s[pos : pos+3], kind: arenaQuoteURLSingle}, true
+	}
+	return arenaQuoteDelim{}, false
+}
+
+func arenaFindClosingQuote(s string, start int, q arenaQuoteDelim) (closeStart, closeEnd int, ok bool) {
+	switch q.kind {
+	case arenaQuoteDouble, arenaQuoteSingle:
+		qc := byte('"')
+		if q.kind == arenaQuoteSingle {
+			qc = '\''
+		}
+		k := q.bsCount
+		isPowerOfTwoDepth := (k & (k + 1)) == 0
+		period := 2 * (k + 1)
+		for i := start; i < len(s); {
+			c := s[i]
+			if c == '\n' || c == '\r' {
+				return i, i, false
+			}
+			if c == '\\' {
+				bs := 0
+				for i+bs < len(s) && s[i+bs] == '\\' {
+					bs++
+				}
+				if i+bs < len(s) && s[i+bs] == qc {
+					if isPowerOfTwoDepth {
+						if bs == k || (bs > k && (bs-k)%period == 0) {
+							return i + (bs - k), i + bs + 1, true
+						}
+					} else if bs == k {
+						return i, i + bs + 1, true
+					}
+					i += bs + 1
+					continue
+				}
+				i += bs
+				continue
+			}
+			if c == qc && k == 0 {
+				return i, i + 1, true
+			}
+			i++
+		}
+		return len(s), len(s), false
+
+	case arenaQuoteUnicodeDouble:
+		targetBS := q.extraBS + 1
+		for i := start; i < len(s); {
+			c := s[i]
+			if c == '\n' || c == '\r' {
+				return i, i, false
+			}
+			if c == '\\' {
+				if arenaHasFoldPrefix(s[i+1:], "u005c") && i+6 < len(s) && s[i+6] == '\\' && arenaHasFoldPrefix(s[i+7:], "u0022") {
+					i += 12
+					continue
+				}
+				bs := 0
+				for i+bs < len(s) && s[i+bs] == '\\' {
+					bs++
+				}
+				if i+bs < len(s) && arenaHasFoldPrefix(s[i+bs:], "u0022") {
+					if bs == targetBS {
+						return i, i + bs + 5, true
+					}
+					i += bs + 5
+					continue
+				}
+				i += bs
+				continue
+			}
+			i++
+		}
+		return len(s), len(s), false
+
+	case arenaQuoteURLDouble, arenaQuoteURLSingle:
+		tok := "%22"
+		if q.kind == arenaQuoteURLSingle {
+			tok = "%27"
+		}
+		for i := start; i < len(s); {
+			c := s[i]
+			if c == '\n' || c == '\r' {
+				return i, i, false
+			}
+			if arenaHasFoldPrefix(s[i:], tok) {
+				return i, i + 3, true
+			}
+			i++
+		}
+		return len(s), len(s), false
+	}
+	return len(s), len(s), false
+}
+
+func arenaSkipHorizontalWS(s string, pos int) int {
+	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	return pos
+}
+
+func arenaMatchKeySep(s string, pos int) (int, bool) {
+	if pos >= len(s) {
+		return pos, false
+	}
+	if s[pos] == ':' || s[pos] == '=' {
+		return pos + 1, true
+	}
+	if arenaHasFoldPrefix(s[pos:], "%3a") || arenaHasFoldPrefix(s[pos:], "%3d") {
+		return pos + 3, true
+	}
+	return pos, false
+}
+
+func arenaFindBareValueEnd(s string, start int) int {
+	i := start
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+			c == ',' || c == ';' || c == '}' || c == ']' || c == '&' ||
+			c == '"' || c == '\'' || c == '\\' {
+			break
+		}
+		if arenaHasFoldPrefix(s[i:], "%22") || arenaHasFoldPrefix(s[i:], "%27") {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+func arenaRedactKeyValueSecrets(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; {
+		if openQ, ok := arenaMatchQuoteDelim(s, i); ok {
+			keyStart := i + len(openQ.text)
+			if closeKeyStart, closeKeyEnd, okClose := arenaFindClosingQuote(s, keyStart, openQ); okClose {
+				key := strings.ToLower(s[keyStart:closeKeyStart])
+				if _, isSec := arenaSecretKeySet[key]; isSec {
+					afterKey := arenaSkipHorizontalWS(s, closeKeyEnd)
+					if afterSep, okSep := arenaMatchKeySep(s, afterKey); okSep {
+						valStart := arenaSkipHorizontalWS(s, afterSep)
+						if valQ, okValQ := arenaMatchQuoteDelim(s, valStart); okValQ {
+							innerStart := valStart + len(valQ.text)
+							valCloseStart, valCloseEnd, _ := arenaFindClosingQuote(s, innerStart, valQ)
+							b.WriteString(s[i:innerStart])
+							b.WriteString("[REDACTED]")
+							b.WriteString(s[valCloseStart:valCloseEnd])
+							i = valCloseEnd
+							continue
+						}
+						if valEnd := arenaFindBareValueEnd(s, valStart); valEnd > valStart {
+							b.WriteString(s[i:valStart])
+							b.WriteString("[REDACTED]")
+							i = valEnd
+							continue
+						}
+					}
+				}
+			}
+			b.WriteString(openQ.text)
+			i += len(openQ.text)
+			continue
+		}
+
+		if isArenaWordByte(s[i]) && arenaHasEscapedLeftBoundary(s, i) {
+			j := i
+			for j < n && (isArenaWordByte(s[j]) || s[j] == '-') {
+				j++
+			}
+			key := strings.ToLower(s[i:j])
+			if _, isSec := arenaSecretKeySet[key]; isSec && key != "authorization" && key != "cookie" && key != "set-cookie" {
+				afterKey := arenaSkipHorizontalWS(s, j)
+				if afterSep, okSep := arenaMatchKeySep(s, afterKey); okSep {
+					valStart := arenaSkipHorizontalWS(s, afterSep)
+					if valQ, okValQ := arenaMatchQuoteDelim(s, valStart); okValQ {
+						innerStart := valStart + len(valQ.text)
+						valCloseStart, valCloseEnd, _ := arenaFindClosingQuote(s, innerStart, valQ)
+						b.WriteString(s[i:innerStart])
+						b.WriteString("[REDACTED]")
+						b.WriteString(s[valCloseStart:valCloseEnd])
+						i = valCloseEnd
+						continue
+					}
+					if valStart < n && !strings.HasPrefix(s[valStart:], "[REDACTED]") {
+						if valEnd := arenaFindBareValueEnd(s, valStart); valEnd-valStart >= 4 {
+							b.WriteString(s[i:valStart])
+							b.WriteString("[REDACTED]")
+							i = valEnd
+							continue
+						}
+					}
+				}
+			}
+			b.WriteString(s[i:j])
+			i = j
+			continue
+		}
+
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func arenaReplaceWithEscapedBoundary(s string, re *regexp.Regexp, replFn func(string) string) string {
+	locs := re.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start < last {
+			continue
+		}
+		if !arenaHasEscapedLeftBoundary(s, start) || (end < len(s) && isArenaWordByte(s[end])) {
+			continue
+		}
+		b.WriteString(s[last:start])
+		b.WriteString(replFn(s[start:end]))
+		last = end
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// RedactSecrets strips common API key, Bearer/Basic token, password, and credential
+// patterns (including escaped JSON, \u0022, and URL-encoded %22 quotes) from text
+// before it is written to any report artifact.
+func RedactSecrets(s string) string {
+	out := arenaRedactKeyValueSecrets(s)
+	out = arenaReplaceWithEscapedBoundary(out, arenaAuthRe, func(m string) string {
+		if idx := strings.IndexByte(m, ':'); idx >= 0 {
+			j := idx + 1
+			for j < len(m) && (m[j] == ' ' || m[j] == '\t') {
+				j++
+			}
+			return m[:j] + "[REDACTED]"
+		}
+		return "[REDACTED]"
+	})
+	out = arenaReplaceWithEscapedBoundary(out, arenaBearerRe, func(m string) string {
+		return m[:6] + " [REDACTED]"
+	})
+	out = arenaReplaceWithEscapedBoundary(out, arenaBasicRe, func(m string) string {
+		return m[:5] + " [REDACTED]"
+	})
+	out = arenaReplaceWithEscapedBoundary(out, arenaPrefixRe, func(string) string {
+		return "[REDACTED]"
+	})
+	out = arenaURLCred.ReplaceAllString(out, `${1}[REDACTED]@`)
 	return out
 }
 

@@ -57,7 +57,146 @@ type DoctorReport struct {
 	DisplayErr           string              `json:"display_err,omitempty"`
 	KeyEnvPresent        map[string]bool     `json:"key_env_present"`
 	SandboxCount         int                 `json:"sandbox_count"`
+	FixCommands          []string            `json:"fix_commands,omitempty"`
 	Healthy              bool                `json:"healthy"`
+}
+
+func appendUniqueDoctorFixCommand(dst []string, cmd string) []string {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || slices.Contains(dst, cmd) {
+		return dst
+	}
+	return append(dst, cmd)
+}
+
+func doctorLinuxLayerShellPresent() bool {
+	exact := []string{
+		"/usr/lib/libgtk4-layer-shell.so",
+		"/usr/lib/libgtk4-layer-shell.so.0",
+		"/usr/lib64/libgtk4-layer-shell.so",
+		"/usr/lib64/libgtk4-layer-shell.so.0",
+		"/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so",
+		"/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0",
+		"/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so",
+		"/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so.0",
+		"/usr/local/lib/libgtk4-layer-shell.so",
+		"/usr/local/lib/libgtk4-layer-shell.so.0",
+	}
+	for _, p := range exact {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	for _, pat := range []string{"/usr/lib/*/libgtk4-layer-shell.so*", "/usr/lib*/libgtk4-layer-shell.so*"} {
+		if matches, err := filepath.Glob(pat); err == nil && len(matches) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func doctorLinuxLayerShellFixCommand() string {
+	if raw, err := os.ReadFile("/etc/os-release"); err == nil {
+		lower := strings.ToLower(string(raw))
+		switch {
+		case strings.Contains(lower, "id=ubuntu") || strings.Contains(lower, "id=debian") || strings.Contains(lower, "id_like=debian") || strings.Contains(lower, "id_like=\"debian"):
+			return "sudo apt install libgtk4-layer-shell0"
+		case strings.Contains(lower, "id=arch") || strings.Contains(lower, "id=manjaro") || strings.Contains(lower, "id=cachyos") || strings.Contains(lower, "id=endeavouros") || strings.Contains(lower, "id_like=arch"):
+			return "sudo pacman -S gtk4-layer-shell"
+		case strings.Contains(lower, "id=fedora") || strings.Contains(lower, "id=rhel") || strings.Contains(lower, "id=centos") || strings.Contains(lower, "id=rocky") || strings.Contains(lower, "id=almalinux") || strings.Contains(lower, "id_like=\"rhel") || strings.Contains(lower, "id_like=fedora"):
+			return "sudo dnf install gtk4-layer-shell"
+		}
+	}
+	return "sudo apt install libgtk4-layer-shell0  # or: sudo pacman -S gtk4-layer-shell / sudo dnf install gtk4-layer-shell"
+}
+
+func doctorLinuxDevInputReadable() (present bool, readable bool) {
+	events, err := filepath.Glob("/dev/input/event*")
+	if err != nil || len(events) == 0 {
+		return false, true
+	}
+	permDenied := false
+	for _, ev := range events {
+		f, oErr := os.Open(ev)
+		if oErr == nil {
+			_ = f.Close()
+			return true, true
+		}
+		if errors.Is(oErr, os.ErrPermission) {
+			permDenied = true
+		}
+	}
+	return true, !permDenied
+}
+
+func doctorLinuxWaylandPortalPresent() bool {
+	for _, p := range []string{
+		"/usr/libexec/xdg-desktop-portal",
+		"/usr/lib/xdg-desktop-portal",
+		"/usr/lib/xdg-desktop-portal/xdg-desktop-portal",
+		"/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+type doctorFixInput struct {
+	goos            string
+	configValid     bool
+	screenRecording string
+	microphone      string
+	axTrusted       bool
+	linuxSession    observe.LinuxSessionKind
+	devInputPresent bool
+	devInputOK      bool
+	layerShellOK    bool
+	waylandPortalOK bool
+}
+
+func collectDoctorFixCommands(in doctorFixInput) []string {
+	var cmds []string
+	switch in.goos {
+	case "linux":
+		if in.linuxSession == observe.LinuxSessionHeadless {
+			cmds = appendUniqueDoctorFixCommand(cmds, "export WAYLAND_DISPLAY=wayland-0")
+		}
+		if in.devInputPresent && !in.devInputOK {
+			cmds = appendUniqueDoctorFixCommand(cmds, "sudo usermod -aG input $USER && newgrp input")
+		}
+		if !in.layerShellOK {
+			cmds = appendUniqueDoctorFixCommand(cmds, doctorLinuxLayerShellFixCommand())
+		}
+		if in.linuxSession != observe.LinuxSessionHeadless && in.linuxSession != observe.LinuxSessionX11 && !in.waylandPortalOK {
+			cmds = appendUniqueDoctorFixCommand(cmds, "systemctl --user status xdg-desktop-portal")
+		}
+		if !in.configValid {
+			cmds = appendUniqueDoctorFixCommand(cmds, "mv \"$HOME/.config/DiveMakeup/config.json\" \"$HOME/.config/DiveMakeup/config.json.bak\"")
+		}
+	case "darwin":
+		if in.screenRecording == string(mygoadapter.PermissionDenied) || in.screenRecording == string(mygoadapter.PermissionNotDetermined) {
+			cmds = appendUniqueDoctorFixCommand(cmds, "tccutil reset ScreenCapture com.webcasa.divemakeup && open \"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture\"")
+		}
+		if !in.axTrusted {
+			cmds = appendUniqueDoctorFixCommand(cmds, "open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\"")
+		}
+		if in.microphone == string(mygoadapter.PermissionDenied) {
+			cmds = appendUniqueDoctorFixCommand(cmds, "open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone\"")
+		}
+		if !in.configValid {
+			cmds = appendUniqueDoctorFixCommand(cmds, "mv \"$HOME/Library/Application Support/DiveMakeup/config.json\" \"$HOME/Library/Application Support/DiveMakeup/config.json.bak\"")
+		}
+	case "windows":
+		if in.microphone == string(mygoadapter.PermissionDenied) {
+			cmds = appendUniqueDoctorFixCommand(cmds, "start ms-settings:privacy-microphone")
+		}
+		if !in.configValid {
+			cmds = appendUniqueDoctorFixCommand(cmds, "move \"%APPDATA%\\DiveMakeup\\config.json\" \"%APPDATA%\\DiveMakeup\\config.json.bak\"")
+		}
+	}
+	return cmds
 }
 
 // RunDoctor executes read-only offline diagnostics without starting GUI windows or contacting networks.
@@ -116,6 +255,21 @@ func RunDoctor(ctx context.Context, configPath string) DoctorReport {
 	} else {
 		populateDoctorDisplayReport(&rep, cfg.Share, displays)
 	}
+
+	fixIn := doctorFixInput{
+		goos:            runtime.GOOS,
+		configValid:     rep.ConfigValid,
+		screenRecording: rep.ScreenRecording,
+		microphone:      rep.Microphone,
+		axTrusted:       observe.IsAccessibilityTrusted(),
+	}
+	if runtime.GOOS == "linux" {
+		fixIn.linuxSession = observe.DetectLinuxDesktopSession(nil)
+		fixIn.devInputPresent, fixIn.devInputOK = doctorLinuxDevInputReadable()
+		fixIn.layerShellOK = doctorLinuxLayerShellPresent()
+		fixIn.waylandPortalOK = doctorLinuxWaylandPortalPresent()
+	}
+	rep.FixCommands = collectDoctorFixCommands(fixIn)
 
 	rep.Healthy = rep.ConfigValid &&
 		rep.SandboxCount == 3 &&

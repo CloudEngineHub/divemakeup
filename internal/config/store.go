@@ -259,6 +259,63 @@ func (s *Store) Save(cfg Config) error {
 	return nil
 }
 
+// Update atomically executes read -> mutator -> validate -> atomic write while holding both
+// the per-path in-process mutex and the cross-process lockfile. It refuses to overwrite
+// unreadable, symlinked, oversized, corrupt, or unsupported future-schema config files.
+func (s *Store) Update(mutator func(*Config) error) (Config, error) {
+	if mutator == nil {
+		return Config{}, fmt.Errorf("%w: nil config mutator", ErrInvalidConfig)
+	}
+
+	mu := lockForPath(s.path)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return Config{}, fmt.Errorf("config: create dir: %w", err)
+	}
+	unlock, err := s.acquireCrossProcessLock()
+	if err != nil {
+		return Config{}, err
+	}
+	defer unlock()
+
+	cfg := DefaultConfig()
+	raw, _, readErr := readBoundedFileWithInfo(s.path, maxConfigBytes)
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return Config{}, fmt.Errorf("config: refusing to update unreadable config: %w", readErr)
+		}
+	} else {
+		parsed, _, parseErr := ParseStoreJSON(raw)
+		if parseErr != nil {
+			return Config{}, fmt.Errorf("%w: refusing to update corrupt or unsupported config (%s)", ErrInvalidConfig, sanitizeRecoveryReason(parseErr))
+		}
+		cfg = parsed
+	}
+
+	if err := mutator(&cfg); err != nil {
+		return Config{}, err
+	}
+	data, err := marshalConfigFile(cfg)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := rejectExistingSymlink(s.path); err != nil {
+		return Config{}, err
+	}
+	tmpPath, err := s.writeTempLocked(data)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return Config{}, fmt.Errorf("config: atomic rename: %w", err)
+	}
+	syncParentDir(filepath.Dir(s.path))
+	return cfg.Clone(), nil
+}
+
 func marshalConfigFile(cfg Config) ([]byte, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err

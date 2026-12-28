@@ -44,6 +44,7 @@ var (
 const (
 	MsgActionProposal       = "action.proposal"
 	MsgActionResult         = "action.result"
+	MsgActionPreHover       = "action.pre_hover"
 	MsgCancelAction         = "action.cancel"
 	MsgApprovalDecision     = "approval.decision"
 	MsgApprovalChallenge    = "approval.challenge"
@@ -559,6 +560,9 @@ func roleAllowsMessage(role domain.PrincipalRole, msgType string) bool {
 	case MsgBrokerObserve:
 		// Read-only broker observation is permitted strictly for RoleMCP and RoleRuntime (never RoleUI, RoleApproval, or RoleSupervisor).
 		return role == domain.RoleMCP || role == domain.RoleRuntime
+	case MsgActionPreHover:
+		// Strictly read-only streaming anticipation hint emitted solely by RoleRuntime.
+		return role == domain.RoleRuntime
 	case MsgActionProposal, MsgActionResult, MsgCancelAction, MsgLeaseAcquire, MsgLeaseRelease:
 		// Strict ADR-0003/0004 separation: ONLY RoleRuntime and RoleMCP may hold write leases, propose, poll action results, or cancel.
 		return role == domain.RoleRuntime || role == domain.RoleMCP

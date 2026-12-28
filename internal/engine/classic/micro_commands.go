@@ -3,6 +3,7 @@ package classic
 import (
 	"math"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
@@ -1081,4 +1082,326 @@ func toggleElementMatchesRequestedTarget(el *grounding.Element, requestedTarget 
 		return true
 	}
 	return false
+}
+
+var namedClickShowNumbersPhrases = map[string]struct{}{
+	"show numbers":         {},
+	"show number badges":   {},
+	"hide numbers":         {},
+	"hide number badges":   {},
+	"display numbers":      {},
+	"number overlay":       {},
+	"显示数字":                 {},
+	"显示编号":                 {},
+	"隐藏数字":                 {},
+	"顯示數字":                 {},
+	"顯示編號":                 {},
+	"隱藏數字":                 {},
+	"番号を表示":                {},
+	"番号を非表示":               {},
+	"nummern anzeigen":     {},
+	"nummern ausblenden":   {},
+	"번호 표시":                {},
+	"번호 숨기기":               {},
+	"mostrar números":      {},
+	"mostrar numeros":      {},
+	"ocultar números":      {},
+	"afficher les numéros": {},
+	"afficher les numeros": {},
+	"masquer les numéros":  {},
+}
+
+var namedClickCompoundTokens = []string{
+	" and then ", " and ", " then ", " after that ",
+	"然后", "然後", "再", "并", "並", "并且", "並且", "接着", "接著", "之后", "之後",
+	"それから", "そして", "次に",
+	" und dann ", " und ", " dann ",
+	"그리고", "다음에", "그 다음",
+	" y luego ", " luego ", " y después ", " después ", " y ",
+	" et puis ", " puis ", " ensuite ", " et ",
+}
+
+var namedClickDeicticTargets = map[string]struct{}{
+	"it": {}, "this": {}, "that": {}, "here": {}, "there": {},
+	"它": {}, "这个": {}, "這個": {}, "那个": {}, "那個": {}, "这里": {}, "這裡": {}, "那里": {}, "那裡": {},
+	"これ": {}, "それ": {}, "ここ": {},
+	"es": {}, "das": {}, "dies": {}, "hier": {},
+	"이것": {}, "그것": {}, "여기": {},
+	"esto": {}, "eso": {}, "aquí": {}, "aqui": {},
+	"ça": {}, "ca": {}, "ceci": {}, "cela": {}, "ici": {},
+}
+
+func stripSurroundingQuotesBrackets(s string) string {
+	cur := strings.TrimSpace(s)
+	pairs := [][2]rune{
+		{'"', '"'},
+		{'\'', '\''},
+		{'“', '”'},
+		{'‘', '’'},
+		{'「', '」'},
+		{'『', '』'},
+		{'【', '】'},
+		{'[', ']'},
+		{'(', ')'},
+		{'（', '）'},
+		{'«', '»'},
+		{'`', '`'},
+	}
+	for {
+		runes := []rune(cur)
+		if len(runes) < 2 {
+			break
+		}
+		first, last := runes[0], runes[len(runes)-1]
+		stripped := false
+		for _, p := range pairs {
+			if first == p[0] && last == p[1] {
+				cur = strings.TrimSpace(string(runes[1 : len(runes)-1]))
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	return cur
+}
+
+func stripPrefixFold(s, prefix string) (string, bool) {
+	pLen := utf8.RuneCountInString(prefix)
+	sr := []rune(s)
+	if len(sr) < pLen {
+		return "", false
+	}
+	if strings.EqualFold(string(sr[:pLen]), prefix) {
+		return strings.TrimSpace(string(sr[pLen:])), true
+	}
+	return "", false
+}
+
+func stripSuffixFold(s, suffix string) (string, bool) {
+	sLen := utf8.RuneCountInString(suffix)
+	sr := []rune(s)
+	if len(sr) < sLen {
+		return "", false
+	}
+	if strings.EqualFold(string(sr[len(sr)-sLen:]), suffix) {
+		return strings.TrimSpace(string(sr[:len(sr)-sLen])), true
+	}
+	return "", false
+}
+
+func isNumericOnlyClickTarget(label string) bool {
+	hasDigit := false
+	for _, r := range label {
+		if unicode.IsDigit(r) {
+			hasDigit = true
+			continue
+		}
+		if unicode.IsSpace(r) || r == '#' || r == '.' || r == '-' || r == '+' {
+			continue
+		}
+		return false
+	}
+	return hasDigit
+}
+
+func isURLOrBareDomainTarget(label string) bool {
+	lower := strings.ToLower(strings.TrimSpace(label))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "://") || strings.HasPrefix(lower, "www.") || strings.HasPrefix(lower, "mailto:") {
+		return true
+	}
+	if !bareDomainRe.MatchString(lower) || strings.Contains(lower, "..") {
+		return false
+	}
+	hostPart := lower
+	if slash := strings.IndexByte(hostPart, '/'); slash >= 0 {
+		return true
+	}
+	if dot := strings.LastIndexByte(hostPart, '.'); dot >= 0 {
+		if _, isNonDomain := nonDomainSuffixes[hostPart[dot:]]; isNonDomain {
+			return false
+		}
+	}
+	return true
+}
+
+func hasNamedClickCompound(s string) bool {
+	if strings.ContainsAny(s, ",，;；\r\n") {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for _, tok := range namedClickCompoundTokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "://") || strings.Contains(lower, "http://") || strings.Contains(lower, "https://") {
+		return true
+	}
+	return false
+}
+
+// MatchNamedControlClickCommand recognizes short, single-step explicit named control click /
+// double-click utterances across 8 locales (EN, ZH-CN, ZH-TW, JA, DE, KO, ES, FR) while strictly
+// rejecting compound prompts, URLs/domains, >40-rune labels, numeric badge targets, number-badge
+// toggles, hover commands, deferred click-it commands, and existing MatchDesktopMicroCommand commands.
+func MatchNamedControlClickCommand(goal string) (targetLabel string, clickKind domain.ActionKind, ok bool) {
+	trimmed := strings.TrimSpace(goal)
+	if trimmed == "" || strings.ContainsAny(trimmed, "?？\r\n") {
+		return "", "", false
+	}
+	if _, _, isMicro := MatchDesktopMicroCommand(trimmed, runtime.GOOS); isMicro {
+		return "", "", false
+	}
+	if _, _, isHover := MatchHoverTargetCommand(trimmed); isHover {
+		return "", "", false
+	}
+	if _, isDeferred := MatchDeferredClickItCommand(trimmed); isDeferred {
+		return "", "", false
+	}
+
+	core := stripPolitePrefix(trimmed)
+	core = strings.TrimSpace(strings.TrimRight(core, "。！!."))
+	if core == "" {
+		return "", "", false
+	}
+	lowerCore := strings.ToLower(core)
+	if _, isShow := namedClickShowNumbersPhrases[lowerCore]; isShow {
+		return "", "", false
+	}
+	if hasNamedClickCompound(core) {
+		return "", "", false
+	}
+
+	rawTarget := ""
+	kind := domain.ActionClick
+	matched := false
+
+	// Double-click prefixes (ordered longest-first before single-click prefixes).
+	doublePrefixes := []string{
+		// EN
+		"double-click on ", "double click on ", "double-click ", "double click ", "doubleclick ",
+		// ES
+		"haz doble clic en ", "haga doble clic en ", "doble clic en ", "doble click en ",
+		// FR
+		"double-cliquez sur ", "double-clique sur ", "double clique sur ", "double-cliquer sur ", "double cliquer sur ",
+		// DE
+		"doppelklicken sie auf ", "doppelklicke auf ", "doppelklick auf ",
+		// ZH-CN / ZH-TW
+		"双击一下", "雙擊一下", "双击", "雙擊",
+		// JA
+		"ダブルクリックして", "ダブルクリック:", "ダブルクリック：", "ダブルクリック ", "ダブルクリック",
+		// KO
+		"더블클릭 ", "더블 클릭 ",
+	}
+	for _, p := range doublePrefixes {
+		if rest, m := stripPrefixFold(core, p); m {
+			rawTarget = rest
+			kind = domain.ActionDoubleClick
+			matched = true
+			break
+		}
+	}
+
+	// Double-click suffixes (JA / DE / KO).
+	if !matched {
+		doubleSuffixes := []string{
+			// JA
+			"をダブルクリックしてください", "をダブルクリックして", "をダブルクリック",
+			"ダブルクリックしてください", "ダブルクリックして", "ダブルクリック",
+			// DE
+			" doppelklicken", " doppelt anklicken",
+			// KO
+			" 더블클릭해 주세요", " 더블클릭해주세요", " 더블클릭해", " 더블클릭",
+			" 더블 클릭해", " 더블 클릭", "더블클릭", "더블 클릭",
+		}
+		for _, sfx := range doubleSuffixes {
+			if rest, m := stripSuffixFold(core, sfx); m {
+				rawTarget = rest
+				kind = domain.ActionDoubleClick
+				matched = true
+				break
+			}
+		}
+	}
+
+	// Single-click prefixes (EN / ES / FR / DE / ZH-CN / ZH-TW).
+	if !matched {
+		singlePrefixes := []string{
+			// EN
+			"click on ", "click ", "tap on ", "tap ", "press ",
+			// ES
+			"haz click en ", "haz clic en ", "haga clic en ", "click en ", "clic en ",
+			"presiona en ", "presiona ", "pulsa en ", "pulsa ", "toca en ", "toca ",
+			// FR
+			"cliquez sur ", "clique sur ", "cliquer sur ",
+			"appuyez sur ", "appuie sur ", "appuyer sur ",
+			"touchez ", "touche ",
+			// DE
+			"klicken sie auf ", "klicke auf ", "klick auf ", "drücke auf ", "drücke ", "tippe auf ",
+			// ZH-CN / ZH-TW
+			"点击一下", "點一下", "点一下", "點擊一下", "点击", "點擊", "点", "點", "按一下", "按",
+		}
+		for _, p := range singlePrefixes {
+			if rest, m := stripPrefixFold(core, p); m {
+				rawTarget = rest
+				kind = domain.ActionClick
+				matched = true
+				break
+			}
+		}
+	}
+
+	// Single-click suffixes (JA / DE / KO).
+	if !matched {
+		singleSuffixes := []string{
+			// JA
+			"をクリックしてください", "をクリックして", "をクリック",
+			"を押してください", "を押して", "を押す",
+			"をタップしてください", "をタップして", "をタップ",
+			// DE
+			" anklicken", " klicken", " drücken", " tippen",
+			// KO
+			" 클릭해 주세요", " 클릭해주세요", " 클릭해", " 클릭",
+			" 눌러 주세요", " 눌러주세요", " 누르기", " 눌러",
+			" 탭해 주세요", " 탭해", " 탭",
+			"클릭", "누르기",
+		}
+		for _, sfx := range singleSuffixes {
+			if rest, m := stripSuffixFold(core, sfx); m {
+				if rest2, hasAuf := stripPrefixFold(rest, "auf "); hasAuf && rest2 != "" {
+					rest = rest2
+				}
+				rawTarget = rest
+				kind = domain.ActionClick
+				matched = true
+				break
+			}
+		}
+	}
+
+	if !matched {
+		return "", "", false
+	}
+
+	label := stripSurroundingQuotesBrackets(rawTarget)
+	if label == "" || utf8.RuneCountInString(label) > 40 {
+		return "", "", false
+	}
+	lowerLabel := strings.ToLower(label)
+	if _, isDeictic := namedClickDeicticTargets[lowerLabel]; isDeictic {
+		return "", "", false
+	}
+	if isNumericOnlyClickTarget(label) {
+		return "", "", false
+	}
+	if isURLOrBareDomainTarget(label) {
+		return "", "", false
+	}
+	return label, kind, true
 }

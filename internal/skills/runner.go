@@ -36,6 +36,9 @@ var (
 	// ErrGuideOnlyMode rejects assisted action proposal construction while running in read-only guide_only mode.
 	ErrGuideOnlyMode = errors.New("skills: action proposals are disabled in guide_only / M1 read-only mode")
 
+	// ErrDryRunNoWrite rejects action proposal construction while running in dry_run visual-preview mode.
+	ErrDryRunNoWrite = errors.New("skills: dry-run mode previews visual cues only (zero OS writes)")
+
 	// ErrSkillCompleted indicates no remaining steps exist in the skill session.
 	ErrSkillCompleted = errors.New("skills: session has already completed or aborted")
 
@@ -46,8 +49,15 @@ var (
 // SessionOptions configures a SkillSession state machine.
 type SessionOptions struct {
 	// M1Only enforces strict read-only tutoring (cmd/dive & MAS App Sandbox).
-	// Any assisted_confirm skill is automatically downgraded to guide_only!
+	// Any assisted_confirm or auto_replay skill is automatically downgraded to guide_only!
 	M1Only bool
+
+	// DryRun forces visual-preview-only execution (zero OS writes regardless of skill mode).
+	DryRun bool
+
+	// VerifiedLocalState indicates the user_local skill has passed local dry-run verification.
+	// Auto-replay requires TrustUserLocal + VerifiedLocalState + !M1Only + !DryRun.
+	VerifiedLocalState bool
 
 	// AllowWorkspaceUntrusted and ApprovedWorkspaceSHA256 must BOTH be supplied to run a
 	// workspace_untrusted skill (fail-closed T4 defense).
@@ -67,6 +77,7 @@ type StepObservation struct {
 	BeforeWindow    domain.WindowIdentity
 	ActiveWindow    domain.WindowIdentity
 	Elements        []grounding.Element
+	OCRBlocks       []OCRTextBlock
 	InitialAXLabel  string
 	ObservedAXLabel string
 	BeforeFrame     *image.RGBA
@@ -120,7 +131,7 @@ type SkillActionProposalRequest struct {
 	AnchorSource            string
 	RiskCeiling             domain.ActionRisk
 	SkillTaint              bool // ALWAYS true so SafetyBroker enforces conservative approval!
-	RequireExplicitApproval bool // ALWAYS true!
+	RequireExplicitApproval bool // True unless verified user_local auto_replay (SafetyBroker L3 floor still applies!).
 }
 
 // SkillSession orchestrates deterministic step-by-step execution of a single Desktop Skill.
@@ -128,6 +139,8 @@ type SkillSession struct {
 	mu                    sync.Mutex
 	doc                   *SkillDocument
 	m1Only                bool
+	dryRun                bool
+	verifiedLocalState    bool
 	effectiveMode         ExecutionMode
 	downgradedToGuideOnly bool
 	skillTaint            bool
@@ -173,13 +186,22 @@ func NewSkillSession(doc *SkillDocument, opts SessionOptions) (*SkillSession, er
 		}
 		effective = ExecModeGuideOnly
 	}
-	if cp.Trust == TrustWorkspaceUntrusted && effective != ExecModeGuideOnly {
+	if effective == ExecutionModeAutoReplay && (cp.Trust != TrustUserLocal || cp.Unverified || !opts.VerifiedLocalState) {
+		// Remote signed catalog, workspace untrusted, built-in, unknown trust tiers,
+		// or unverified user_local skills NEVER run auto_replay.
 		effective = ExecModeGuideOnly
 		downgraded = true
 	}
-	if opts.M1Only && effective != ExecModeGuideOnly {
+	if cp.Trust == TrustWorkspaceUntrusted && effective != ExecModeGuideOnly && effective != ExecutionModeDryRun {
 		effective = ExecModeGuideOnly
 		downgraded = true
+	}
+	if opts.M1Only && effective != ExecModeGuideOnly && effective != ExecutionModeDryRun {
+		effective = ExecModeGuideOnly
+		downgraded = true
+	}
+	if opts.DryRun {
+		effective = ExecutionModeDryRun
 	}
 
 	bound, secrets, err := bindSkillParameters(cp.Desktop.Parameters, opts.Parameters)
@@ -201,6 +223,8 @@ func NewSkillSession(doc *SkillDocument, opts SessionOptions) (*SkillSession, er
 	return &SkillSession{
 		doc:                   cp,
 		m1Only:                opts.M1Only,
+		dryRun:                opts.DryRun || effective == ExecutionModeDryRun,
+		verifiedLocalState:    opts.VerifiedLocalState,
 		effectiveMode:         effective,
 		downgradedToGuideOnly: downgraded,
 		skillTaint:            skillTaint,
@@ -367,7 +391,7 @@ func (s *SkillSession) evaluatePreconditionLocked(step SkillStep, win domain.Win
 }
 
 // ResolveCurrentStepAnchor resolves the target screen rectangle for the active step using
-// the 3-tier resilient fallback chain: AX -> VLM (+ optional 2x ZoomCropHint) -> RelativeROI.
+// the 3-tier resilient fallback chain: AX -> OCR (zero-token local) -> VLM (+ optional 2x ZoomCropHint) -> RelativeROI.
 // Fails closed if any resolved target overlaps a sensitive/password control.
 func (s *SkillSession) ResolveCurrentStepAnchor(ctx context.Context, obs StepObservation) (domain.Rect, string, error) {
 	s.mu.Lock()
@@ -406,7 +430,16 @@ func ResolveStepAnchor(
 		}
 	}
 
-	// Tier 2: VLM semantic localization with optional 2x dense-UI CropAndZoomJPEG.
+	// Tier 2: Local native OCR text match ($0 cloud tokens, zero network).
+	if !strictAXOnly && anc.OCR != nil && len(obs.OCRBlocks) > 0 {
+		if rect, ok, err := matchOCRAnchor(anc.OCR, anc.RelativeROI, obs.ActiveWindow.Bounds, obs.OCRBlocks, obs.Elements, obs.SensitiveRects); err != nil {
+			return domain.Rect{}, "", err
+		} else if ok {
+			return rect, "ocr_native", nil
+		}
+	}
+
+	// Tier 3: VLM semantic localization with optional 2x dense-UI CropAndZoomJPEG.
 	if !strictAXOnly && anc.VLM != nil && vlm != nil && len(obs.FrameJPEG) > 0 {
 		if anc.VLM.ZoomCropHint && anc.RelativeROI != nil && obs.ActiveWindow.Bounds.Valid() {
 			cropROI, err := anc.RelativeROI.ProjectToRect(obs.ActiveWindow.Bounds)
@@ -717,18 +750,31 @@ func (s *SkillSession) AdvanceWithObservation(obs StepObservation) (StepAdvanceR
 	}, nil
 }
 
-// BuildActionProposal constructs a broker-gated SkillActionProposalRequest for M1.5 assisted_confirm mode.
-// Strictly refuses in M1 / guide_only mode, NEVER executes OS input, and ALWAYS stamps SkillTaint=true
-// and RequireExplicitApproval=true so SafetyBroker + cmd/dive-approval remain authoritative.
+// BuildActionProposal constructs a broker-gated SkillActionProposalRequest for M1.5 assisted_confirm
+// or verified user_local auto_replay modes. Refuses dry_run with ErrDryRunNoWrite and guide_only / M1
+// with ErrGuideOnlyMode, NEVER executes OS input, and ALWAYS stamps SkillTaint=true so SafetyBroker
+// enforces the active ApprovalTier and all L3 hard floors.
 func (s *SkillSession) BuildActionProposal(ctx context.Context, obs StepObservation) (*SkillActionProposalRequest, error) {
 	s.mu.Lock()
-	if s.m1Only || s.effectiveMode != ExecModeAssistedConfirm {
+	if s.dryRun || s.effectiveMode == ExecutionModeDryRun {
+		s.mu.Unlock()
+		return nil, ErrDryRunNoWrite
+	}
+	if s.m1Only || (s.effectiveMode != ExecModeAssistedConfirm && s.effectiveMode != ExecutionModeAutoReplay) {
 		s.mu.Unlock()
 		return nil, ErrGuideOnlyMode
 	}
 	if s.completed || s.aborted || s.currentStep >= len(s.doc.Desktop.Steps) {
 		s.mu.Unlock()
 		return nil, ErrSkillCompleted
+	}
+	requireApproval := true
+	if s.effectiveMode == ExecutionModeAutoReplay &&
+		s.doc.Trust == TrustUserLocal &&
+		s.verifiedLocalState &&
+		!s.m1Only &&
+		!s.dryRun {
+		requireApproval = false
 	}
 	stepIdx := s.currentStep
 	step := s.doc.Desktop.Steps[stepIdx]
@@ -776,7 +822,7 @@ func (s *SkillSession) BuildActionProposal(ctx context.Context, obs StepObservat
 		AnchorSource:            source,
 		RiskCeiling:             riskCeiling,
 		SkillTaint:              true,
-		RequireExplicitApproval: true,
+		RequireExplicitApproval: requireApproval,
 	}, nil
 }
 
@@ -987,6 +1033,133 @@ func matchAXAnchor(ax *AXAnchor, elements []grounding.Element, sensitiveRects []
 		return domain.Rect{}, false, grounding.ErrHitTestSensitiveTarget
 	}
 	return best.Bounds, true, nil
+}
+
+func matchOCRAnchor(
+	ocr *OCRAnchor,
+	relROI *RelativeROI,
+	activeWinBounds domain.Rect,
+	blocks []OCRTextBlock,
+	elements []grounding.Element,
+	sensitiveRects []domain.Rect,
+) (domain.Rect, bool, error) {
+	if ocr == nil || len(ocr.TextContains) == 0 || len(blocks) == 0 {
+		return domain.Rect{}, false, nil
+	}
+	var needles []string
+	for _, raw := range ocr.TextContains {
+		if norm := normalizeOCRText(raw); norm != "" {
+			needles = append(needles, norm)
+		}
+	}
+	if len(needles) == 0 {
+		return domain.Rect{}, false, nil
+	}
+
+	var candidates []OCRTextBlock
+	sawSensitiveMatch := false
+	for _, blk := range blocks {
+		if !blk.Bounds.Valid() {
+			continue
+		}
+		if !isFinite(blk.Confidence) || blk.Confidence < MinOCRConfidence {
+			continue
+		}
+		normText := normalizeOCRText(blk.Text)
+		if normText == "" {
+			continue
+		}
+		if !matchesOCRNeedles(normText, needles, ocr.ExactMatch) {
+			continue
+		}
+		if overlapsAnyRect(blk.Bounds, sensitiveRects) {
+			sawSensitiveMatch = true
+			continue
+		}
+		candidates = append(candidates, blk)
+	}
+
+	if len(candidates) == 0 {
+		if sawSensitiveMatch {
+			return domain.Rect{}, false, grounding.ErrHitTestSensitiveTarget
+		}
+		return domain.Rect{}, false, nil
+	}
+
+	if activeWinBounds.Valid() {
+		var inWin []OCRTextBlock
+		for _, c := range candidates {
+			center := domain.Point{X: c.Bounds.X + c.Bounds.Width/2, Y: c.Bounds.Y + c.Bounds.Height/2}
+			if activeWinBounds.Contains(center) {
+				inWin = append(inWin, c)
+			}
+		}
+		if len(inWin) == 0 {
+			return domain.Rect{}, false, nil
+		}
+		candidates = inWin
+	}
+
+	var hasROICenter bool
+	var roiCenter domain.Point
+	if relROI != nil && activeWinBounds.Valid() {
+		if proj, err := relROI.ProjectToRect(activeWinBounds); err == nil {
+			hasROICenter = true
+			roiCenter = domain.Point{X: proj.X + proj.Width/2, Y: proj.Y + proj.Height/2}
+		}
+	}
+
+	best := candidates[0]
+	for _, cand := range candidates[1:] {
+		if ocrCandidateBetter(cand, best, hasROICenter, roiCenter) {
+			best = cand
+		}
+	}
+	bestCenter := domain.Point{X: best.Bounds.X + best.Bounds.Width/2, Y: best.Bounds.Y + best.Bounds.Height/2}
+	if _, err := grounding.HitTest(bestCenter, elements); err != nil {
+		return domain.Rect{}, false, err
+	}
+	if overlapsAnyRect(best.Bounds, sensitiveRects) {
+		return domain.Rect{}, false, grounding.ErrHitTestSensitiveTarget
+	}
+	return best.Bounds, true, nil
+}
+
+func normalizeOCRText(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
+}
+
+func matchesOCRNeedles(normText string, needles []string, exact bool) bool {
+	for _, n := range needles {
+		if exact {
+			if normText == n {
+				return true
+			}
+		} else if strings.Contains(normText, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func ocrCandidateBetter(cand, best OCRTextBlock, hasROICenter bool, roiCenter domain.Point) bool {
+	if hasROICenter {
+		cd := distSq(domain.Point{X: cand.Bounds.X + cand.Bounds.Width/2, Y: cand.Bounds.Y + cand.Bounds.Height/2}, roiCenter)
+		bd := distSq(domain.Point{X: best.Bounds.X + best.Bounds.Width/2, Y: best.Bounds.Y + best.Bounds.Height/2}, roiCenter)
+		if math.Abs(cd-bd) > 1e-6 {
+			return cd < bd
+		}
+	}
+	if math.Abs(cand.Confidence-best.Confidence) > 1e-6 {
+		return cand.Confidence > best.Confidence
+	}
+	return cand.Bounds.Width*cand.Bounds.Height < best.Bounds.Width*best.Bounds.Height
+}
+
+func distSq(a, b domain.Point) float64 {
+	dx := a.X - b.X
+	dy := a.Y - b.Y
+	return dx*dx + dy*dy
 }
 
 func containsAnyFold(haystack string, needles []string) bool {

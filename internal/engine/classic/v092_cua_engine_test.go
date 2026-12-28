@@ -317,7 +317,7 @@ func TestV092SoMOverlayCoordinateMappingZeroPollutionAndMax48(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewEngine: %v", err)
 			}
-			res, err := eng.Run(context.Background(), "t-som", "click submit", 1)
+			res, err := eng.Run(context.Background(), "t-som", "click submit then check confirmation", 1)
 			if err != nil || res.Status != RunCompleted {
 				t.Fatalf("Run failed: res=%+v err=%v", res, err)
 			}

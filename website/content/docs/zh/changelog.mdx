@@ -1,15 +1,22 @@
 ---
 title: 版本更新日志
-description: Dive Makeup 重要里程碑变更汇总，覆盖 v0.5.0 架构与本地引擎至 v0.10.0 深浅水境重塑与 Skydive-Arena 真机评测。
+description: Dive Makeup 重要里程碑变更汇总，覆盖 v0.5.0 架构与本地引擎至 v0.10.1 跨平台修复与 TrustedRouter。
 icon: git
 ---
 
 全部正式发布包与 `SHA256SUMS.txt` 校验文件仅通过 [GitHub Releases](https://github.com/web-casa/divemakeup/releases) 发布。
 
-## 文档与技能目录更新（`2026-12-28`，`v0.10.0` 之后）
+## `v0.10.1`（`2026-12-28`）
 
+聚焦稳定性与社区反馈的维护版本，合入八项跨平台缺陷修复（`#39`–`#44`、`#46`、`#47`）、**TrustedRouter** OpenAI 兼容平台预设（PR `#48`）、第 **14** 个官方 Ed25519 签名桌面技能（`skydive-arena-challenge`）、全新首页 Hero 与全站文档整理。
+
+- **跨平台修复（`#39`–`#44`、`#46`、`#47`）**：分离 Linux `gtk-launch` 标准输入输出管道避免 `open_app` 挂起（`#39`）；统一并补充 MCP `divemakeup_propose_action` 滚轮方向文档（`#40`）；`dive-runtime` 先解析 OS 钥匙串凭据并等待提示静默期后再申请写租约，消除 macOS 误接管循环（`#41`）；Linux Wayland (KDE) 审批关闭动画期间最多 5 次重采样、8 语种区分 `"Target changed"` 并暴露第 10 个只读 MCP 工具 `divemakeup_action_result`（`#42`）；统一 Windows >1920×1080 HiDPI 视觉定位帧像素空间与桌面反投影（`#43`）；统一跨平台俄语 YCUKEN 西里尔单键映射并 fail-closed 拒绝未映射非拉丁字符（`#44`）；新增 `llama.cpp` `/v1/models` 与仅限 loopback 的 `/props` 视觉模态识别、缺失 `--mmproj` 明确报错、`<think>` 剥离与累计探针耗时（`#46`）；移除 Linux 透明 HUD 菜单栏与边框轮廓（`AutoHideMenuBar`、`inputWin` 作用域 `mygo.NewMenu(nil)`、`LinuxTransparentWindowGTKCSS` 与 `libgtk4-layer-shell0` / `gtk4-layer-shell` 推荐依赖）（`#47`）。
+- **速度、安全、后台零抢占 CUA 与原生离线 OCR 技能回放**：增强转义 JSON / `\u0022` / `%22` 密钥脱敏与 `!lowerILInjected` 双击接管防护；`FlexibleToolArguments`（兼容 `null`/对象/双重字符串化参数）与副作用失败后阻止误报 `done`；8 语种 0-Token 命名控件直点；`--doctor` 一行 `fix_commands` 与纯 `stdin` `--set-key`；`llama.cpp` 静态 GBNF `grammar`（含 400/422 自动回退）、紧凑 `@verb` 协议 + `lead_ms` 与只读流式 `MsgActionPreHover`；纯 Go 两帧 / 2×2 运动速度外推（`[MOTION_TRACKS]`）；`WindowLock` 下 macOS `SCContentFilter(desktopIndependentWindow)` 与 Windows `PrintWindow` 单窗抓图、Windows 纯 Go `IUIAutomation` 后台操作及跨 Agent 统一 `AppDomainPolicy`（`--policy-*`，`Deny` 无条件高于 `Allow`/`FullAuto`）；纯内存零落盘系统原生离线 OCR（`Vision` / `Windows.Media.Ocr`）驱动 `AX → ocr_native → VLM/RelativeROI` 与 `user_local` 录制技能三模式（`Dry-run / Guide / Auto Replay`，远程 14 个签名技能维持纯只读 `guide_only`）。
+- **TrustedRouter 平台预设（PR `#48`）**：原生 OpenAI 兼容预设（`api.trustedrouter.com/v1`），接入系统钥匙串槽位、8 语种界面文案并将 `/v1/models` 发现响应上限提升至 `8 MiB`。
 - **第 14 个官方签名桌面技能（`skydive-arena-challenge`）**：新增 Ed25519 离签、纯只读引导的 [Skydive-Arena 实时挑战技能](/zh/skills/skydive-arena-challenge)，配合在线竞技场零克隆开跑。
-- **新增官方文档页面**：上线完整的 [Skydive-Arena 真机黑盒评测](/zh/docs/benchmarks/skydive-arena) 报告与本版本更新日志页面。
+- **官网与文档体系整理**：上线全新分栏陶瓷工作台 Hero、完整的 [Skydive-Arena 真机黑盒评测](/zh/docs/benchmarks/skydive-arena) 专页、版本更新日志及 `web.casa` 开源组织页脚。
+
+[前往 GitHub Releases 查看 →](https://github.com/web-casa/divemakeup/releases/tag/v0.10.1)
 
 ---
 

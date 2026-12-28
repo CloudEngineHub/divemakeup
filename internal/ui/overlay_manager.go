@@ -1024,7 +1024,7 @@ func (m *OverlayManager) ApplyExecutionVisual(brokerEpoch uint64, displayID stri
 	switch cloned.Phase {
 	case "takeover", "idle":
 		m.resetLastExecPosLocked()
-	case "thinking", "pending_approval", "executing", "verifying":
+	case "thinking", "pre_hover", "pending_approval", "executing", "verifying":
 		if cloned.Target.Valid() {
 			if cloned.Phase == "executing" && effMotion == "full" &&
 				cloned.ActionKind != "drag" &&
@@ -1037,9 +1037,11 @@ func (m *OverlayManager) ApplyExecutionVisual(brokerEpoch uint64, displayID stri
 					cloned.GlideProgress = 0
 				}
 			}
-			m.lastExecPos = cloned.Target
-			m.lastExecDispID = targetID
-			m.hasLastExecPos = true
+			if cloned.Phase != "pre_hover" {
+				m.lastExecPos = cloned.Target
+				m.lastExecDispID = targetID
+				m.hasLastExecPos = true
+			}
 		}
 	}
 

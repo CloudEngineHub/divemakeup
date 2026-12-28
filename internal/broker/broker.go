@@ -278,6 +278,7 @@ type SafetyBroker struct {
 	journal                *ActionJournal
 	windowLockObserver     func(ctx context.Context) (domain.ObservationSnapshot, error)
 	observerFn             func(ctx context.Context, includeImage bool, maxEdge int) (domain.ObservationSnapshot, error)
+	observer               any
 	preDispatchSettleDelay time.Duration
 	postApprovalFocusWait  time.Duration
 	approvalSink           func(ApprovalPrompt)
@@ -320,6 +321,7 @@ type SafetyBroker struct {
 	challenges                map[string]*pendingChallenge
 	actions                   map[string]actionRecord
 	approvalPolicy            *ApprovalPolicyController
+	accessPolicy              *AppDomainPolicy
 	webTaint                  *WebTaintTracker
 	retryGuard                *DispatchedNoRetryGuard
 	observeTokens             *ObserveTokenStore
@@ -348,6 +350,8 @@ type Config struct {
 	AXSnapshotFn           func(ctx context.Context, pid int) (observe.AXSnapshot, error)
 	WindowLockObserver     func(ctx context.Context) (domain.ObservationSnapshot, error)
 	ObserverFn             func(ctx context.Context, includeImage bool, maxEdge int) (domain.ObservationSnapshot, error)
+	Observer               any
+	AccessPolicy           *AppDomainPolicy
 	SelfPIDs               []int
 	PreDispatchSettleDelay time.Duration // Clamped <= MaxPreDispatchSettleDelay (150ms); waits BEFORE final sample (Codex P0-2).
 	PostApprovalFocusWait  time.Duration // Clamped <= MaxPostApprovalFocusWait (400ms); bounded one-shot focus recovery after approval dismissal.
@@ -438,6 +442,7 @@ func NewSafetyBroker(cfg Config) (*SafetyBroker, error) {
 		journal:                NewActionJournal(defaultMaxJournalEntries),
 		windowLockObserver:     cfg.WindowLockObserver,
 		observerFn:             cfg.ObserverFn,
+		observer:               cfg.Observer,
 		preDispatchSettleDelay: settleDelay,
 		postApprovalFocusWait:  focusWait,
 		approvalSink:           cfg.ApprovalSink,
@@ -456,6 +461,7 @@ func NewSafetyBroker(cfg Config) (*SafetyBroker, error) {
 		challenges:             make(map[string]*pendingChallenge),
 		actions:                make(map[string]actionRecord),
 		approvalPolicy:         NewApprovalPolicyController(),
+		accessPolicy:           cfg.AccessPolicy,
 		webTaint:               &WebTaintTracker{},
 		retryGuard:             NewDispatchedNoRetryGuard(),
 		observeTokens:          NewObserveTokenStore(ObserveTokenTTL, MaxActiveObserveTokens, nowFn),
@@ -752,6 +758,36 @@ func (b *SafetyBroker) SetTakeoverMonitorHealthy(healthy bool) {
 	if prev && !healthy {
 		_ = b.HandleTakeover(domain.RevokeHealthUnhealthy, "takeover monitor became unhealthy")
 	}
+}
+
+// SetObserver installs an optional observer implementation (e.g. supporting CaptureLockedWindow
+// for zero-neighbor-pixel single-window capture under WindowLock).
+func (b *SafetyBroker) SetObserver(obs any) {
+	b.mu.Lock()
+	b.observer = obs
+	b.mu.Unlock()
+}
+
+func (b *SafetyBroker) observerObject() any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.observer
+}
+
+// SetAccessPolicy installs or replaces the unified cross-agent App & Domain Access Policy
+// and bumps policyRevision so pending approval challenges cannot bypass updated deny rules.
+func (b *SafetyBroker) SetAccessPolicy(pol *AppDomainPolicy) {
+	b.mu.Lock()
+	b.accessPolicy = pol
+	b.mu.Unlock()
+	b.BumpPolicyRevision()
+}
+
+// AccessPolicy returns the installed unified cross-agent App & Domain Access Policy (or nil).
+func (b *SafetyBroker) AccessPolicy() *AppDomainPolicy {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.accessPolicy
 }
 
 // ApprovalTier returns the active approval tier (defaulting to ApprovalTierStandard if unset).
@@ -1340,6 +1376,84 @@ func (b *SafetyBroker) LastActionVisual() *ipc.ActionVisualFeedback {
 	return cloneActionVisual(b.lastActionVisual)
 }
 
+func isAllowedPreHoverKind(kind string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(kind))
+	switch norm {
+	case "move", "click", "double_click", "right_click", "drag", "scroll", "hotkey", "type", "focus_window", "open_url", "open_app":
+		return norm, true
+	default:
+		return "", false
+	}
+}
+
+// SetActionPreHover records a strictly read-only visual anticipation hint
+// (Phase: "pre_hover", BadgeText: "Aiming") for the active epoch.
+// It NEVER moves the OS cursor, acquires a write lease, touches InputLedger, or executes any action,
+// and it ONLY updates ActionVisualFeedback when the current visual phase is "", "idle", or "pre_hover".
+func (b *SafetyBroker) SetActionPreHover(epoch uint64, req ipc.ActionPreHoverRequest) (bool, error) {
+	if b.draining.Load() {
+		return false, ErrBrokerDraining
+	}
+	if epoch == 0 || req.Epoch == 0 || epoch != req.Epoch {
+		return false, ErrStaleEpoch
+	}
+	if epoch != b.epochs.Current() || !b.epochs.IsValid(epoch) {
+		return false, ErrStaleEpoch
+	}
+	kind, ok := isAllowedPreHoverKind(req.ActionKind)
+	if !ok {
+		return false, fmt.Errorf("%w: unsupported pre_hover action_kind %q", ErrUnsupportedAction, req.ActionKind)
+	}
+	if !finiteFloat(req.TargetX) || !finiteFloat(req.TargetY) ||
+		math.Abs(req.TargetX) > maxCoordAbs || math.Abs(req.TargetY) > maxCoordAbs {
+		return false, fmt.Errorf("%w: pre_hover target coordinates must be finite and in bounds", ErrUnsupportedAction)
+	}
+	var rectCopy *domain.Rect
+	if req.TargetRect != nil {
+		r := *req.TargetRect
+		if !r.Valid() || math.Abs(r.X) > maxCoordAbs || math.Abs(r.Y) > maxCoordAbs ||
+			r.Width > maxCoordAbs || r.Height > maxCoordAbs {
+			return false, fmt.Errorf("%w: pre_hover target_rect invalid or out of bounds", ErrUnsupportedAction)
+		}
+		rectCopy = &r
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.draining.Load() {
+		return false, ErrBrokerDraining
+	}
+	if epoch != b.epochs.Current() || !b.epochs.IsValid(epoch) {
+		return false, ErrStaleEpoch
+	}
+	if b.hasActiveActionLocked() || len(b.challenges) > 0 {
+		return false, nil
+	}
+	if b.lastActionVisual != nil && b.lastActionVisual.Epoch >= epoch {
+		switch b.lastActionVisual.Phase {
+		case "", "idle", "pre_hover", "completed", "denied":
+		case "pending_approval", "executing", "takeover":
+			return false, nil
+		default:
+			return false, nil
+		}
+	}
+	b.actionVisualSeq++
+	b.lastActionVisual = &ipc.ActionVisualFeedback{
+		Seq:             b.actionVisualSeq,
+		Epoch:           epoch,
+		Phase:           "pre_hover",
+		ActionKind:      kind,
+		DisplayID:       sanitizeBadgeString(req.DisplayID, 128),
+		TargetX:         req.TargetX,
+		TargetY:         req.TargetY,
+		TargetRect:      rectCopy,
+		BadgeText:       "Aiming",
+		UpdatedAtUnixMs: b.nowFn().UTC().UnixMilli(),
+	}
+	return true, nil
+}
+
 func cloneActionVisual(src *ipc.ActionVisualFeedback) *ipc.ActionVisualFeedback {
 	if src == nil {
 		return nil
@@ -1779,6 +1893,13 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	if err := isWindowLockAllowedAction(b.WindowLock(), proposal.Action); err != nil {
 		return b.rejected(proposal, err.Error()), err
 	}
+	// Pre-flight unified cross-agent App & Domain Access Policy check for open_app / open_url
+	// across ALL safety modes (incl. relaxed_safe & full_auto) and ALL writer roles (RoleMCP & RoleRuntime).
+	if proposal.Action.Kind == domain.ActionOpenApp || proposal.Action.Kind == domain.ActionOpenURL {
+		if preVerdict := b.evaluateAccessPolicyForAction(proposal.Action, nil); preVerdict.Denied {
+			return b.rejected(proposal, ErrAccessDeniedByPolicy.Error()), ErrAccessDeniedByPolicy
+		}
+	}
 	if proposal.SessionID != b.sessionID {
 		return b.rejected(proposal, ErrNoWriteLease.Error()), ErrNoWriteLease
 	}
@@ -1943,6 +2064,13 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 		}
 	}
 
+	// Authoritative unified cross-agent App & Domain Access Policy check across ALL safety modes
+	// (Deny ALWAYS wins over Allow, AllowSession, RelaxedSafe, and FullAuto; Allow NEVER bypasses L3 floors).
+	accessVerdict := b.evaluateAccessPolicyForAction(proposal.Action, &targetWin)
+	if accessVerdict.Denied {
+		return failReserved(ErrAccessDeniedByPolicy.Error(), ErrAccessDeniedByPolicy)
+	}
+
 	// Phase 3 (v0.3.2): Deterministic 8-language/foreground/web-taint hard-floor enforcement (non-bypassable).
 	if b.webTaint != nil {
 		b.webTaint.ObserveWindow(obs.ActiveWindow)
@@ -1979,9 +2107,16 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 		riskEval.Reason = floorVerdict.Reason
 	}
 
-	needsApproval := floorVerdict.HardFloor || floorVerdict.RequireApproval ||
+	skipConservativeL2 := accessVerdict.Allowed && !accessVerdict.UnverifiedBrowserOrigin && !floorVerdict.HardFloor && tier != ApprovalTierStrict
+	if skipConservativeL2 && (!webTainted || proposal.Action.Kind == domain.ActionOpenURL) {
+		floorVerdict.RequireApproval = false
+	}
+	if accessVerdict.UnverifiedBrowserOrigin && !floorVerdict.HardFloor {
+		riskEval.Reason = "browser origin unverified while domain deny rules are active"
+	}
+	needsApproval := accessVerdict.UnverifiedBrowserOrigin || floorVerdict.HardFloor || floorVerdict.RequireApproval ||
 		(tier != ApprovalTierFullAuto && (riskEval.EffectiveRisk >= domain.RiskL3HighRisk ||
-			(b.conservativeMode.Load() && riskEval.EffectiveRisk >= domain.RiskL2Interactive)))
+			(b.conservativeMode.Load() && !skipConservativeL2 && riskEval.EffectiveRisk >= domain.RiskL2Interactive)))
 
 	if needsApproval {
 		if b.approvalSink == nil {
@@ -2903,6 +3038,9 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		tw := resolvedTargetWindow(proposal, verifiedObs)
 		visualTargetWin = &tw
 		visualLayout = verifiedObs.Layout
+	}
+	if b.evaluateAccessPolicyForAction(proposal.Action, visualTargetWin).Denied {
+		return failDispatch(ErrAccessDeniedByPolicy.Error(), ErrAccessDeniedByPolicy)
 	}
 
 	b.mu.Lock()
@@ -4308,6 +4446,9 @@ func validateActionSyntax(a domain.Action) error {
 		if a.Kind != domain.ActionWait || a.WaitUntilMS < 0 || a.WaitUntilMS > 86_400_000 {
 			return fmt.Errorf("%w: wait_until_ms is only valid (0..86400000) for wait", ErrUnsupportedAction)
 		}
+	}
+	if a.LeadMS < 0 || a.LeadMS > domain.MaxActionLeadMS {
+		return fmt.Errorf("%w: lead_ms must be in 0..%d", ErrUnsupportedAction, domain.MaxActionLeadMS)
 	}
 	if a.Hold {
 		switch a.Kind {

@@ -573,8 +573,8 @@ func TestScrollSoftUnchangedBreaksMicroBatchBeforeSubsequentClick(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if res.Status != RunCompleted {
-		t.Fatalf("expected RunCompleted after re-plan, got %s (%s)", res.Status, res.Detail)
+	if res.Status != RunPausedClarification {
+		t.Fatalf("expected RunPausedClarification after soft-unchanged scroll followed by unrecovered done, got %s (%s)", res.Status, res.Detail)
 	}
 	if len(dispatched) != 1 || dispatched[0] != domain.ActionScroll {
 		t.Fatalf("scroll SoftUnchanged MUST break micro-batch before click, dispatched=%v", dispatched)

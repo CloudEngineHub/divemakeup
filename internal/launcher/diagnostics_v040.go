@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/web-casa/divemakeup/internal/config"
@@ -35,6 +37,96 @@ type DoctorReport struct {
 	GeneratedAt string        `json:"generated_at"`
 	AllOK       bool          `json:"all_ok"`
 	Checks      []DoctorCheck `json:"checks"`
+	FixCommands []string      `json:"fix_commands,omitempty"`
+}
+
+func appendUniqueFixCommand(dst []string, cmd string) []string {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || slices.Contains(dst, cmd) {
+		return dst
+	}
+	return append(dst, cmd)
+}
+
+func probeLinuxLayerShell() bool {
+	exact := []string{
+		"/usr/lib/libgtk4-layer-shell.so",
+		"/usr/lib/libgtk4-layer-shell.so.0",
+		"/usr/lib64/libgtk4-layer-shell.so",
+		"/usr/lib64/libgtk4-layer-shell.so.0",
+		"/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so",
+		"/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0",
+		"/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so",
+		"/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so.0",
+		"/usr/local/lib/libgtk4-layer-shell.so",
+		"/usr/local/lib/libgtk4-layer-shell.so.0",
+	}
+	for _, p := range exact {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	for _, pat := range []string{"/usr/lib/*/libgtk4-layer-shell.so*", "/usr/lib*/libgtk4-layer-shell.so*"} {
+		if matches, err := filepath.Glob(pat); err == nil && len(matches) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func linuxLayerShellFixCommandFromOSRelease(raw string) string {
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "id=ubuntu") || strings.Contains(lower, "id=debian") || strings.Contains(lower, "id_like=debian") || strings.Contains(lower, "id_like=\"debian"):
+		return "sudo apt install libgtk4-layer-shell0"
+	case strings.Contains(lower, "id=arch") || strings.Contains(lower, "id=manjaro") || strings.Contains(lower, "id=cachyos") || strings.Contains(lower, "id=endeavouros") || strings.Contains(lower, "id_like=arch"):
+		return "sudo pacman -S gtk4-layer-shell"
+	case strings.Contains(lower, "id=fedora") || strings.Contains(lower, "id=rhel") || strings.Contains(lower, "id=centos") || strings.Contains(lower, "id=rocky") || strings.Contains(lower, "id=almalinux") || strings.Contains(lower, "id_like=\"rhel") || strings.Contains(lower, "id_like=fedora"):
+		return "sudo dnf install gtk4-layer-shell"
+	default:
+		return "sudo apt install libgtk4-layer-shell0  # or: sudo pacman -S gtk4-layer-shell / sudo dnf install gtk4-layer-shell"
+	}
+}
+
+func linuxLayerShellFixCommand() string {
+	if raw, err := os.ReadFile("/etc/os-release"); err == nil {
+		return linuxLayerShellFixCommandFromOSRelease(string(raw))
+	}
+	return linuxLayerShellFixCommandFromOSRelease("")
+}
+
+func probeLinuxDevInputReadable() (present bool, readable bool) {
+	events, err := filepath.Glob("/dev/input/event*")
+	if err != nil || len(events) == 0 {
+		return false, true
+	}
+	permDenied := false
+	for _, ev := range events {
+		f, oErr := os.Open(ev)
+		if oErr == nil {
+			_ = f.Close()
+			return true, true
+		}
+		if errors.Is(oErr, os.ErrPermission) {
+			permDenied = true
+		}
+	}
+	return true, !permDenied
+}
+
+func probeLinuxWaylandPortal() bool {
+	candidates := []string{
+		"/usr/libexec/xdg-desktop-portal",
+		"/usr/lib/xdg-desktop-portal",
+		"/usr/lib/xdg-desktop-portal/xdg-desktop-portal",
+		"/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // RunDoctorReport executes strictly read-only environment and sibling-binary diagnostics
@@ -83,7 +175,7 @@ func RunDoctorReport() DoctorReport {
 		})
 	}
 
-	// 3. OS-specific display / Accessibility check (read-only, zero TCC prompt!).
+	// 3. OS-specific display / runtime / Accessibility checks (read-only, zero TCC prompt, zero os/exec!).
 	switch runtime.GOOS {
 	case "linux":
 		sess := observe.DetectLinuxDesktopSession(nil)
@@ -95,9 +187,45 @@ func RunDoctorReport() DoctorReport {
 		}
 		if !ok {
 			rep.AllOK = false
-			chk.FixCommand = "start a Wayland (GNOME/KDE/Hyprland/Sway) or X11 desktop session with DISPLAY/WAYLAND_DISPLAY"
+			chk.FixCommand = "export WAYLAND_DISPLAY=wayland-0"
 		}
 		rep.Checks = append(rep.Checks, chk)
+
+		if present, readable := probeLinuxDevInputReadable(); present {
+			inChk := DoctorCheck{
+				ID:     "linux_dev_input",
+				OK:     true, // Optional for M1 read-only Tutor mode.
+				Detail: fmt.Sprintf("/dev/input/event* readable=%v", readable),
+			}
+			if !readable {
+				inChk.FixCommand = "sudo usermod -aG input $USER && newgrp input"
+			}
+			rep.Checks = append(rep.Checks, inChk)
+		}
+
+		lsOK := probeLinuxLayerShell()
+		lsChk := DoctorCheck{
+			ID:     "linux_gtk4_layer_shell",
+			OK:     true, // Optional; Wayland overlay falls back when absent.
+			Detail: fmt.Sprintf("libgtk4-layer-shell present=%v", lsOK),
+		}
+		if !lsOK {
+			lsChk.FixCommand = linuxLayerShellFixCommand()
+		}
+		rep.Checks = append(rep.Checks, lsChk)
+
+		if sess != observe.LinuxSessionHeadless && sess != observe.LinuxSessionX11 {
+			portalOK := probeLinuxWaylandPortal()
+			pChk := DoctorCheck{
+				ID:     "linux_xdg_desktop_portal",
+				OK:     true,
+				Detail: fmt.Sprintf("xdg-desktop-portal installed=%v", portalOK),
+			}
+			if !portalOK {
+				pChk.FixCommand = "systemctl --user status xdg-desktop-portal"
+			}
+			rep.Checks = append(rep.Checks, pChk)
+		}
 	default:
 		axOK := observe.IsAccessibilityTrusted()
 		chk := DoctorCheck{
@@ -109,6 +237,12 @@ func RunDoctorReport() DoctorReport {
 			chk.FixCommand = "open \"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
 		}
 		rep.Checks = append(rep.Checks, chk)
+	}
+
+	for _, c := range rep.Checks {
+		if c.FixCommand != "" {
+			rep.FixCommands = appendUniqueFixCommand(rep.FixCommands, c.FixCommand)
+		}
 	}
 
 	return rep

@@ -25,7 +25,22 @@ func main() {
 	evalFlag := flag.Bool("eval", false, "Run deterministic zero-network evaluation suite (3 sandboxes + DSL + L0 Decision) and exit")
 	launcherTicketFlag := flag.String("launcher-ticket", "", "Optional one-shot RoleUI launcher control ticket file (ADR-0004)")
 	launcherTicketPtrFlag := flag.String("launcher-ticket-pointer", "", "Optional non-secret pointer file for dive-launcher RoleUI control ticket (ADR-0004)")
+	setKeyFlag := flag.String("set-key", "", "Store an API key for <provider> read strictly from stdin (never argv)")
 	flag.Parse()
+
+	setKeySpecified := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "set-key" {
+			setKeySpecified = true
+		}
+	})
+	if setKeySpecified {
+		if flag.NArg() > 0 {
+			_, _ = os.Stderr.WriteString("dive: refusing unsafe -set-key argument; pass the key strictly via stdin: printf '%s' \"$API_KEY\" | dive-launcher --set-key <provider>\n")
+			os.Exit(2)
+		}
+		os.Exit(ui.RunSetKeyFromStdin(*setKeyFlag, *configFlag, os.Stdin, os.Stdout, os.Stderr))
+	}
 
 	if *doctorFlag {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

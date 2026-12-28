@@ -36,6 +36,12 @@ func TestValidateOpenURLTarget(t *testing.T) {
 		"http://metadata.google.internal./computeMetadata/v1/",
 		"https://example.com/has space",
 		"https://example.com/\nnewline",
+		"https://example%2ecom/",
+		"https://example\u3002com/",
+		"https://example\uff0ecom/",
+		"https://example\uff61com/",
+		"https://\u0435xample.com/",
+		"https://example.com%2f@evil.com/",
 	}
 	for _, u := range bad {
 		if got, err := ValidateOpenURLTarget(u); err == nil {

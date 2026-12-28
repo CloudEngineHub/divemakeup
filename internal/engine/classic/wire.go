@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 
+	"github.com/web-casa/divemakeup/internal/config"
 	"github.com/web-casa/divemakeup/internal/decision/grounding"
 	"github.com/web-casa/divemakeup/internal/domain"
 )
@@ -43,6 +45,7 @@ type ActionWire struct {
 	DeltaY         float64         `json:"delta_y,omitempty"`
 	WaitMS         int             `json:"wait_ms,omitempty"`
 	WaitUntilMS    int             `json:"wait_until_ms,omitempty"`
+	LeadMS         int             `json:"lead_ms,omitempty"`
 	Hold           bool            `json:"hold,omitempty"`
 	Waypoints      []domain.Point  `json:"waypoints,omitempty"`
 	Text           string          `json:"text,omitempty"`
@@ -102,6 +105,7 @@ func (a *ActionWire) UnmarshalJSON(data []byte) error {
 		DeltaY         float64         `json:"delta_y,omitempty"`
 		WaitMS         json.RawMessage `json:"wait_ms,omitempty"`
 		WaitUntilMS    json.RawMessage `json:"wait_until_ms,omitempty"`
+		LeadMS         json.RawMessage `json:"lead_ms,omitempty"`
 		Hold           json.RawMessage `json:"hold,omitempty"`
 		Waypoints      json.RawMessage `json:"waypoints,omitempty"`
 		Text           json.RawMessage `json:"text,omitempty"`
@@ -169,6 +173,12 @@ func (a *ActionWire) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("invalid integer field \"wait_until_ms\": %w", err)
 		}
 	}
+	var leadMS int
+	if trimmedLead := bytes.TrimSpace(rw.LeadMS); len(trimmedLead) > 0 && !bytes.Equal(trimmedLead, []byte("null")) {
+		if err := json.Unmarshal(trimmedLead, &leadMS); err != nil {
+			return fmt.Errorf("invalid integer field \"lead_ms\": %w", err)
+		}
+	}
 	var hold bool
 	if trimmedHold := bytes.TrimSpace(rw.Hold); len(trimmedHold) > 0 && !bytes.Equal(trimmedHold, []byte("null")) {
 		if err := json.Unmarshal(trimmedHold, &hold); err != nil {
@@ -190,6 +200,7 @@ func (a *ActionWire) UnmarshalJSON(data []byte) error {
 		DeltaY:         rw.DeltaY,
 		WaitMS:         waitMS,
 		WaitUntilMS:    waitUntilMS,
+		LeadMS:         leadMS,
 		Hold:           hold,
 		Waypoints:      waypoints,
 		Text:           extractWireString(rw.Text),
@@ -387,6 +398,7 @@ func (a ActionWire) toDomainAction() (domain.Action, error) {
 		DeltaY:         a.DeltaY,
 		WaitMS:         a.WaitMS,
 		WaitUntilMS:    a.WaitUntilMS,
+		LeadMS:         a.LeadMS,
 		Hold:           a.Hold,
 		Text:           a.resolveText(),
 		App:            app,
@@ -422,6 +434,9 @@ func (a ActionWire) toDomainAction() (domain.Action, error) {
 				return domain.Action{}, &SchemaValidationError{Reason: fmt.Sprintf("waypoints[%d] must have finite x,y coordinates", i)}
 			}
 		}
+	}
+	if act.LeadMS < 0 || act.LeadMS > domain.MaxActionLeadMS {
+		return domain.Action{}, &SchemaValidationError{Reason: fmt.Sprintf("lead_ms %d must be in 0..%d", act.LeadMS, domain.MaxActionLeadMS)}
 	}
 	if act.Kind == domain.ActionWait {
 		if a.ElementID != 0 {
@@ -555,9 +570,20 @@ func (w PlanWire) toDecision() (PlanDecision, error) {
 
 // ParsePlanJSON extracts the plan JSON object (stripping think tags, markdown fences, and wrapping prose),
 // decodes it using the shared alias-normalizing PlanWire, and returns a PlanDecision.
-// Empty, malformed, or schema-invalid JSON returns a recoverable *SchemaValidationError.
+// When the trimmed output starts with '@' or has a single non-JSON prefix line followed by an '@' line,
+// it delegates to parseCompactVerbPlan without ever intercepting valid JSON objects.
+// Empty, malformed, or schema-invalid output returns a recoverable *SchemaValidationError.
 func ParsePlanJSON(raw string) (PlanDecision, error) {
-	extracted := extractPlannerJSON(raw)
+	cleaned := strings.TrimSpace(stripMarkdownFence(strings.TrimSpace(config.StripThinkBlocksOutsideQuotes(raw))))
+	if cleaned == "" {
+		return PlanDecision{}, &SchemaValidationError{Reason: "empty plan JSON reply"}
+	}
+	if !(strings.HasPrefix(cleaned, "{") && json.Valid([]byte(cleaned))) {
+		if dec, matched, err := parseCompactVerbPlan(cleaned); matched {
+			return dec, err
+		}
+	}
+	extracted := extractPlannerJSON(cleaned)
 	if extracted == "" {
 		return PlanDecision{}, &SchemaValidationError{Reason: "empty plan JSON reply"}
 	}
@@ -566,6 +592,376 @@ func ParsePlanJSON(raw string) (PlanDecision, error) {
 		return PlanDecision{}, &SchemaValidationError{Reason: fmt.Sprintf("decode plan JSON: %v", err)}
 	}
 	return wire.toDecision()
+}
+
+func parseCompactVerbPlan(raw string) (PlanDecision, bool, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "{") {
+		return PlanDecision{}, false, nil
+	}
+	rawLines := strings.Split(s, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, ln := range rawLines {
+		t := strings.TrimSpace(ln)
+		if t != "" {
+			lines = append(lines, t)
+		}
+	}
+	var thought, cmdLine string
+	switch len(lines) {
+	case 1:
+		if !strings.HasPrefix(lines[0], "@") {
+			return PlanDecision{}, false, nil
+		}
+		cmdLine = lines[0]
+	case 2:
+		if strings.HasPrefix(lines[0], "{") || !strings.HasPrefix(lines[1], "@") {
+			return PlanDecision{}, false, nil
+		}
+		if extractBalancedJSONObject(lines[0]) != "" {
+			return PlanDecision{}, false, nil
+		}
+		thought = sanitizePlannerText(lines[0])
+		cmdLine = lines[1]
+	default:
+		return PlanDecision{}, false, nil
+	}
+
+	// Split verb and arguments.
+	verb := cmdLine
+	args := ""
+	if idx := strings.IndexAny(cmdLine, " \t"); idx >= 0 {
+		verb = cmdLine[:idx]
+		args = strings.TrimSpace(cmdLine[idx+1:])
+	}
+	verb = strings.ToLower(verb)
+
+	var (
+		act    domain.Action
+		elemID int
+		err    error
+	)
+	switch verb {
+	case "@done":
+		var summary string
+		if args != "" {
+			var rest string
+			summary, rest, err = parseJSONQuotedString(args)
+			if err != nil {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@done requires a quoted JSON summary string"}
+			}
+			if rest != "" {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@done has unexpected trailing arguments"}
+			}
+		}
+		return PlanDecision{Done: true, Summary: sanitizePlannerText(summary), Thought: thought}, true, nil
+
+	case "@ask":
+		q, rest, pErr := parseJSONQuotedString(args)
+		if pErr != nil || rest != "" {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@ask requires a single quoted JSON question string"}
+		}
+		cleanQ := sanitizePlannerText(q)
+		if cleanQ == "" {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@ask question must not be empty"}
+		}
+		return PlanDecision{ClarifyQuestion: cleanQ, Thought: thought}, true, nil
+
+	case "@click":
+		if strings.HasPrefix(args, "#") {
+			elemID, args, err = parseHashElementID(args)
+			if err != nil {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@click " + err.Error()}
+			}
+			act.Kind = domain.ActionClick
+		} else {
+			var x, y float64
+			x, y, args, err = parseCoordPair(args)
+			if err != nil {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@click " + err.Error()}
+			}
+			act.Kind = domain.ActionClick
+			act.TargetPoint = domain.Point{X: x, Y: y}
+		}
+		leadMS, rest, lErr := parseOptionalLeadMS(args)
+		if lErr != nil || rest != "" {
+			if lErr != nil {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@click " + lErr.Error()}
+			}
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@click has unexpected trailing arguments"}
+		}
+		act.LeadMS = leadMS
+
+	case "@double_click", "@right_click", "@move":
+		x, y, rest, pErr := parseCoordPair(args)
+		if pErr != nil {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: verb + " " + pErr.Error()}
+		}
+		if rest != "" {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: verb + " has unexpected trailing arguments"}
+		}
+		switch verb {
+		case "@double_click":
+			act.Kind = domain.ActionDoubleClick
+		case "@right_click":
+			act.Kind = domain.ActionRightClick
+		default:
+			act.Kind = domain.ActionMove
+		}
+		act.TargetPoint = domain.Point{X: x, Y: y}
+
+	case "@drag":
+		x1, y1, rest, pErr := parseCoordPair(args)
+		if pErr != nil {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@drag start " + pErr.Error()}
+		}
+		if !strings.HasPrefix(rest, "->") {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@drag requires '->' between start and end coordinates"}
+		}
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "->"))
+		x2, y2, tail, pErr2 := parseCoordPair(rest)
+		if pErr2 != nil {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@drag end " + pErr2.Error()}
+		}
+		if tail != "" {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@drag has unexpected trailing arguments"}
+		}
+		act.Kind = domain.ActionDrag
+		act.TargetPoint = domain.Point{X: x1, Y: y1}
+		act.EndPoint = domain.Point{X: x2, Y: y2}
+
+	case "@scroll":
+		dx, dy, rest, pErr := parseCoordPair(args)
+		if pErr != nil {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@scroll delta " + pErr.Error()}
+		}
+		act.Kind = domain.ActionScroll
+		act.DeltaX = dx
+		act.DeltaY = dy
+		if rest == "" {
+			act.CoordinateLess = true
+		} else {
+			x, y, tail, pErr2 := parseCoordPair(rest)
+			if pErr2 != nil {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@scroll target " + pErr2.Error()}
+			}
+			if tail != "" {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@scroll has unexpected trailing arguments"}
+			}
+			act.TargetPoint = domain.Point{X: x, Y: y}
+		}
+
+	case "@type":
+		txt, rest, pErr := parseJSONQuotedString(args)
+		if pErr != nil || rest != "" {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@type requires a single quoted JSON string"}
+		}
+		act.Kind = domain.ActionText
+		act.Text = txt
+
+	case "@key":
+		if args == "" || strings.ContainsAny(args, " \t") {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@key requires key1 or key1+key2 without spaces"}
+		}
+		parts := strings.Split(args, "+")
+		keys := make([]string, 0, len(parts))
+		for _, p := range parts {
+			k := strings.TrimSpace(p)
+			if k == "" {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@key contains empty key token"}
+			}
+			keys = append(keys, k)
+		}
+		if len(keys) == 1 {
+			act.Kind = domain.ActionPress
+		} else {
+			act.Kind = domain.ActionHotkey
+		}
+		act.Keys = keys
+
+	case "@open_url":
+		targetURL, rest, pErr := parseJSONQuotedString(args)
+		if pErr != nil {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@open_url requires a quoted JSON URL string"}
+		}
+		act.Kind = domain.ActionOpenURL
+		act.Text = targetURL
+		if rest != "" {
+			if !strings.HasPrefix(rest, "app=") {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@open_url only accepts optional app=\"...\""}
+			}
+			appVal, tail, aErr := parseJSONQuotedString(strings.TrimSpace(strings.TrimPrefix(rest, "app=")))
+			if aErr != nil || tail != "" {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@open_url app= requires a single quoted JSON string"}
+			}
+			act.App = appVal
+		}
+
+	case "@open_app":
+		appName, rest, pErr := parseJSONQuotedString(args)
+		if pErr != nil || rest != "" {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@open_app requires a single quoted JSON app name"}
+		}
+		act.Kind = domain.ActionOpenApp
+		act.Text = appName
+
+	case "@wait":
+		ms, pErr := strconv.Atoi(args)
+		if pErr != nil || ms < 0 || ms > domain.MaxActionWaitMS {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: fmt.Sprintf("@wait requires integer milliseconds in 0..%d", domain.MaxActionWaitMS)}
+		}
+		act.Kind = domain.ActionWait
+		act.WaitMS = ms
+		act.BaseRisk = domain.RiskL0ReadOnly
+
+	case "@wait_until":
+		ms, pErr := strconv.Atoi(args)
+		if pErr != nil || ms < 0 || ms > 86_400_000 {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@wait_until requires integer milliseconds in 0..86400000"}
+		}
+		act.Kind = domain.ActionWait
+		act.WaitUntilMS = ms
+		act.BaseRisk = domain.RiskL0ReadOnly
+
+	default:
+		return PlanDecision{}, true, &SchemaValidationError{Reason: fmt.Sprintf("unsupported compact verb %q", verb)}
+	}
+
+	if err := act.Validate(); err != nil {
+		return PlanDecision{}, true, &SchemaValidationError{Reason: err.Error()}
+	}
+	if err := validatePlannedActionFields(act, elemID, 0, math.MaxInt); err != nil {
+		return PlanDecision{}, true, err
+	}
+	actCopy := act
+	return PlanDecision{
+		Thought:          thought,
+		Action:           &actCopy,
+		TargetElementID:  elemID,
+		Actions:          []domain.Action{actCopy},
+		ActionElementIDs: []int{elemID},
+	}, true, nil
+}
+
+func parseJSONQuotedString(s string) (val string, rest string, err error) {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return "", "", errors.New("expected quoted string")
+	}
+	escaped := false
+	end := -1
+	for i := 1; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return "", "", errors.New("unterminated quoted string")
+	}
+	if err := json.Unmarshal([]byte(trimmed[:end+1]), &val); err != nil {
+		return "", "", err
+	}
+	return val, strings.TrimSpace(trimmed[end+1:]), nil
+}
+
+func parseFiniteNumberToken(s string) (val float64, rest string, err error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0, "", errors.New("missing number")
+	}
+	end := 0
+	for end < len(trimmed) {
+		ch := trimmed[end]
+		if (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' {
+			end++
+			continue
+		}
+		break
+	}
+	if end == 0 {
+		return 0, "", errors.New("expected numeric coordinate")
+	}
+	v, err := strconv.ParseFloat(trimmed[:end], 64)
+	if err != nil || !isFiniteFloat(v) {
+		return 0, "", errors.New("coordinate must be finite number")
+	}
+	return v, strings.TrimSpace(trimmed[end:]), nil
+}
+
+func parseCoordPair(s string) (x, y float64, rest string, err error) {
+	x, afterX, err := parseFiniteNumberToken(s)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if !strings.HasPrefix(afterX, ",") {
+		return 0, 0, "", errors.New("expected comma between x,y coordinates")
+	}
+	y, afterY, err := parseFiniteNumberToken(strings.TrimPrefix(afterX, ","))
+	if err != nil {
+		return 0, 0, "", err
+	}
+	return x, y, afterY, nil
+}
+
+func parseHashElementID(s string) (int, string, error) {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "#") {
+		return 0, "", errors.New("expected #element_id")
+	}
+	body := trimmed[1:]
+	end := 0
+	for end < len(body) && body[end] >= '0' && body[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, "", errors.New("element_id must be a positive integer")
+	}
+	id, err := strconv.Atoi(body[:end])
+	if err != nil || id < 1 {
+		return 0, "", errors.New("element_id must be a positive integer")
+	}
+	rest := body[end:]
+	if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+		return 0, "", errors.New("malformed #element_id token")
+	}
+	return id, strings.TrimSpace(rest), nil
+}
+
+func parseOptionalLeadMS(s string) (int, string, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0, "", nil
+	}
+	if !strings.HasPrefix(trimmed, "lead_ms=") {
+		return 0, trimmed, nil
+	}
+	body := strings.TrimPrefix(trimmed, "lead_ms=")
+	end := 0
+	for end < len(body) && (body[end] >= '0' && body[end] <= '9' || body[end] == '-') {
+		end++
+	}
+	if end == 0 {
+		return 0, "", errors.New("lead_ms= requires an integer value")
+	}
+	v, err := strconv.Atoi(body[:end])
+	if err != nil || v < 0 || v > domain.MaxActionLeadMS {
+		return 0, "", fmt.Errorf("lead_ms must be in 0..%d", domain.MaxActionLeadMS)
+	}
+	rest := body[end:]
+	if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+		return 0, "", errors.New("malformed lead_ms token")
+	}
+	return v, strings.TrimSpace(rest), nil
 }
 
 // FormatAXElementsTable renders the bounded interactive AX controls table identically across
@@ -685,6 +1081,9 @@ func validatePlannedActionFields(act domain.Action, elemID int, bi int, maxAX in
 		// No required fields.
 	default:
 		return &SchemaValidationError{Reason: fmt.Sprintf("action[%d] has unsupported kind %q", bi, act.Kind)}
+	}
+	if act.LeadMS < 0 || act.LeadMS > domain.MaxActionLeadMS {
+		return &SchemaValidationError{Reason: fmt.Sprintf("action[%d] lead_ms %d must be in 0..%d", bi, act.LeadMS, domain.MaxActionLeadMS)}
 	}
 	if act.Kind != domain.ActionWait && act.WaitMS != 0 {
 		return &SchemaValidationError{Reason: fmt.Sprintf("action[%d] wait_ms is only allowed for kind=\"wait\"", bi)}

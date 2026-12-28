@@ -72,7 +72,7 @@
 </picture>
 
 - **帮我操作**：代你点击和输入。除“全开放”模式外，终端命令、付款、删除这类操作会先问你。
-- **只指给我看**：在屏幕上圈出位置、讲清步骤，鼠标键盘一直在你手里。内置 13 个签名桌面技能，可以照着练。
+- **只指给我看**：在屏幕上圈出位置、讲清步骤，鼠标键盘一直在你手里。内置 14 个签名桌面技能，可以照着练。
 
 ## 放心交给它
 
@@ -180,9 +180,9 @@ make bench
 make visual-offline
 
 # 本地复现安装包构建
-VERSION=0.10.0 ARCH=arm64 ./scripts/package_macos.sh
-VERSION=0.10.0 ARCH=amd64 ./scripts/package_windows.sh
-VERSION=0.10.0 ARCH=amd64 ./scripts/package_linux.sh
+VERSION=0.10.1 ARCH=arm64 ./scripts/package_macos.sh
+VERSION=0.10.1 ARCH=amd64 ./scripts/package_windows.sh
+VERSION=0.10.1 ARCH=amd64 ./scripts/package_linux.sh
 ```
 
 </details>

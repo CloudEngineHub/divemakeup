@@ -1138,14 +1138,14 @@ func (w *Watcher) processRawEvent(ev rawInputEvent) (ports.TakeoverSignal, bool)
 	// while preserving LLMHF_INJECTED/LLKHF_INJECTED and leaving LOWER_IL_INJECTED clear; never exempt
 	// idle windows, lower-IL injection, mismatched 32-bit tags, or Escape.
 	armed := w.isExpectedSourceTagArmed(now)
-	if w.opts.ExpectedSourceTag != 0 && armed {
+	if w.opts.ExpectedSourceTag != 0 && armed && !ev.lowerILInjected {
 		tagMatch := ev.sourceTag == w.opts.ExpectedSourceTag
 		high32 := ev.sourceTag >> 32
 		isZeroOrSignExt32 := high32 == 0 || (high32 == 0xFFFFFFFF && (ev.sourceTag&0x80000000) != 0)
-		win32TruncatedMatch := ev.injected && !ev.lowerILInjected && !ev.extraZero &&
+		win32TruncatedMatch := ev.injected && !ev.extraZero &&
 			isZeroOrSignExt32 && uint32(w.opts.ExpectedSourceTag) != 0 &&
 			uint32(ev.sourceTag) == uint32(w.opts.ExpectedSourceTag)
-		strippedSameILInject := ev.injected && !ev.lowerILInjected && ev.extraZero && ev.sourceTag == 0
+		strippedSameILInject := ev.injected && ev.extraZero && ev.sourceTag == 0
 		if tagMatch || win32TruncatedMatch || strippedSameILInject {
 			if ev.hasPoint && ev.point.Valid() {
 				w.RecordPointerBaseline(ev.point)

@@ -877,21 +877,22 @@ func (e ExecutionConfig) EffectiveApprovalTier() ApprovalPolicyTier {
 
 // Config is the persisted, secret-free Dive Makeup application configuration (Schema v1).
 type Config struct {
-	SchemaVersion int             `json:"schema_version"`
-	Profile       ProfileID       `json:"profile,omitempty"`
-	Provider      ProviderConfig  `json:"provider"`
-	Decision      DecisionConfig  `json:"decision,omitempty"`
-	Grounding     GroundingConfig `json:"grounding,omitempty"`
-	Speech        SpeechConfig    `json:"speech,omitempty"`
-	Fallback      FallbackConfig  `json:"fallback,omitempty"`
-	Planner       PlannerConfig   `json:"planner,omitempty"`
-	LocalLLM      LocalLLMConfig  `json:"local_llm,omitempty"`
-	Execution     ExecutionConfig `json:"execution,omitempty"`
-	Share         ShareConfig     `json:"share"`
-	Audio         AudioConfig     `json:"audio"`
-	Privacy       PrivacyConfig   `json:"privacy"`
-	Budget        BudgetConfig    `json:"budget"`
-	UI            UIConfig        `json:"ui"`
+	SchemaVersion int                 `json:"schema_version"`
+	Profile       ProfileID           `json:"profile,omitempty"`
+	Provider      ProviderConfig      `json:"provider"`
+	Decision      DecisionConfig      `json:"decision,omitempty"`
+	Grounding     GroundingConfig     `json:"grounding,omitempty"`
+	Speech        SpeechConfig        `json:"speech,omitempty"`
+	Fallback      FallbackConfig      `json:"fallback,omitempty"`
+	Planner       PlannerConfig       `json:"planner,omitempty"`
+	LocalLLM      LocalLLMConfig      `json:"local_llm,omitempty"`
+	Execution     ExecutionConfig     `json:"execution,omitempty"`
+	AccessControl AccessControlConfig `json:"access_control,omitempty"`
+	Share         ShareConfig         `json:"share"`
+	Audio         AudioConfig         `json:"audio"`
+	Privacy       PrivacyConfig       `json:"privacy"`
+	Budget        BudgetConfig        `json:"budget"`
+	UI            UIConfig            `json:"ui"`
 }
 
 // DefaultConfig returns a safe-by-default configuration:
@@ -1032,6 +1033,7 @@ func cloneBoolPtr(p *bool) *bool {
 func (c Config) Clone() Config {
 	out := c
 	out.Share.AuthorizedDisplayIDs = slices.Clone(c.Share.AuthorizedDisplayIDs)
+	out.AccessControl = c.AccessControl.Clone()
 	out.Privacy.ExtraBlockedKeywords = slices.Clone(c.Privacy.ExtraBlockedKeywords)
 	out.Privacy.ConsentedAIProviders = slices.Clone(c.Privacy.ConsentedAIProviders)
 	out.Audio.PreRollMillis = cloneIntPtr(c.Audio.PreRollMillis)
@@ -1335,6 +1337,9 @@ func (c Config) Validate() error {
 	case "", ApprovalPolicyFullAuto, ApprovalPolicyRelaxedSafe, ApprovalPolicyStandard, ApprovalPolicyStrict:
 	default:
 		return fmt.Errorf("%w: unsupported execution.approval_tier %q", ErrInvalidConfig, c.Execution.ApprovalTier)
+	}
+	if err := c.AccessControl.Validate(); err != nil {
+		return err
 	}
 	if err := c.validateV030Extensions(); err != nil {
 		return err

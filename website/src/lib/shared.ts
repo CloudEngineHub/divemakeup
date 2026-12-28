@@ -3,7 +3,7 @@ import type { Locale } from './i18n';
 export const appName = 'Dive Makeup';
 export const siteDomain = 'dive.makeup';
 export const siteUrl = 'https://dive.makeup';
-export const latestVersion = '0.10.0';
+export const latestVersion = '0.10.1';
 export const policyLastUpdated = '2026-12-27';
 export const msStoreProductId = '9NDRJ6LKX5BK';
 export const supportEmail = 'support@dive.makeup';
