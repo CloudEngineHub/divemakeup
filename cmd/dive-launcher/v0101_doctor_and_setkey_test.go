@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -131,18 +132,26 @@ func TestV0101RunSetKeyCLIFailClosedAndZeroArgvLeak(t *testing.T) {
 }
 
 func TestV0101DiveLauncherBlackboxDoctorAndSetKeyGuards(t *testing.T) {
-	binPath := filepath.Join(t.TempDir(), "dive-launcher")
+	binName := "dive-launcher"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build dive-launcher failed: %v\n%s", err, string(out))
 	}
 
 	// --doctor --json emits valid JSON schema.
+	var docStdout, docStderr bytes.Buffer
 	docCmd := exec.Command(binPath, "--doctor", "--json")
-	docOut, _ := docCmd.Output()
+	docCmd.Stdout = &docStdout
+	docCmd.Stderr = &docStderr
+	docErr := docCmd.Run()
+	docOut := docStdout.Bytes()
 	var docMap map[string]any
 	if err := json.Unmarshal(docOut, &docMap); err != nil {
-		t.Fatalf("--doctor --json invalid JSON: %v\nraw=%s", err, string(docOut))
+		t.Fatalf("--doctor --json invalid JSON: %v (runErr=%v)\nstdout=%s\nstderr=%s", err, docErr, string(docOut), docStderr.String())
 	}
 	if _, ok := docMap["checks"]; !ok {
 		t.Fatalf("--doctor --json missing checks: %s", string(docOut))

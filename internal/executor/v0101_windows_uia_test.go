@@ -123,30 +123,38 @@ func TestV0101RunBoundedUIACore(t *testing.T) {
 	})
 
 	t.Run("worker wins CAS(0,2) before timeout returns uiaStatusUncertainTimeout", func(t *testing.T) {
-		sem := make(chan struct{}, 1)
-		release := make(chan struct{})
-		workerDone := make(chan struct{})
-		didCommit := make(chan struct{})
+		var lastStatus uiaExecStatus
+		for _, timeout := range []time.Duration{120 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond} {
+			sem := make(chan struct{}, 1)
+			release := make(chan struct{})
+			workerDone := make(chan struct{})
+			var committed atomic.Bool
 
-		go func() {
-			<-didCommit
-			time.Sleep(60 * time.Millisecond)
+			status := runBoundedUIACore(sem, timeout, func(tryCommit func() bool) bool {
+				defer close(workerDone)
+				if !tryCommit() {
+					return false
+				}
+				committed.Store(true)
+				<-release
+				return true
+			})
+			// Release worker strictly AFTER runBoundedUIACore returns so timeout always wins while committed.
 			close(release)
-		}()
+			<-workerDone
 
-		status := runBoundedUIACore(sem, 30*time.Millisecond, func(tryCommit func() bool) bool {
-			defer close(workerDone)
-			if !tryCommit() {
-				return false
+			lastStatus = status
+			if status == uiaStatusUncertainTimeout {
+				if !committed.Load() {
+					t.Fatal("expected worker to have committed when returning uiaStatusUncertainTimeout")
+				}
+				return
 			}
-			close(didCommit)
-			<-release
-			return true
-		})
-		if status != uiaStatusUncertainTimeout {
-			t.Fatalf("expected uiaStatusUncertainTimeout when worker already committed, got %d", status)
+			if status == uiaStatusSucceeded {
+				t.Fatalf("expected uiaStatusUncertainTimeout while worker blocked on release, got uiaStatusSucceeded (%d)", status)
+			}
 		}
-		<-workerDone
+		t.Fatalf("expected uiaStatusUncertainTimeout when worker already committed, got %d across retries", lastStatus)
 	})
 
 	t.Run("worker commits and succeeds before timeout", func(t *testing.T) {
