@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
@@ -726,11 +725,36 @@ type DesktopApp struct {
 	Onboarding     *OnboardingUIState
 	Replay         *ReplayUIState
 	SandboxPreview *SandboxPreviewState
+	CircleAsk      *CircleAskState
 	Dispatcher     *UIDispatcher
 	Core           *SessionCore
 	Parser         *dsl.StreamingCommandParser
 	Tutor          *tutor.TutorEngine // Retained for offline FlyerAnnotate direct callers & backward compat.
 	Logger         *slog.Logger
+
+	circleAskMu        sync.Mutex
+	pendingCircleAsk   *PendingCircleAsk
+	activeCircleObs    *domain.ObservationSnapshot
+	activeCircleDispID string
+	activeCircleAt     time.Time
+	hideCircleAskIfGen atomic.Value // func(gen uint64)
+	parallelQA         *ParallelQAController
+	specObsCache       *SpeculativeObsCache
+	specModelCache     *SpeculativeModelCache
+	specPrefillMu      sync.Mutex
+	specPrefillGen     atomic.Uint64
+	specPrefillCancel  context.CancelFunc
+	specWinMu          sync.Mutex
+	specLastWinID      string
+	streamPartMu       sync.Mutex
+	streamPartEpoch    uint64
+	streamPartTurnID   string
+	streamPartText     string
+	streamPartGen      uint64
+	streamPartTimer    *time.Timer
+	parallelQARunner   func(ctx context.Context, text string) (string, error)
+	specObsCaptureFn   func(ctx context.Context) (domain.ObservationSnapshot, []observe.UIElement, error)
+	specModelPrefillFn func(ctx context.Context, partial string, obs domain.ObservationSnapshot, els []observe.UIElement) (string, error)
 
 	opts             DesktopAppOptions
 	primaryDisplayID string
@@ -741,18 +765,20 @@ type DesktopApp struct {
 	lastDisplaysMu   sync.RWMutex
 	lastDisplays     []DisplayChoice
 
-	ipcMu             sync.Mutex
-	launcherClient    *uiclient.LauncherClient
-	brokerClient      *uiclient.BrokerReadClient
-	player            *mygoadapter.StreamingPlayer
-	micAdapter        *mygoMicAdapter
-	islandHandoff     islandHandoffState
-	liveBarVisible    atomic.Bool
-	replayLoadGen     atomic.Uint64
-	onboardingVisible atomic.Bool
-	settingsVisible   atomic.Bool
-	replayVisible     atomic.Bool
-	sandboxVisible    atomic.Bool
+	ipcMu               sync.Mutex
+	launcherClient      *uiclient.LauncherClient
+	brokerClient        *uiclient.BrokerReadClient
+	player              *mygoadapter.StreamingPlayer
+	micAdapter          *mygoMicAdapter
+	islandHandoff       islandHandoffState
+	liveBarVisible      atomic.Bool
+	circleAskVisible    atomic.Bool
+	circleAskHadLiveBar atomic.Bool
+	replayLoadGen       atomic.Uint64
+	onboardingVisible   atomic.Bool
+	settingsVisible     atomic.Bool
+	replayVisible       atomic.Bool
+	sandboxVisible      atomic.Bool
 
 	transcriptMu     sync.Mutex
 	transcriptTurnID string
@@ -1171,6 +1197,7 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 	sharedLang := mygoui.NewSignal(initLang)
 	lb := NewCompactLiveBarStateWithLang(sharedLang, initialEpoch)
 	qi := NewQuickInputStateWithLang(sharedLang)
+	circleAsk := NewCircleAskState(sharedLang)
 
 	app := &DesktopApp{
 		Epochs:           epochs,
@@ -1179,6 +1206,10 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		Overlay:          ov,
 		OverlayManager:   ovMgr,
 		QuickInput:       qi,
+		CircleAsk:        circleAsk,
+		parallelQA:       &ParallelQAController{},
+		specObsCache:     &SpeculativeObsCache{},
+		specModelCache:   &SpeculativeModelCache{},
 		Dispatcher:       disp,
 		Parser:           dsl.NewStreamingCommandParser(dsl.ModeTutorOnly),
 		Logger:           opts.Logger,
@@ -1346,6 +1377,7 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 					app.clearExplicitPTTCommit()
 					app.cancelVADPrestart(true)
 					app.cancelPendingRealtimeVoiceExec()
+					app.cancelTransientV0102State()
 					if !app.isExecTaskActiveOrSubmitting() {
 						app.clearLastSubmittedDraftAndUI()
 					}
@@ -1629,7 +1661,11 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 			OnUserTranscript: func(ep uint64, turnID string, text string) {
 				app.handleUserTranscript(ep, turnID, text)
 			},
-			OnTurnComplete: func(_ uint64, turnID string) {
+			OnUserPartialTranscript: func(ep uint64, turnID string, text string) {
+				app.handleUserPartialTranscript(ep, turnID, text)
+			},
+			OnTurnComplete: func(ep uint64, turnID string) {
+				app.flushStreamingPartialOnTurnComplete(ep, turnID)
 				if app.isExecModeActive() {
 					return
 				}
@@ -1794,6 +1830,12 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		},
 	})
 	app.Core = core
+	core.SetSpeculativeObsCache(app.specObsCache)
+	core.SetPrivacyPauseCallback(func(paused bool) {
+		if paused {
+			app.cancelSpeculativePrefill()
+		}
+	})
 
 	// Apply ephemeral CLI overrides in memory ONLY (never overwriting user's config.json; Pi P1-4).
 	initCfg := core.Config()
@@ -1943,6 +1985,9 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 	app.Onboarding.OnContext = func(ctx *mygoui.Context) { app.Dispatcher.RegisterContext(WindowRoleOnboarding, ctx) }
 	app.Replay.OnContext = func(ctx *mygoui.Context) { app.Dispatcher.RegisterContext(WindowRoleReplay, ctx) }
 	app.SandboxPreview.OnContext = func(ctx *mygoui.Context) { app.Dispatcher.RegisterContext(WindowRoleSandbox, ctx) }
+	if app.CircleAsk != nil {
+		app.CircleAsk.OnContext = func(ctx *mygoui.Context) { app.Dispatcher.RegisterContext(WindowRoleCircleAsk, ctx) }
+	}
 
 	// Pre-start offline sandbox when requested, in SmokeExit, or when user config is still default ProviderMock.
 	if opts.SmokeExit || opts.SandboxID != "" || initCfg.Provider.Active == config.ProviderMock {
@@ -3643,10 +3688,18 @@ func (a *DesktopApp) submitActivePromptWithOrigin(ctx context.Context, text, qui
 	if a.aiNotConnected() {
 		return "", errAINotConnected
 	}
+	pending := a.peekPendingCircleAsk()
+	if strings.TrimSpace(text) == "" && pending != nil {
+		text = circleAskLabel(a.currentLangSnapshot(), "default_prompt")
+	}
 	if a.isExecModeActive() {
 		a.clearPTTPointer()
 		if blocked, hint := a.peekClarifyInterrogativeGuard(text); blocked {
 			a.postWindowLockHint(hint)
+			return "", nil
+		}
+		if a.isExecTaskActiveOrSubmitting() && !a.hasPendingClarify() && isReadOnlyScreenQuestion(text) {
+			go a.runParallelScreenQA(ctx, text)
 			return "", nil
 		}
 		if a.hasPendingClarify() {
@@ -3660,7 +3713,77 @@ func (a *DesktopApp) submitActivePromptWithOrigin(ctx context.Context, text, qui
 		}
 		a.clearPendingClarification()
 		a.setResumableExecTaskID("")
+		if pending != nil {
+			taken := a.takePendingCircleAsk()
+			var ann *domain.RedInkAnnotation
+			if taken != nil {
+				cp := taken.Annotation.Clone()
+				ann = &cp
+			}
+			turnID, err := a.launchControlledExecTask(ctx, "", text, nil, quickInputDraft, nil, ann)
+			if err != nil && taken != nil && isPendingCircleAskFresh(taken, time.Now()) && (errors.Is(err, errExecTaskBusy) || errors.Is(err, ErrThirdPartyAIConsentRequired) || errors.Is(err, errExecNoLauncher) || errors.Is(err, errExecShareDisabled)) {
+				a.setPendingCircleAsk(taken)
+			}
+			return turnID, err
+		}
 		return a.submitControlledExecTaskWithOrigin(ctx, text, nil, quickInputDraft)
+	}
+	if pending == nil {
+		if ans, ok := a.tryConsumeSpeculativeModelReply(ctx, text, time.Now()); ok {
+			if a.Dispatcher != nil {
+				if a.QuickInput != nil {
+					a.Dispatcher.Post(WindowRoleQuickInput, func() {
+						if a.QuickInput != nil {
+							a.QuickInput.UpdateStreamingReply(ans)
+							if a.QuickInput.Busy != nil {
+								a.QuickInput.Busy.Set(false)
+							}
+						}
+					})
+				}
+				if a.LiveBar != nil {
+					a.Dispatcher.Post(WindowRoleLiveBar, func() {
+						if a.LiveBar != nil {
+							a.LiveBar.SetTranscript(ans)
+						}
+					})
+				}
+			}
+			return "speculative-hit", nil
+		}
+	}
+	if pending != nil {
+		taken := a.takePendingCircleAsk()
+		var ann *domain.RedInkAnnotation
+		var preObs *domain.ObservationSnapshot
+		var capturedAt time.Time
+		if taken != nil {
+			cp := taken.Annotation.Clone()
+			ann = &cp
+			preObs = taken.CleanObs
+			capturedAt = taken.CapturedAt
+		}
+		if _, active := a.Core.ActivePolicy(); !active {
+			cfg := a.Core.Config()
+			if cfg.Provider.Active != config.ProviderMock {
+				if err := a.Core.StartLiveSession(ctx); err != nil {
+					if isPendingCircleAskFresh(taken, time.Now()) {
+						a.setPendingCircleAsk(taken)
+					}
+					return "", err
+				}
+			} else if err := a.StartSandbox(ctx, tutor.SandboxFlyerAnnotateID); err != nil {
+				if isPendingCircleAskFresh(taken, time.Now()) {
+					a.setPendingCircleAsk(taken)
+				}
+				return "", err
+			}
+		}
+		turnID, err := a.Core.SubmitPreCapturedTextTurn(ctx, text, preObs, capturedAt, ann)
+		if err != nil && taken != nil && isPendingCircleAskFresh(taken, time.Now()) && (errors.Is(err, ErrSessionNotActive) || errors.Is(err, tutor.ErrStaleTurnEpoch) || errors.Is(err, errExecTaskBusy) || errors.Is(err, ErrThirdPartyAIConsentRequired) || errors.Is(err, errExecNoLauncher) || errors.Is(err, errExecShareDisabled)) {
+			a.setPendingCircleAsk(taken)
+		}
+		return turnID, err
 	}
 	if _, active := a.Core.ActivePolicy(); active {
 		if a.Core.ActiveSandboxID() != "" {
@@ -3821,6 +3944,7 @@ func (a *DesktopApp) Close() {
 		a.scrollFollowUp.Clear()
 		a.clearLastSubmittedDraft()
 		a.cancelPendingRealtimeVoiceExec()
+		a.cancelTransientV0102State()
 		a.clearPendingClarification()
 		a.clearPendingConsentExec()
 		a.stopExecTrayTimer("")
@@ -4410,6 +4534,10 @@ type execTaskPointerClient interface {
 	RunExecTaskWithPointer(ctx context.Context, prompt, shareMode string, displayIDs []string, maxSteps int, ptr *domain.Point) (uiclient.ExecTaskStatus, error)
 }
 
+type execTaskOptionsClient interface {
+	RunExecTaskWithOptions(ctx context.Context, prompt, shareMode string, displayIDs []string, maxSteps int, opts uiclient.ExecTaskOptions) (uiclient.ExecTaskStatus, error)
+}
+
 var (
 	errExecNoLauncher    = errors.New("controlled execution unavailable: launcher not connected")
 	errExecShareDisabled = errors.New("controlled execution unavailable: screen sharing is disabled or no authorized display selected")
@@ -4816,6 +4944,7 @@ func (a *DesktopApp) setExecStatus(enabled bool, tier string, permNeeded string,
 	a.execModeActive.Store(enabled)
 	if !enabled {
 		a.cancelPendingRealtimeVoiceExec()
+		a.cancelTransientV0102State()
 		a.clearPendingClarification()
 		a.clearPendingConsentExec()
 		a.applyWindowLockState(false, "")
@@ -5850,6 +5979,9 @@ func (a *DesktopApp) applyExecTaskStatusForGen(gen uint64, st uiclient.ExecTaskS
 		}
 	}
 	if terminal && a.isExecTaskGenCurrent(gen, stJobID) {
+		if a.parallelQA != nil {
+			a.parallelQA.Cancel()
+		}
 		var pollerCancel context.CancelFunc
 		a.execTaskMu.Lock()
 		if a.execTaskGen == gen && (stJobID == "" || a.execTaskJobID == stJobID) {
@@ -6115,11 +6247,15 @@ func (a *DesktopApp) submitControlledExecTaskWithGuard(ctx context.Context, text
 }
 
 func (a *DesktopApp) submitControlledExecTaskWithOrigin(ctx context.Context, text string, guard func() bool, quickInputDraft string) (string, error) {
-	return a.launchControlledExecTask(ctx, "", text, guard, quickInputDraft, nil)
+	return a.launchControlledExecTask(ctx, "", text, guard, quickInputDraft, nil, nil)
 }
 
 func (a *DesktopApp) submitControlledExecTaskWithGuardAndPointer(ctx context.Context, text string, guard func() bool, ptr *domain.Point) (string, error) {
-	return a.launchControlledExecTask(ctx, "", text, guard, "", ptr)
+	return a.launchControlledExecTask(ctx, "", text, guard, "", ptr, nil)
+}
+
+func (a *DesktopApp) submitControlledExecTaskWithGuardPointerAndRedInk(ctx context.Context, text string, guard func() bool, ptr *domain.Point, redInk *domain.RedInkAnnotation) (string, error) {
+	return a.launchControlledExecTask(ctx, "", text, guard, "", ptr, redInk)
 }
 
 func isNonResumableResumeErr(err error) bool {
@@ -6151,16 +6287,26 @@ func (a *DesktopApp) resumeControlledExecTask(ctx context.Context, resumeTaskID,
 	if rid == "" {
 		return "", errors.New("resume task id must not be empty")
 	}
-	return a.launchControlledExecTask(ctx, rid, followupPrompt, guard, quickInputDraft, nil)
+	return a.launchControlledExecTask(ctx, rid, followupPrompt, guard, quickInputDraft, nil, nil)
 }
 
-func (a *DesktopApp) launchControlledExecTask(ctx context.Context, resumeTaskID, text string, guard func() bool, quickInputDraft string, ptr *domain.Point) (string, error) {
+func (a *DesktopApp) launchControlledExecTask(ctx context.Context, resumeTaskID, text string, guard func() bool, quickInputDraft string, ptr *domain.Point, redInk *domain.RedInkAnnotation) (string, error) {
 	resumeID := strings.TrimSpace(resumeTaskID)
 	trimmed := strings.TrimSpace(text)
 	if resumeID == "" && trimmed == "" {
 		a.clearPreExecutionThinkingVisual()
 		a.clearPreExecutionLiveBarThinking()
 		return "", errors.New("execution task prompt must not be empty")
+	}
+	var validRedInk *domain.RedInkAnnotation
+	if redInk != nil {
+		if err := redInk.Validate(); err != nil {
+			a.clearPreExecutionThinkingVisual()
+			a.clearPreExecutionLiveBarThinking()
+			return "", fmt.Errorf("invalid red_ink annotation: %w", err)
+		}
+		cp := redInk.Clone()
+		validRedInk = &cp
 	}
 	client := a.activeExecTaskClient()
 	if client == nil {
@@ -6211,7 +6357,9 @@ func (a *DesktopApp) launchControlledExecTask(ctx context.Context, resumeTaskID,
 		shareMode = domain.ShareFollowActive.String()
 	case domain.SharePinnedDisplay:
 		if len(displayIDs) == 0 {
-			if resolved := a.resolveDefaultPinnedDisplayID(callCtx); resolved != "" {
+			if validRedInk != nil && strings.TrimSpace(validRedInk.DisplayID) != "" {
+				displayIDs = []string{strings.TrimSpace(validRedInk.DisplayID)}
+			} else if resolved := a.resolveDefaultPinnedDisplayID(callCtx); resolved != "" {
 				displayIDs = []string{resolved}
 			} else {
 				a.clearPreExecutionThinkingVisual()
@@ -6317,6 +6465,20 @@ func (a *DesktopApp) launchControlledExecTask(ctx context.Context, resumeTaskID,
 	)
 	if resumeID != "" {
 		st, err = client.ResumeExecTask(submitCtx, resumeID, trimmed, shareMode, displayIDs, defaultExecTaskMaxSteps)
+	} else if validRedInk != nil {
+		if oc, ok := client.(execTaskOptionsClient); ok {
+			var validPtr *domain.Point
+			if ptr != nil && ptr.Valid() {
+				cp := *ptr
+				validPtr = &cp
+			}
+			st, err = oc.RunExecTaskWithOptions(submitCtx, trimmed, shareMode, displayIDs, defaultExecTaskMaxSteps, uiclient.ExecTaskOptions{
+				Pointer: validPtr,
+				RedInk:  validRedInk,
+			})
+		} else {
+			err = errors.New("controlled execution client does not support red-ink annotations")
+		}
 	} else if pc, ok := client.(execTaskPointerClient); ok {
 		var validPtr *domain.Point
 		if ptr != nil && ptr.Valid() {
@@ -6749,7 +6911,6 @@ const (
 	defaultExecVoiceSettleDelay     = 650 * time.Millisecond
 	execClarifyExpiry               = 3 * time.Minute
 	execTrayDoneHoldDuration        = 2500 * time.Millisecond
-	maxVoiceStopRunes               = 24
 	execVisualPollInterval          = 28 * time.Millisecond
 	cursorCompanionActiveInterval   = 16 * time.Millisecond
 	cursorCompanionIdleInterval     = 45 * time.Millisecond
@@ -7206,50 +7367,9 @@ func (a *DesktopApp) stepCursorCompanionOnce(now time.Time) (keepRunning bool, n
 	return true, cursorCompanionIdleInterval
 }
 
-var voiceEmergencyStopPhrases = map[string]struct{}{
-	// Simplified & Traditional Chinese
-	"停": {}, "停下": {}, "停一下": {}, "停吧": {}, "先停": {}, "先停一下": {},
-	"暂停": {}, "暫停": {}, "等等": {}, "等一下": {}, "别点": {}, "別點": {},
-	"别动": {}, "別動": {}, "算了停": {}, "算了": {}, "停止": {}, "停止操作": {},
-	"取消": {}, "中止": {},
-	// English
-	"stop": {}, "stop now": {}, "stop it": {}, "wait": {}, "wait a second": {},
-	"hold on": {}, "pause": {}, "cancel": {}, "abort": {}, "freeze": {},
-	"never mind stop": {},
-	// French
-	"arrête": {}, "arrete": {}, "arrêtez": {}, "arretez": {},
-	"attends": {}, "attendez": {}, "annule": {}, "annuler": {},
-	// German
-	"stopp": {}, "halt": {}, "warte": {}, "warten": {},
-	"abbrechen": {}, "abbruch": {},
-	// Spanish
-	"detente": {}, "detén": {}, "para": {}, "espera": {},
-	"pausa": {}, "cancelar": {}, "cancela": {}, "alto": {},
-	// Japanese
-	"止まって": {}, "とまって": {}, "ストップ": {}, "待って": {},
-	"まって": {}, "一時停止": {}, "キャンセル": {}, "やめて": {},
-	// Korean
-	"멈춰": {}, "멈춰요": {}, "잠깐": {}, "잠깐만": {},
-	"정지": {}, "일시정지": {}, "취소": {}, "그만": {},
-}
-
 func isVoiceEmergencyStopCommand(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return false
-	}
-	trimmed = strings.TrimFunc(trimmed, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r)
-	})
-	if trimmed == "" {
-		return false
-	}
-	norm := strings.ToLower(strings.Join(strings.Fields(trimmed), " "))
-	if utf8.RuneCountInString(norm) > maxVoiceStopRunes {
-		return false
-	}
-	_, ok := voiceEmergencyStopPhrases[norm]
-	return ok
+	stopNow, _ := speech.IsEmergencyStopUtterance(text, false)
+	return stopNow
 }
 
 func (a *DesktopApp) hasPendingRealtimeVoiceExec() bool {
@@ -8011,12 +8131,202 @@ func mergeUserTranscriptChunk(prev, next string) string {
 	return p + n
 }
 
+const defaultStreamPartSettleDelay = 480 * time.Millisecond
+
+func (a *DesktopApp) streamPartSettleDelay() time.Duration {
+	if a != nil && a.execVoiceSettleDelay > 0 {
+		return a.execVoiceSettleDelay
+	}
+	return defaultStreamPartSettleDelay
+}
+
+func (a *DesktopApp) clearStreamingPartialAccumulator() {
+	if a == nil {
+		return
+	}
+	a.streamPartMu.Lock()
+	a.streamPartGen++
+	a.streamPartText = ""
+	a.streamPartTurnID = ""
+	prevTimer := a.streamPartTimer
+	a.streamPartTimer = nil
+	a.streamPartMu.Unlock()
+	if prevTimer != nil {
+		prevTimer.Stop()
+	}
+}
+
+func (a *DesktopApp) clearMatchingStreamingPartial(ep uint64, turnID string) bool {
+	if a == nil {
+		return true
+	}
+	a.streamPartMu.Lock()
+	if ep != 0 && a.streamPartEpoch != 0 && ep < a.streamPartEpoch {
+		a.streamPartMu.Unlock()
+		return false
+	}
+	var prevTimer *time.Timer
+	if ep > a.streamPartEpoch || turnID == "" || a.streamPartTurnID == "" || turnID == a.streamPartTurnID {
+		if ep > a.streamPartEpoch {
+			a.streamPartEpoch = ep
+		}
+		a.streamPartGen++
+		a.streamPartText = ""
+		a.streamPartTurnID = ""
+		prevTimer = a.streamPartTimer
+		a.streamPartTimer = nil
+	}
+	a.streamPartMu.Unlock()
+	if prevTimer != nil {
+		prevTimer.Stop()
+	}
+	return true
+}
+
+func (a *DesktopApp) handleUserPartialTranscript(ep uint64, turnID, text string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	var (
+		prevTimer *time.Timer
+		flushPrev string
+		flushEp   uint64
+		flushTurn string
+		merged    string
+		stopNow   bool
+	)
+	a.streamPartMu.Lock()
+	if ep != 0 && a.streamPartEpoch != 0 && ep < a.streamPartEpoch {
+		a.streamPartMu.Unlock()
+		return
+	}
+	if ep > a.streamPartEpoch {
+		prevTimer = a.streamPartTimer
+		a.streamPartTimer = nil
+		a.streamPartEpoch = ep
+		a.streamPartTurnID = turnID
+		a.streamPartText = ""
+		a.streamPartGen++
+	} else if turnID != "" && a.streamPartTurnID != "" && turnID != a.streamPartTurnID {
+		flushPrev = strings.TrimSpace(a.streamPartText)
+		flushEp = a.streamPartEpoch
+		flushTurn = a.streamPartTurnID
+		prevTimer = a.streamPartTimer
+		a.streamPartTimer = nil
+		a.streamPartTurnID = turnID
+		a.streamPartText = ""
+		a.streamPartGen++
+	} else if a.streamPartTurnID == "" && turnID != "" {
+		a.streamPartTurnID = turnID
+	}
+	merged = mergeUserTranscriptChunk(a.streamPartText, trimmed)
+	a.streamPartText = merged
+	stopNow, _ = speech.IsEmergencyStopUtterance(merged, true)
+	if stopNow {
+		if prevTimer == nil {
+			prevTimer = a.streamPartTimer
+		} else {
+			a.streamPartTimer.Stop()
+		}
+		a.streamPartTimer = nil
+		a.streamPartText = ""
+		a.streamPartTurnID = ""
+		a.streamPartGen++
+	} else {
+		if prevTimer == nil {
+			prevTimer = a.streamPartTimer
+		} else if a.streamPartTimer != nil {
+			a.streamPartTimer.Stop()
+		}
+		a.streamPartGen++
+		gen := a.streamPartGen
+		curEp := a.streamPartEpoch
+		curTurn := a.streamPartTurnID
+		delay := a.streamPartSettleDelay()
+		a.streamPartTimer = time.AfterFunc(delay, func() {
+			a.settleStreamingPartialAsEOS(gen, curEp, curTurn)
+		})
+	}
+	a.streamPartMu.Unlock()
+	if prevTimer != nil {
+		prevTimer.Stop()
+	}
+	if flushPrev != "" {
+		a.handleUserTranscriptWithPhaseAndSettle(flushEp, flushTurn, flushPrev, false, true)
+	}
+	if !stopNow && a.isExecModeActive() && !a.isExecTaskActiveOrSubmitting() {
+		if curSID := a.currentSessionIDForPointer(); curSID != "" && ep != 0 {
+			a.capturePTTPointerIfMissing(curSID, ep)
+		}
+	}
+	a.handleUserTranscriptWithPhaseAndSettle(ep, turnID, merged, true, false)
+}
+
+func (a *DesktopApp) settleStreamingPartialAsEOS(gen, ep uint64, turnID string) {
+	if a == nil {
+		return
+	}
+	a.streamPartMu.Lock()
+	if gen != 0 && gen != a.streamPartGen {
+		a.streamPartMu.Unlock()
+		return
+	}
+	if ep != 0 && a.streamPartEpoch != 0 && ep < a.streamPartEpoch {
+		a.streamPartMu.Unlock()
+		return
+	}
+	if turnID != "" && a.streamPartTurnID != "" && turnID != a.streamPartTurnID {
+		a.streamPartMu.Unlock()
+		return
+	}
+	settled := strings.TrimSpace(a.streamPartText)
+	settledEp := a.streamPartEpoch
+	settledTurn := a.streamPartTurnID
+	a.streamPartText = ""
+	a.streamPartTurnID = ""
+	a.streamPartGen++
+	prevTimer := a.streamPartTimer
+	a.streamPartTimer = nil
+	a.streamPartMu.Unlock()
+	if prevTimer != nil {
+		prevTimer.Stop()
+	}
+	if settled == "" {
+		return
+	}
+	a.handleUserTranscriptWithPhaseAndSettle(settledEp, settledTurn, settled, false, true)
+}
+
+func (a *DesktopApp) flushStreamingPartialOnTurnComplete(ep uint64, turnID string) {
+	a.settleStreamingPartialAsEOS(0, ep, turnID)
+}
+
 func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		a.setVoiceTranscribing(false)
 		return
 	}
+	if !a.clearMatchingStreamingPartial(ep, turnID) {
+		return
+	}
+	a.handleUserTranscriptWithPhaseAndSettle(ep, turnID, trimmed, false, false)
+}
+
+func (a *DesktopApp) handleUserTranscriptWithPhase(ep uint64, turnID, text string, isPartial bool) {
+	a.handleUserTranscriptWithPhaseAndSettle(ep, turnID, text, isPartial, false)
+}
+
+func (a *DesktopApp) handleUserTranscriptWithPhaseAndSettle(ep uint64, turnID, text string, isPartial bool, settledFromStream bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		a.setVoiceTranscribing(false)
+		return
+	}
+	analysis := speech.AnalyzeVoiceUtteranceStreaming(trimmed, isPartial)
+	stopNow, deferUntilEOS := speech.IsEmergencyStopUtterance(trimmed, isPartial)
+	clearTranscribing := !isPartial || stopNow
 	// Only a non-stale transcript that ends the transcribing wait starts the wait for an answer.
 	// Epoch guard, heard-text update, and transcribing reset happen atomically on the LiveBar UI thread
 	// so a late transcript from a revoked epoch never corrupts a newer turn (Kimi P2-1).
@@ -8033,23 +8343,28 @@ func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 			wasAwaiting := a.LiveBar.AwaitingReply != nil && a.LiveBar.AwaitingReply.Peek()
 			*waited = wasTranscribing || wasAwaiting
 			a.LiveBar.SetHeard(turnID, trimmed)
-			if a.LiveBar.VoiceTranscribing != nil && a.LiveBar.VoiceTranscribing.Get() {
+			if clearTranscribing && a.LiveBar.VoiceTranscribing != nil && a.LiveBar.VoiceTranscribing.Get() {
 				a.LiveBar.VoiceTranscribing.Set(false)
 			}
 		})
 	}
-	if a.QuickInput != nil && a.Dispatcher != nil {
+	if clearTranscribing && a.QuickInput != nil && a.Dispatcher != nil {
 		a.Dispatcher.Post(WindowRoleQuickInput, func() {
 			if a.QuickInput != nil && a.QuickInput.VoiceTranscribing != nil && a.QuickInput.VoiceTranscribing.Get() {
 				a.QuickInput.VoiceTranscribing.Set(false)
 			}
 		})
 	}
-	analysis := speech.AnalyzeVoiceUtterance(trimmed)
+	// Streaming partial disambiguation: bare ambiguous stops ("取消"/"stop") wait until EOS or
+	// urgent phrasing ("停一下"/"stop now") so task continuations like "取消订阅" never false-abort.
+	if isPartial && deferUntilEOS {
+		return
+	}
 	// Feature 1: Wait-free standalone stop command ("停"/"停止"/"stop") runs FIRST
 	// so users can stop speech or execution immediately (<15ms).
-	if analysis.IsStandaloneStop || isVoiceEmergencyStopCommand(trimmed) {
+	if stopNow || (!isPartial && (analysis.IsStandaloneStop || isVoiceEmergencyStopCommand(trimmed))) {
 		a.clearExplicitPTTCommit()
+		a.cancelTransientV0102State()
 		if a.Core != nil {
 			a.Core.EvaluateUserUtterance(trimmed, true, tutor.MomentBothSpeaking)
 		}
@@ -8068,6 +8383,12 @@ func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 			a.triggerTrayRefresh()
 			return
 		}
+		return
+	}
+	// Streaming partials that are not immediate stops trigger Tier-1 (+ gated Tier-2) speculative
+	// prefill instead of dispatching a final execution task.
+	if isPartial {
+		a.triggerSpeculativePrefill(trimmed)
 		return
 	}
 	// Short backchannel ("嗯"/"好的"/"ok") ducks and resumes without killing active reply or task.
@@ -8102,6 +8423,10 @@ func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 		}
 		return
 	}
+	if a.isExecModeActive() && a.isExecTaskActiveOrSubmitting() && !a.hasPendingClarify() && isReadOnlyScreenQuestion(trimmed) {
+		go a.runParallelScreenQA(a.sessionScopedContext(), trimmed)
+		return
+	}
 	if !a.isExecModeActive() {
 		a.clearPTTPointer()
 		heard := ""
@@ -8134,6 +8459,16 @@ func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 	}
 	isStandalone := a.Core != nil && a.Core.IsStandaloneSTTSession()
 	isBatchFinal := a.Core != nil && a.Core.IsBatchFinalUserTranscriptSession()
+	if settledFromStream {
+		if a.isExecTaskActiveOrSubmitting() || isStandalone || isBatchFinal {
+			return
+		}
+		if curSID := a.currentSessionIDForPointer(); curSID != "" && ep != 0 {
+			a.capturePTTPointerIfMissing(curSID, ep)
+		}
+		a.dispatchRealtimeVoicePrompt(trimmed, ep, a.currentExecVoiceCancelGen(), 0)
+		return
+	}
 	if isStandalone || isBatchFinal {
 		dispatchFinal := func(fEp uint64, _ string, fText string, sttGen, enqueuedCancelGen uint64) {
 			if sttGen != 0 && !a.isCurrentSTTCoalesceGen(sttGen) {
@@ -8192,10 +8527,16 @@ func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 				prompt = fText
 			}
 			a.clearLastSubmittedDraftAndUI()
+			takenCircle := a.takePendingCircleAsk()
+			var redInkPtr *domain.RedInkAnnotation
+			if takenCircle != nil {
+				cp := takenCircle.Annotation.Clone()
+				redInkPtr = &cp
+			}
 			promptTok := a.showPreExecutionThinkingVisual(prompt)
 			a.showPreExecutionLiveBarThinking()
 			a.triggerTrayRefresh()
-			go func(promptText, rid string, cancelGen uint64, thinkTok uint64, ptr *domain.Point) {
+			go func(promptText, rid string, cancelGen uint64, thinkTok uint64, ptr *domain.Point, taken *PendingCircleAsk, redInk *domain.RedInkAnnotation) {
 				guard := func() bool {
 					return a.isExecModeActive() && a.currentExecVoiceCancelGen() == cancelGen
 				}
@@ -8204,9 +8545,12 @@ func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 				if rid != "" {
 					_, err = a.resumeControlledExecTask(context.Background(), rid, promptText, guard, "")
 				} else {
-					_, err = a.submitControlledExecTaskWithGuardAndPointer(context.Background(), promptText, guard, ptr)
+					_, err = a.submitControlledExecTaskWithGuardPointerAndRedInk(context.Background(), promptText, guard, ptr, redInk)
 				}
 				if err != nil {
+					if taken != nil && isPendingCircleAskFresh(taken, time.Now()) && (errors.Is(err, errExecTaskBusy) || errors.Is(err, ErrThirdPartyAIConsentRequired) || errors.Is(err, errExecNoLauncher) || errors.Is(err, errExecShareDisabled)) {
+						a.setPendingCircleAsk(taken)
+					}
 					if !errors.Is(err, errExecTaskBusy) && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrThirdPartyAIConsentRequired) {
 						a.turnBusy.Store(false)
 						a.resetLiveBarOrb()
@@ -8231,7 +8575,7 @@ func (a *DesktopApp) handleUserTranscript(ep uint64, turnID, text string) {
 						a.Logger.Warn("controlled execution task from final voice transcript rejected", "epoch", fEp, "err", err)
 					}
 				}
-			}(prompt, resumeID, voiceCancelGen, promptTok, pttPtr)
+			}(prompt, resumeID, voiceCancelGen, promptTok, pttPtr, takenCircle, redInkPtr)
 		}
 		explicitPTT := a.consumeExplicitPTTCommit(ep)
 		if curSID := a.currentSessionIDForPointer(); curSID != "" && ep != 0 {
@@ -8454,6 +8798,20 @@ func (a *DesktopApp) dispatchRealtimeVoicePrompt(prompt string, epoch, cancelGen
 		a.clearPreExecutionLiveBarThinking()
 		return
 	}
+	if stopNow, _ := speech.IsEmergencyStopUtterance(prompt, false); stopNow {
+		a.clearPTTPointer()
+		a.clearPreExecutionThinkingVisualIfToken(voiceTok)
+		a.clearPreExecutionLiveBarThinking()
+		a.cancelTransientV0102State()
+		a.propagateEmergencyStop("voice_stop_command")
+		a.cancelControlledExecTaskByVoice()
+		if a.Core != nil {
+			a.Core.InterruptReply(control.StopSourceNewPTT, "voice_stop_command")
+		}
+		a.postVoiceStoppedFeedback()
+		a.triggerTrayRefresh()
+		return
+	}
 	pttPtr := a.consumePTTPointer(epoch)
 	if a.Core != nil {
 		if _, active := a.Core.ActivePolicy(); active {
@@ -8482,15 +8840,24 @@ func (a *DesktopApp) dispatchRealtimeVoicePrompt(prompt string, epoch, cancelGen
 		finalPrompt = resolved
 	}
 	a.clearLastSubmittedDraftAndUI()
+	takenCircle := a.takePendingCircleAsk()
+	var redInkPtr *domain.RedInkAnnotation
+	if takenCircle != nil {
+		cp := takenCircle.Annotation.Clone()
+		redInkPtr = &cp
+	}
 	a.turnBusy.Store(true)
 	dispatchTok := a.showPreExecutionThinkingVisual(finalPrompt)
 	a.showPreExecutionLiveBarThinking()
 	a.triggerTrayRefresh()
-	go func(promptText string, taskEpoch uint64, guardCancelGen uint64, thinkTok uint64, ptr *domain.Point) {
+	go func(promptText string, taskEpoch uint64, guardCancelGen uint64, thinkTok uint64, ptr *domain.Point, taken *PendingCircleAsk, redInk *domain.RedInkAnnotation) {
 		guard := func() bool {
 			return a.isExecModeActive() && a.currentExecVoiceCancelGen() == guardCancelGen
 		}
-		if _, err := a.submitControlledExecTaskWithGuardAndPointer(context.Background(), promptText, guard, ptr); err != nil {
+		if _, err := a.submitControlledExecTaskWithGuardPointerAndRedInk(context.Background(), promptText, guard, ptr, redInk); err != nil {
+			if taken != nil && isPendingCircleAskFresh(taken, time.Now()) && (errors.Is(err, errExecTaskBusy) || errors.Is(err, ErrThirdPartyAIConsentRequired) || errors.Is(err, errExecNoLauncher) || errors.Is(err, errExecShareDisabled)) {
+				a.setPendingCircleAsk(taken)
+			}
 			if !errors.Is(err, errExecTaskBusy) && !errors.Is(err, ErrThirdPartyAIConsentRequired) {
 				a.turnBusy.Store(false)
 				a.resetLiveBarOrb()
@@ -8502,7 +8869,7 @@ func (a *DesktopApp) dispatchRealtimeVoicePrompt(prompt string, epoch, cancelGen
 				a.Logger.Warn("controlled execution task from realtime voice rejected", "epoch", taskEpoch, "err", err)
 			}
 		}
-	}(finalPrompt, epoch, cancelGen, dispatchTok, pttPtr)
+	}(finalPrompt, epoch, cancelGen, dispatchTok, pttPtr, takenCircle, redInkPtr)
 }
 
 func (a *DesktopApp) scheduleExecutionVisualTerminalTTL(ctx context.Context, clearGen uint64, phase string, token uint64) {
@@ -8778,6 +9145,7 @@ func (a *DesktopApp) applyExecutionVisualStatus(ctx context.Context, st uiclient
 
 func (a *DesktopApp) propagateEmergencyStop(detail string) {
 	a.cancelPendingRealtimeVoiceExec()
+	a.cancelTransientV0102State()
 	a.clearPendingClarification()
 	a.clearPendingConsentExec()
 	// Synchronously bump clearGen, reset seq, cancel pending TTL/synth timers, stop companion,
@@ -12864,7 +13232,7 @@ func (a *DesktopApp) Run() error {
 			a.persistLiveBarState(cx, cy, edge, collapsed)
 		}
 		showLiveBar := func() {
-			if a.islandHandoff.ShouldSkipLiveBarWindowOps() {
+			if a.islandHandoff.ShouldSkipLiveBarWindowOps() || a.circleAskVisible.Load() {
 				return
 			}
 			liveWin.Show()
@@ -13178,7 +13546,7 @@ func (a *DesktopApp) Run() error {
 			}
 			a.LiveBar.CancelActiveDrag()
 			a.cancelLiveBarGlide()
-			ignoreHide := a.islandHandoff.ShouldIgnoreLiveBarBlur()
+			ignoreHide := a.islandHandoff.ShouldIgnoreLiveBarBlur() || a.circleAskVisible.Load()
 			if !ignoreHide {
 				a.liveBarVisible.Store(false)
 				a.triggerTrayRefresh()
@@ -13599,6 +13967,283 @@ func (a *DesktopApp) Run() error {
 			sandboxWin.Hide()
 		}
 
+		// 4d. Full-screen transparent Circle-to-Ask red-ink annotation window (v0.10.2).
+		if a.CircleAsk == nil {
+			a.CircleAsk = NewCircleAskState(a.LiveBar.Lang)
+		}
+		circleAskInitBounds := mygo.Rectangle{X: 0, Y: 0, Width: 1280, Height: 720}
+		circleAskInitID := ""
+		if displays := mygo.Screen.Displays(); len(displays) > 0 {
+			target := displays[0]
+			for _, d := range displays {
+				if d.Primary {
+					target = d
+					break
+				}
+			}
+			circleAskInitBounds = target.Bounds
+			circleAskInitID = displayIDString(target)
+		}
+		circleAskWin := mygo.NewWindow(CircleAskWindowOptions(a.CircleAsk, circleAskInitID, circleAskInitBounds))
+		restoreLiveBarAfterCircleCancel := func() {
+			wasShown := a.circleAskHadLiveBar.Swap(false)
+			a.circleAskVisible.Store(false)
+			if quitting.Load() || liveWin == nil {
+				return
+			}
+			if !a.islandHandoff.IsActive() && (wasShown || a.liveBarVisible.Load()) {
+				a.liveBarVisible.Store(true)
+				liveWin.ShowInactive()
+			}
+		}
+		a.hideCircleAskIfGen.Store(func(gen uint64) {
+			mygo.RunOnMain(func() {
+				if quitting.Load() || circleAskWin == nil {
+					return
+				}
+				if a.CircleAsk != nil && a.CircleAsk.CurrentGen() != gen {
+					return
+				}
+				if a.CircleAsk != nil {
+					a.CircleAsk.ResetSignalsIfGen(gen)
+				}
+				circleAskWin.Hide()
+				restoreLiveBarAfterCircleCancel()
+			})
+		})
+		applyOverlayWindowProtection(circleAskWin, hideFromShare)
+		circleAskWin.SetVisibleOnAllWorkspaces(true)
+		circleAskWin.OnClose(func(e *mygo.CloseEvent) {
+			if quitting.Load() {
+				return
+			}
+			e.PreventDefault()
+			a.CircleAsk.Reset()
+			a.clearPendingCircleAsk()
+			circleAskWin.Hide()
+			restoreLiveBarAfterCircleCancel()
+		})
+		a.CircleAsk.OnComplete = func(ann domain.RedInkAnnotation) {
+			if err := ann.Validate(); err != nil {
+				a.CircleAsk.Reset()
+				a.clearPendingCircleAsk()
+				circleAskWin.Hide()
+				restoreLiveBarAfterCircleCancel()
+				return
+			}
+			a.circleAskMu.Lock()
+			cleanObs := a.activeCircleObs
+			dispID := a.activeCircleDispID
+			capAt := a.activeCircleAt
+			a.activeCircleObs = nil
+			a.activeCircleDispID = ""
+			a.activeCircleAt = time.Time{}
+			a.circleAskMu.Unlock()
+			if cleanObs != nil && dispID != "" && ann.DisplayID != "" && ann.DisplayID != dispID {
+				a.clearPendingCircleAsk()
+				circleAskWin.Hide()
+				restoreLiveBarAfterCircleCancel()
+				return
+			}
+			if dispID == "" {
+				dispID = ann.DisplayID
+			}
+			var obsCopy *domain.ObservationSnapshot
+			if cleanObs != nil {
+				cp := cloneObservationSnapshot(*cleanObs)
+				obsCopy = &cp
+			}
+			a.setPendingCircleAsk(&PendingCircleAsk{
+				Annotation: ann.Clone(),
+				CleanObs:   obsCopy,
+				DisplayID:  dispID,
+				CapturedAt: capAt,
+			})
+			wasShown := a.circleAskHadLiveBar.Swap(false)
+			a.circleAskVisible.Store(false)
+			if wasShown {
+				a.liveBarVisible.Store(true)
+			}
+			circleAskWin.Hide()
+			openIslandSheetWithOptions(IslandModePrompt, false)
+		}
+		a.CircleAsk.OnCancel = func() {
+			a.clearPendingCircleAsk()
+			circleAskWin.Hide()
+			restoreLiveBarAfterCircleCancel()
+		}
+		triggerCircleAsk := func() {
+			if quitting.Load() || a.opts.SmokeExit {
+				return
+			}
+			// Hide QuickInput before capturing so the clean snapshot never includes Dive's prompt sheet.
+			if a.islandHandoff.IsActive() {
+				closeIslandSheet()
+			}
+			go func() {
+				capCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+
+				type circleTarget struct {
+					dispID string
+					bounds mygo.Rectangle
+				}
+				pickCh := make(chan circleTarget, 1)
+				mygo.RunOnMain(func() {
+					if quitting.Load() {
+						pickCh <- circleTarget{}
+						return
+					}
+					displays := mygo.Screen.Displays()
+					bounds := mygo.Rectangle{X: 0, Y: 0, Width: 1280, Height: 720}
+					dispID := ""
+					if len(displays) > 0 {
+						target := displays[0]
+						cursor := mygo.Screen.CursorScreenPoint()
+						foundCursor := false
+						for _, d := range displays {
+							if d.Primary && !foundCursor {
+								target = d
+							}
+							if cursor.X >= d.Bounds.X && cursor.X < d.Bounds.X+d.Bounds.Width &&
+								cursor.Y >= d.Bounds.Y && cursor.Y < d.Bounds.Y+d.Bounds.Height {
+								target = d
+								foundCursor = true
+							}
+						}
+						bounds = target.Bounds
+						dispID = displayIDString(target)
+					}
+					pickCh <- circleTarget{dispID: dispID, bounds: bounds}
+				})
+				var pick circleTarget
+				select {
+				case pick = <-pickCh:
+				case <-capCtx.Done():
+					return
+				}
+				if quitting.Load() || pick.bounds.Width <= 0 || pick.bounds.Height <= 0 {
+					return
+				}
+
+				if !a.isExecModeActive() && !a.aiNotConnected() && a.Core != nil {
+					if _, active := a.Core.ActivePolicy(); !active {
+						cfg := a.Core.Config()
+						var startErr error
+						if cfg.Provider.Active != config.ProviderMock {
+							if cfg.Share.DefaultShareMode == domain.SharePinnedDisplay && len(cfg.Share.AuthorizedDisplayIDs) == 0 {
+								pinID := strings.TrimSpace(pick.dispID)
+								defID, obsDisplays := a.Core.resolveDefaultObserverDisplayID(capCtx)
+								if pinID == "" {
+									pinID = defID
+								} else if len(obsDisplays) == 1 && defID != "" &&
+									!slices.ContainsFunc(obsDisplays, func(d domain.DisplayInfo) bool {
+										return strings.TrimSpace(d.ID) == pinID
+									}) {
+									pinID = defID
+								}
+								if pinID == "" {
+									pinID = a.resolveDefaultPinnedDisplayID(capCtx)
+								}
+								if pinID != "" {
+									cfg.Share.AuthorizedDisplayIDs = []string{pinID}
+									_ = a.Core.ApplyEphemeralConfig(cfg)
+								}
+							}
+							startErr = a.Core.StartLiveSession(capCtx)
+						} else {
+							startErr = a.StartSandbox(capCtx, tutor.SandboxFlyerAnnotateID)
+						}
+						if startErr != nil {
+							a.clearPendingCircleAsk()
+							return
+						}
+					}
+				}
+
+				var cleanObs *domain.ObservationSnapshot
+				var capAt time.Time
+				resolvedDispID := pick.dispID
+				if a.Core != nil {
+					obs, err := a.Core.CaptureCleanObservationForDisplay(capCtx, pick.dispID)
+					if err != nil {
+						isPrivacyBlock := errors.Is(err, privacy.ErrCaptureBlockedSensitive) ||
+							errors.Is(err, privacy.ErrSelfPollutedCapture) ||
+							errors.Is(err, privacy.ErrExclusionFailed)
+						key := "capture_unavailable"
+						if isPrivacyBlock {
+							key = "privacy_blocked"
+						} else if a.Logger != nil {
+							a.Logger.Warn("circle_ask pre-capture failed", "disp_id", pick.dispID, "err", err)
+						}
+						msg := circleAskLabel(a.currentLangSnapshot(), key)
+						if a.Dispatcher != nil {
+							if a.QuickInput != nil {
+								a.Dispatcher.Post(WindowRoleQuickInput, func() {
+									if a.QuickInput != nil && a.QuickInput.StatusHint != nil {
+										a.QuickInput.StatusHint.Set(msg)
+									}
+								})
+							}
+							if a.LiveBar != nil {
+								a.Dispatcher.Post(WindowRoleLiveBar, func() {
+									if a.LiveBar != nil {
+										a.LiveBar.SetTranscript(msg)
+									}
+								})
+							}
+						}
+						a.clearPendingCircleAsk()
+						return
+					}
+					if len(obs.Layout.Tiles) == 1 && strings.TrimSpace(obs.Layout.Tiles[0].DisplayID) != "" {
+						resolvedDispID = strings.TrimSpace(obs.Layout.Tiles[0].DisplayID)
+					}
+					cp := cloneObservationSnapshot(obs)
+					cleanObs = &cp
+					capAt = time.Now()
+				}
+				mygo.RunOnMain(func() {
+					if quitting.Load() || circleAskWin == nil {
+						return
+					}
+					wasShown := a.liveBarVisible.Load() || (liveWin != nil && liveWin.IsVisible())
+					a.circleAskHadLiveBar.Store(wasShown)
+					a.circleAskVisible.Store(true)
+					if liveWin != nil {
+						a.cancelLiveBarGlide()
+						if a.LiveBar != nil {
+							a.LiveBar.CancelActiveDrag()
+						}
+						liveWin.Hide()
+					}
+					a.circleAskMu.Lock()
+					a.activeCircleObs = cleanObs
+					a.activeCircleDispID = resolvedDispID
+					a.activeCircleAt = capAt
+					a.circleAskMu.Unlock()
+					adj := adjustOverlayBoundsForOS(runtime.GOOS, pick.bounds)
+					circleAskWin.SetPosition(adj.X, adj.Y)
+					circleAskWin.SetSize(adj.Width, adj.Height)
+					circleAskWin.Show()
+					circleAskWin.Focus()
+					wx, wy := circleAskWin.Position()
+					offX := float64(wx - pick.bounds.X)
+					offY := float64(wy - pick.bounds.Y)
+					if offX < 0 || offX > float64(pick.bounds.Width)*0.25 {
+						offX = 0
+					}
+					if offY < 0 || offY > float64(pick.bounds.Height)*0.25 {
+						offY = 0
+					}
+					a.CircleAsk.BeginDisplayWithOffset(resolvedDispID, float64(pick.bounds.Width), float64(pick.bounds.Height), offX, offY)
+				})
+			}()
+		}
+		a.LiveBar.OnCircleAsk = triggerCircleAsk
+		a.QuickInput.OnCircleAsk = triggerCircleAsk
+		a.QuickInput.OnClearCircleAsk = a.clearPendingCircleAsk
+
 		// 5. Dynamic per-display Overlay windows with complete destroy + security-flag rebuild (Pi P1-7)
 		// and on-demand Show/Hide so idle startup NEVER places a full-screen window over user apps.
 		overlayWins := make(map[string]*mygo.Window)
@@ -13682,6 +14327,9 @@ func (a *DesktopApp) Run() error {
 			}
 			for _, nw := range []*mygo.Window{liveWin, inputWin, settingsWin, onbWin, replayWin, sandboxWin} {
 				applyNormalWindowProtection(nw, hide, liveAct)
+			}
+			if circleAskWin != nil {
+				applyOverlayWindowProtection(circleAskWin, hide)
 			}
 			for _, ow := range overlayWins {
 				applyOverlayWindowProtection(ow, hide)
@@ -14350,7 +14998,7 @@ func (a *DesktopApp) Run() error {
 				showLiveBar()
 			})
 			mygo.App.OnDidBecomeActive(func() {
-				if !a.settingsVisible.Load() && !a.onboardingVisible.Load() && !a.replayVisible.Load() && !a.sandboxVisible.Load() {
+				if !a.settingsVisible.Load() && !a.onboardingVisible.Load() && !a.replayVisible.Load() && !a.sandboxVisible.Load() && !a.circleAskVisible.Load() {
 					showLiveBar()
 				}
 			})
@@ -15332,6 +15980,13 @@ func (a *DesktopApp) Run() error {
 					}
 					return
 				}
+				if a.isExecTaskActiveOrSubmitting() && !a.hasPendingClarify() && isReadOnlyScreenQuestion(resolved) {
+					if a.QuickInput.LastSubmittedText != nil {
+						a.QuickInput.LastSubmittedText.Set("")
+					}
+					go a.runParallelScreenQA(a.sessionScopedContext(), resolved)
+					return
+				}
 			}
 			a.islandBusy.Store(true)
 			a.turnBusy.Store(true)
@@ -16188,10 +16843,11 @@ func (a *DesktopApp) Run() error {
 		}
 
 		var (
-			shortcutMu    sync.Mutex
-			activePTTAcc  string
-			activeStopAcc string
-			pauseState    shortcutPauseState
+			shortcutMu      sync.Mutex
+			activePTTAcc    string
+			activeStopAcc   string
+			activeCircleAcc string
+			pauseState      shortcutPauseState
 		)
 		runEmergencyStop := func() {
 			a.playEarcon(EarconStop)
@@ -16203,6 +16859,11 @@ func (a *DesktopApp) Run() error {
 				a.triggerTrayRefresh()
 			}()
 		}
+		runCircleAsk := func() {
+			mygo.RunOnMain(func() {
+				triggerCircleAsk()
+			})
+		}
 		// Pause OS global shortcuts while ui.ShortcutRecorder is actively capturing keys (Pi Shard 3 P1-2),
 		// while voice shortcut testing pauses ONLY the voice (PTT) shortcut so Emergency Stop stays active.
 		if a.Settings != nil && a.Settings.V041 != nil {
@@ -16212,7 +16873,18 @@ func (a *DesktopApp) Run() error {
 				}
 				shortcutMu.Lock()
 				defer shortcutMu.Unlock()
-				pauseState.setFullRecording(mygoShortcutRegistrar{}, recording, activePTTAcc, activeStopAcc, runTogglePTT, runEmergencyStop)
+				reg := mygoShortcutRegistrar{}
+				wasPaused := pauseState.pausedForRecord
+				pauseState.setFullRecording(reg, recording, activePTTAcc, activeStopAcc, runTogglePTT, runEmergencyStop)
+				if !wasPaused && pauseState.pausedForRecord {
+					if activeCircleAcc != "" {
+						reg.Unregister(activeCircleAcc)
+					}
+				} else if wasPaused && !pauseState.pausedForRecord {
+					if activeCircleAcc != "" {
+						_ = reg.Register(activeCircleAcc, runCircleAsk)
+					}
+				}
 			}
 			a.Settings.V041.OnVoiceShortcutTesting = func(testing bool) {
 				if a.opts.SmokeExit {
@@ -16239,7 +16911,7 @@ func (a *DesktopApp) Run() error {
 			}
 		}
 
-		applyGlobalShortcutsOnMain := func(wantPTT, wantStop string) error {
+		applyGlobalShortcutsOnMain := func(wantPTT, wantStop, wantCircle string) error {
 			if a.opts.SmokeExit {
 				return nil
 			}
@@ -16248,17 +16920,18 @@ func (a *DesktopApp) Run() error {
 			shortcutMu.Lock()
 			defer shortcutMu.Unlock()
 			reg := mygoShortcutRegistrar{}
-			nextPTT, nextStop, err := rebindGlobalShortcutsRespectingIslandOnly(
-				reg, islandOnly, pauseState.pausedForRecord, activePTTAcc, activeStopAcc, wantPTT, wantStop, runTogglePTT, runEmergencyStop,
+			nextPTT, nextStop, nextCircle, err := rebindGlobalShortcutTripleRespectingIslandOnly(
+				reg, islandOnly, pauseState.pausedForRecord, activePTTAcc, activeStopAcc, activeCircleAcc, wantPTT, wantStop, wantCircle, runTogglePTT, runEmergencyStop, runCircleAsk,
 			)
 			if err != nil {
-				a.Logger.Warn("failed to atomically rebind global shortcuts", "ptt", wantPTT, "stop", wantStop, "island_only", islandOnly, "err", err)
+				a.Logger.Warn("failed to atomically rebind global shortcuts", "ptt", wantPTT, "stop", wantStop, "circle", wantCircle, "island_only", islandOnly, "err", err)
 				iss := control.NewIssue(control.IssueHotkeyUnavailable)
 				a.LiveBar.SetIssue(&iss)
 				return err
 			}
 			activePTTAcc = nextPTT
 			activeStopAcc = nextStop
+			activeCircleAcc = nextCircle
 			if !islandOnly && nextPTT != "" {
 				shortcutDisp := formatShortcutDisplayLabel(nextPTT)
 				a.Dispatcher.Post(WindowRoleQuickInput, func() {
@@ -16276,7 +16949,7 @@ func (a *DesktopApp) Run() error {
 			return nil
 		}
 
-		rollbackGlobalShortcutsOnMain := func(prevPTT, prevStop string) {
+		rollbackGlobalShortcutsOnMain := func(prevPTT, prevStop, prevCircle string) {
 			if a.opts.SmokeExit {
 				return
 			}
@@ -16291,9 +16964,13 @@ func (a *DesktopApp) Run() error {
 				reg.Unregister(activeStopAcc)
 				activeStopAcc = ""
 			}
+			if prevCircle == "" && activeCircleAcc != "" {
+				reg.Unregister(activeCircleAcc)
+				activeCircleAcc = ""
+			}
 			if prevPTT != "" && prevStop != "" {
-				if p, s, err := RebindGlobalShortcutPairAtomically(reg, activePTTAcc, activeStopAcc, prevPTT, prevStop, runTogglePTT, runEmergencyStop); err == nil {
-					activePTTAcc, activeStopAcc = p, s
+				if p, s, c, err := RebindGlobalShortcutTripleAtomically(reg, activePTTAcc, activeStopAcc, activeCircleAcc, prevPTT, prevStop, prevCircle, runTogglePTT, runEmergencyStop, runCircleAsk); err == nil {
+					activePTTAcc, activeStopAcc, activeCircleAcc = p, s, c
 				}
 			} else {
 				if prevPTT != "" {
@@ -16306,6 +16983,11 @@ func (a *DesktopApp) Run() error {
 						activeStopAcc = s
 					}
 				}
+				if prevCircle != "" {
+					if c, err := RebindGlobalShortcutAtomically(reg, activeCircleAcc, prevCircle, runCircleAsk); err == nil {
+						activeCircleAcc = c
+					}
+				}
 			}
 		}
 
@@ -16315,19 +16997,19 @@ func (a *DesktopApp) Run() error {
 		baseOnSaveConfig := a.Settings.OnSaveConfig
 		a.Settings.OnSaveConfig = func(cfg config.Config) error {
 			prevCfg := a.Core.Config()
-			return saveConfigWithGlobalShortcuts(
+			return saveConfigWithGlobalShortcutTriple(
 				prevCfg,
 				cfg,
 				a.opts.SmokeExit,
-				func() (string, string) {
+				func() (string, string, string) {
 					shortcutMu.Lock()
 					defer shortcutMu.Unlock()
-					return activePTTAcc, activeStopAcc
+					return activePTTAcc, activeStopAcc, activeCircleAcc
 				},
-				func(wantPTT, wantStop string) error {
+				func(wantPTT, wantStop, wantCircle string) error {
 					errCh := make(chan error, 1)
 					mygo.RunOnMain(func() {
-						errCh <- applyGlobalShortcutsOnMain(wantPTT, wantStop)
+						errCh <- applyGlobalShortcutsOnMain(wantPTT, wantStop, wantCircle)
 					})
 					select {
 					case err := <-errCh:
@@ -16336,10 +17018,10 @@ func (a *DesktopApp) Run() error {
 						return errors.New("timed out waiting for UI thread to rebind global shortcuts")
 					}
 				},
-				func(prevPTT, prevStop string) {
+				func(prevPTT, prevStop, prevCircle string) {
 					doneCh := make(chan struct{}, 1)
 					mygo.RunOnMain(func() {
-						rollbackGlobalShortcutsOnMain(prevPTT, prevStop)
+						rollbackGlobalShortcutsOnMain(prevPTT, prevStop, prevCircle)
 						doneCh <- struct{}{}
 					})
 					select {
@@ -16353,7 +17035,11 @@ func (a *DesktopApp) Run() error {
 
 		if !a.opts.SmokeExit {
 			initCfg := a.Core.Config()
-			_ = applyGlobalShortcutsOnMain(initCfg.UI.EffectiveTogglePTTHotkey(), initCfg.UI.EffectiveEmergencyStopHotkey())
+			_ = applyGlobalShortcutsOnMain(
+				initCfg.UI.EffectiveTogglePTTHotkey(),
+				initCfg.UI.EffectiveEmergencyStopHotkey(),
+				initCfg.UI.EffectiveCircleAskHotkey(),
+			)
 			a.startConfigSyncWatcher(defaultConfigSyncInterval)
 		}
 
@@ -16489,4 +17175,619 @@ func annotationVisualDodgeActions(displayOrigin, inset domain.Point, cmds []dsl.
 		}
 	}
 	return out
+}
+
+func clonePendingCircleAsk(p *PendingCircleAsk) *PendingCircleAsk {
+	if p == nil {
+		return nil
+	}
+	out := &PendingCircleAsk{
+		Annotation: p.Annotation.Clone(),
+		DisplayID:  p.DisplayID,
+		CapturedAt: p.CapturedAt,
+	}
+	if p.CleanObs != nil {
+		cp := cloneObservationSnapshot(*p.CleanObs)
+		out.CleanObs = &cp
+	}
+	return out
+}
+
+func isPendingCircleAskFresh(p *PendingCircleAsk, now time.Time) bool {
+	if p == nil {
+		return false
+	}
+	if p.CapturedAt.IsZero() {
+		return true
+	}
+	age := now.Sub(p.CapturedAt)
+	return age >= 0 && age <= PendingCircleAskTTL
+}
+
+func (a *DesktopApp) peekPendingCircleAsk() *PendingCircleAsk {
+	if a == nil {
+		return nil
+	}
+	now := time.Now()
+	expired := false
+	a.circleAskMu.Lock()
+	if a.pendingCircleAsk != nil && !isPendingCircleAskFresh(a.pendingCircleAsk, now) {
+		a.pendingCircleAsk = nil
+		expired = true
+	}
+	out := clonePendingCircleAsk(a.pendingCircleAsk)
+	a.circleAskMu.Unlock()
+	if expired && a.Dispatcher != nil && a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+				a.QuickInput.HasCircleAsk.Set(false)
+			}
+		})
+	}
+	return out
+}
+
+func (a *DesktopApp) takePendingCircleAsk() *PendingCircleAsk {
+	if a == nil {
+		return nil
+	}
+	now := time.Now()
+	expired := false
+	a.circleAskMu.Lock()
+	taken := a.pendingCircleAsk
+	a.pendingCircleAsk = nil
+	if taken != nil && !isPendingCircleAskFresh(taken, now) {
+		taken = nil
+		expired = true
+	}
+	a.circleAskMu.Unlock()
+	if (taken != nil || expired) && a.Dispatcher != nil && a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+				a.QuickInput.HasCircleAsk.Set(false)
+			}
+		})
+	}
+	return taken
+}
+
+func (a *DesktopApp) setPendingCircleAsk(p *PendingCircleAsk) {
+	if a == nil {
+		return
+	}
+	has := p != nil
+	a.circleAskMu.Lock()
+	a.pendingCircleAsk = clonePendingCircleAsk(p)
+	a.circleAskMu.Unlock()
+	if a.Dispatcher != nil && a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+				a.QuickInput.HasCircleAsk.Set(has)
+			}
+		})
+	}
+}
+
+func (a *DesktopApp) clearPendingCircleAsk() {
+	if a == nil {
+		return
+	}
+	a.circleAskMu.Lock()
+	a.pendingCircleAsk = nil
+	a.activeCircleObs = nil
+	a.activeCircleDispID = ""
+	a.activeCircleAt = time.Time{}
+	a.circleAskMu.Unlock()
+	if a.Dispatcher != nil && a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput != nil && a.QuickInput.HasCircleAsk != nil {
+				a.QuickInput.HasCircleAsk.Set(false)
+			}
+		})
+	}
+}
+
+func (a *DesktopApp) resetCircleAskSafe() {
+	if a == nil || a.CircleAsk == nil {
+		return
+	}
+	gen := a.CircleAsk.PostReset(a.Dispatcher)
+	if fn, ok := a.hideCircleAskIfGen.Load().(func(uint64)); ok && fn != nil {
+		fn(gen)
+	}
+}
+
+func (a *DesktopApp) cancelSpeculativePrefill() {
+	if a == nil {
+		return
+	}
+	a.specPrefillGen.Add(1)
+	a.specPrefillMu.Lock()
+	cancel := a.specPrefillCancel
+	a.specPrefillCancel = nil
+	a.specPrefillMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if a.specModelCache != nil {
+		a.specModelCache.Cancel()
+	}
+	if a.specObsCache != nil {
+		a.specObsCache.Invalidate()
+	}
+	a.specWinMu.Lock()
+	a.specLastWinID = ""
+	a.specWinMu.Unlock()
+}
+
+func (a *DesktopApp) sessionScopedContext() context.Context {
+	if a == nil || a.done == nil {
+		return context.Background()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-a.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx
+}
+
+func (a *DesktopApp) cancelTransientV0102State() {
+	if a == nil {
+		return
+	}
+	a.clearStreamingPartialAccumulator()
+	if a.parallelQA != nil {
+		a.parallelQA.Cancel()
+	}
+	a.cancelSpeculativePrefill()
+	a.clearPendingCircleAsk()
+	a.resetCircleAskSafe()
+	if a.Dispatcher != nil && a.QuickInput != nil && a.QuickInput.ParallelQAText != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput != nil && a.QuickInput.ParallelQAText != nil {
+				a.QuickInput.ParallelQAText.Set("")
+			}
+		})
+	}
+}
+
+func (a *DesktopApp) runParallelScreenQA(parent context.Context, text string) {
+	if a == nil || a.parallelQA == nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	if parent == nil {
+		parent = a.sessionScopedContext()
+	}
+	startEp := uint64(0)
+	if a.Epochs != nil {
+		startEp = a.Epochs.Current()
+	}
+	ans, gen, started, err := a.parallelQA.RunWithGen(parent, func(qaCtx context.Context) (string, error) {
+		if a.parallelQARunner != nil {
+			return a.parallelQARunner(qaCtx, text)
+		}
+		if a.Core == nil {
+			return "", errors.New("parallel qa: session core unavailable")
+		}
+		obs, capErr := a.Core.CaptureCleanObservation(qaCtx)
+		if capErr != nil {
+			if errors.Is(capErr, privacy.ErrCaptureBlockedSensitive) || errors.Is(capErr, privacy.ErrSelfPollutedCapture) {
+				return circleAskLabel(a.currentLangSnapshot(), "privacy_blocked"), nil
+			}
+			return "", capErr
+		}
+		if qaCtx.Err() != nil {
+			return "", qaCtx.Err()
+		}
+		callCtx, callCancel := context.WithTimeout(qaCtx, 12*time.Second)
+		defer callCancel()
+		return RunReadOnlyScreenVisionQA(
+			callCtx,
+			a.Core.Config(),
+			a.Core.secrets,
+			obs.EncodedJPEG,
+			text,
+			a.currentLangSnapshot(),
+			nil,
+		)
+	})
+	if !started || err != nil || strings.TrimSpace(ans) == "" {
+		if err != nil && !errors.Is(err, context.Canceled) && a.Logger != nil {
+			a.Logger.Warn("parallel read-only screen QA failed", "err", err)
+		}
+		return
+	}
+	finalAns := strings.TrimSpace(ans)
+	if a.Dispatcher != nil && a.QuickInput != nil && a.QuickInput.ParallelQAText != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput == nil || a.QuickInput.ParallelQAText == nil {
+				return
+			}
+			if a.parallelQA == nil || !a.parallelQA.IsCurrent(gen) {
+				return
+			}
+			if a.Epochs != nil && startEp != 0 && a.Epochs.Current() != startEp {
+				return
+			}
+			a.QuickInput.ParallelQAText.Set(finalAns)
+		})
+	}
+}
+
+func (a *DesktopApp) triggerSpeculativePrefill(partial string) {
+	if a == nil || a.specObsCache == nil {
+		return
+	}
+	if a.Core != nil && a.Core.IsPrivacyPaused() {
+		a.cancelSpeculativePrefill()
+		return
+	}
+	if a.isExecTaskActiveOrSubmitting() {
+		return
+	}
+	now := time.Now()
+	if !a.specObsCache.ShouldTriggerPartial(partial, now) {
+		return
+	}
+	captureFn := a.specObsCaptureFn
+	prefillFn := a.specModelPrefillFn
+	ep := uint64(0)
+	if a.Epochs != nil {
+		ep = a.Epochs.Current()
+	}
+	myGen := a.specPrefillGen.Load()
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	a.specPrefillMu.Lock()
+	if a.specPrefillGen.Load() != myGen {
+		a.specPrefillMu.Unlock()
+		baseCancel()
+		return
+	}
+	prevCancel := a.specPrefillCancel
+	a.specPrefillCancel = baseCancel
+	a.specPrefillMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	go func() {
+		defer baseCancel()
+		ctx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		defer cancel()
+		var (
+			obs domain.ObservationSnapshot
+			els []observe.UIElement
+			err error
+		)
+		if captureFn != nil {
+			obs, els, err = captureFn(ctx)
+		} else if a.Core != nil {
+			obs, err = a.Core.CaptureCleanObservation(ctx)
+		} else {
+			return
+		}
+		if err != nil || ctx.Err() != nil || baseCtx.Err() != nil {
+			return
+		}
+		if a.specPrefillGen.Load() != myGen || (a.Core != nil && a.Core.IsPrivacyPaused()) {
+			return
+		}
+		if a.Epochs != nil && ep != 0 && a.Epochs.Current() != ep {
+			return
+		}
+		if obs.SelfPolluted || len(obs.SensitiveRects) > 0 ||
+			obs.ActiveWindow.SensitiveApp || obs.ActiveWindow.IsSecureInput ||
+			domain.IsOSLockscreenWindow(obs.ActiveWindow) {
+			a.specObsCache.Invalidate()
+			if a.specModelCache != nil {
+				a.specModelCache.Cancel()
+			}
+			a.specWinMu.Lock()
+			a.specLastWinID = ""
+			a.specWinMu.Unlock()
+			return
+		}
+		winID := strings.TrimSpace(obs.ActiveWindow.WindowID)
+		a.specWinMu.Lock()
+		prevWinID := a.specLastWinID
+		a.specLastWinID = winID
+		a.specWinMu.Unlock()
+		if prevWinID != "" && winID != "" && prevWinID != winID && a.specModelCache != nil {
+			a.specModelCache.Cancel()
+		}
+		if a.specPrefillGen.Load() != myGen || (a.Core != nil && a.Core.IsPrivacyPaused()) {
+			return
+		}
+		if !a.specObsCache.Store(obs, els, now) {
+			return
+		}
+		if a.specModelCache == nil || a.isExecModeActive() {
+			return
+		}
+		cfg := config.DefaultConfig()
+		if a.Core != nil {
+			cfg = a.Core.Config()
+		}
+		if !ShouldAllowModelPrefillForConfig(cfg) {
+			return
+		}
+		if prefillFn == nil {
+			if a.Core == nil || !hasReadOnlyQAScreenConsentForConfig(cfg, a.Core.secrets) {
+				return
+			}
+		}
+		if a.specPrefillGen.Load() != myGen || (a.Core != nil && a.Core.IsPrivacyPaused()) || baseCtx.Err() != nil {
+			return
+		}
+		mCtx, gen := a.specModelCache.Begin(baseCtx, partial, winID, obs.DisplayRevision, now)
+		callCtx, callCancel := context.WithTimeout(mCtx, 2500*time.Millisecond)
+		defer callCancel()
+		var (
+			ans  string
+			mErr error
+		)
+		if prefillFn != nil {
+			ans, mErr = prefillFn(callCtx, partial, obs, els)
+		} else {
+			ans, mErr = RunReadOnlyScreenVisionQA(
+				callCtx,
+				cfg,
+				a.Core.secrets,
+				obs.EncodedJPEG,
+				partial,
+				a.currentLangSnapshot(),
+				nil,
+			)
+		}
+		if mErr != nil || callCtx.Err() != nil || mCtx.Err() != nil || baseCtx.Err() != nil {
+			return
+		}
+		if a.specPrefillGen.Load() != myGen || (a.Core != nil && a.Core.IsPrivacyPaused()) {
+			return
+		}
+		a.specModelCache.Store(gen, ans, time.Now())
+	}()
+}
+
+func (a *DesktopApp) tryConsumeSpeculativeModelReply(ctx context.Context, final string, now time.Time) (string, bool) {
+	if a == nil || a.specModelCache == nil {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if a.Core != nil {
+		if a.Core.IsPrivacyPaused() {
+			a.specModelCache.Cancel()
+			return "", false
+		}
+		if !hasReadOnlyQAScreenConsentForConfig(a.Core.Config(), a.Core.secrets) {
+			a.specModelCache.Cancel()
+			return "", false
+		}
+	}
+	a.specWinMu.Lock()
+	winID := a.specLastWinID
+	a.specWinMu.Unlock()
+	var dispRev uint64
+	if a.Core != nil {
+		a.Core.opMu.Lock()
+		observer := a.Core.observer
+		prevWinID := strings.TrimSpace(a.Core.prevTargetWin.WindowID)
+		a.Core.opMu.Unlock()
+		if a.Core.overlays != nil {
+			dispRev, _ = a.Core.overlays.CurrentRevisions()
+		}
+		if observer != nil {
+			if obsRev := observer.DisplayRevision(); obsRev > dispRev {
+				dispRev = obsRev
+			}
+			if aw, ok := observer.(interface {
+				ActiveWindow(context.Context, int) (domain.WindowIdentity, error)
+			}); ok {
+				if win, err := aw.ActiveWindow(ctx, os.Getpid()); err == nil {
+					if win.SensitiveApp || win.IsSecureInput || domain.IsOSLockscreenWindow(win) {
+						a.specModelCache.Cancel()
+						return "", false
+					}
+					winID = strings.TrimSpace(win.WindowID)
+				}
+			}
+		} else if prevWinID != "" {
+			winID = prevWinID
+		}
+	}
+	if winID == "" {
+		return "", false
+	}
+	return a.specModelCache.ConsumeIfReusable(final, winID, dispRev, now)
+}
+
+func sameOptionalHotkey(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return a == b
+	}
+	return config.SameHostHotkey(a, b)
+}
+
+// rebindGlobalShortcutTripleRespectingIslandOnly mirrors rebindGlobalShortcutsRespectingIslandOnly
+// for all 3 global bindings (PTT, Emergency Stop, Circle-to-Ask), supporting disabled Circle-to-Ask ("").
+func rebindGlobalShortcutTripleRespectingIslandOnly(
+	reg shortcutRegistrar,
+	islandOnly bool,
+	pausedForRecord bool,
+	oldPTT, oldStop, oldCircle,
+	wantPTT, wantStop, wantCircle string,
+	pttFn, stopFn, circleFn func(),
+) (nextPTT, nextStop, nextCircle string, err error) {
+	if !islandOnly {
+		if pausedForRecord {
+			return oldPTT, oldStop, oldCircle, nil
+		}
+		return RebindGlobalShortcutTripleAtomically(reg, oldPTT, oldStop, oldCircle, wantPTT, wantStop, wantCircle, pttFn, stopFn, circleFn)
+	}
+	oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
+	if pausedForRecord {
+		return "", oldStop, oldCircle, nil
+	}
+	oldStop = strings.TrimSpace(oldStop)
+	oldCircle = strings.TrimSpace(oldCircle)
+	wantStop = strings.TrimSpace(wantStop)
+	wantCircle = strings.TrimSpace(wantCircle)
+	if wantStop == "" {
+		wantStop = config.DefaultEmergencyStopHotkey
+	}
+	if wantCircle != "" && config.SameHostHotkey(wantStop, wantCircle) {
+		return "", oldStop, oldCircle, errors.New("hotkeys: stop and circle-ask shortcuts must differ")
+	}
+
+	type slot struct {
+		oldAcc string
+		newAcc string
+		fn     func()
+		same   bool
+	}
+	slots := [2]slot{
+		{oldAcc: oldStop, newAcc: wantStop, fn: stopFn, same: sameOptionalHotkey(oldStop, wantStop)},
+		{oldAcc: oldCircle, newAcc: wantCircle, fn: circleFn, same: sameOptionalHotkey(oldCircle, wantCircle)},
+	}
+	crossSwap := false
+	for i := range slots {
+		if slots[i].same || slots[i].newAcc == "" {
+			continue
+		}
+		for j := range slots {
+			if i != j && slots[j].oldAcc != "" && config.SameHostHotkey(slots[i].newAcc, slots[j].oldAcc) {
+				crossSwap = true
+			}
+		}
+	}
+	if crossSwap {
+		var unreg []slot
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+				unreg = append(unreg, sl)
+			}
+		}
+		var regNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if rErr := reg.Register(sl.newAcc, sl.fn); rErr != nil {
+				for _, acc := range regNew {
+					reg.Unregister(acc)
+				}
+				for _, old := range unreg {
+					_ = reg.Register(old.oldAcc, old.fn)
+				}
+				return "", oldStop, oldCircle, rErr
+			}
+			regNew = append(regNew, sl.newAcc)
+		}
+	} else {
+		var regNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if rErr := reg.Register(sl.newAcc, sl.fn); rErr != nil {
+				for _, acc := range regNew {
+					reg.Unregister(acc)
+				}
+				return "", oldStop, oldCircle, rErr
+			}
+			regNew = append(regNew, sl.newAcc)
+		}
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+			}
+		}
+	}
+	finalStop := oldStop
+	if !slots[0].same {
+		finalStop = wantStop
+	}
+	finalCircle := oldCircle
+	if !slots[1].same {
+		finalCircle = wantCircle
+	}
+	return "", finalStop, finalCircle, nil
+}
+
+// saveConfigWithGlobalShortcutTriple coordinates transactional 3-hotkey rebinding with config
+// persistence while preserving non-blocking saves when hotkeys are unchanged or declined by Wayland.
+func saveConfigWithGlobalShortcutTriple(
+	prevCfg, cfg config.Config,
+	smokeExit bool,
+	readActive func() (string, string, string),
+	applyShortcuts func(wantPTT, wantStop, wantCircle string) error,
+	rollbackShortcuts func(prevPTT, prevStop, prevCircle string),
+	persistCfg func(config.Config) error,
+) error {
+	if smokeExit {
+		if persistCfg != nil {
+			return persistCfg(cfg)
+		}
+		return nil
+	}
+
+	wantPTT := cfg.UI.EffectiveTogglePTTHotkey()
+	wantStop := cfg.UI.EffectiveEmergencyStopHotkey()
+	wantCircle := cfg.UI.EffectiveCircleAskHotkey()
+	prevCfgPTT := prevCfg.UI.EffectiveTogglePTTHotkey()
+	prevCfgStop := prevCfg.UI.EffectiveEmergencyStopHotkey()
+	prevCfgCircle := prevCfg.UI.EffectiveCircleAskHotkey()
+	hotkeysChanged := !sameOptionalHotkey(prevCfgPTT, wantPTT) ||
+		!sameOptionalHotkey(prevCfgStop, wantStop) ||
+		!sameOptionalHotkey(prevCfgCircle, wantCircle)
+
+	var prevActivePTT, prevActiveStop, prevActiveCircle string
+	if readActive != nil {
+		prevActivePTT, prevActiveStop, prevActiveCircle = readActive()
+	}
+
+	if !hotkeysChanged {
+		if persistCfg != nil {
+			if err := persistCfg(cfg); err != nil {
+				return err
+			}
+		}
+		activeMatches := prevActivePTT != "" && prevActiveStop != "" &&
+			sameOptionalHotkey(prevActivePTT, wantPTT) &&
+			sameOptionalHotkey(prevActiveStop, wantStop) &&
+			sameOptionalHotkey(prevActiveCircle, wantCircle)
+		if !activeMatches && applyShortcuts != nil {
+			_ = applyShortcuts(wantPTT, wantStop, wantCircle)
+		}
+		return nil
+	}
+
+	rebound := false
+	if applyShortcuts != nil {
+		if err := applyShortcuts(wantPTT, wantStop, wantCircle); err != nil {
+			if !isNonFatalShortcutPlatformError(err) {
+				return err
+			}
+		} else {
+			rebound = true
+		}
+	}
+
+	if persistCfg != nil {
+		if err := persistCfg(cfg); err != nil {
+			if rebound && rollbackShortcuts != nil {
+				rollbackShortcuts(prevActivePTT, prevActiveStop, prevActiveCircle)
+			}
+			return err
+		}
+	}
+	return nil
 }

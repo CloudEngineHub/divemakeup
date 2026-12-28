@@ -13,6 +13,8 @@ const (
 	DefaultTogglePTTHotkey = "CmdOrCtrl+Shift+Space"
 	// DefaultEmergencyStopHotkey is the default global emergency stop accelerator.
 	DefaultEmergencyStopHotkey = "CmdOrCtrl+Alt+Shift+E"
+	// DefaultCircleAskHotkey is the default global Circle-to-Ask red-ink accelerator.
+	DefaultCircleAskHotkey = "CmdOrCtrl+Shift+C"
 	// MaxGentleMouseDeadZonePx caps opt-in mouse jitter filtering to a tiny safe dead-zone (Codex P0-1).
 	MaxGentleMouseDeadZonePx = 24
 )
@@ -222,6 +224,48 @@ func ValidateHotkeyPair(togglePTT, emergencyStop string) error {
 	}
 	if HotkeysCollide(ptt, stop) {
 		return ErrHotkeyCollision
+	}
+	return nil
+}
+
+// ValidateHotkeyTriple validates TogglePTTHotkey, EmergencyStopHotkey, and (unless disabled)
+// CircleAskHotkey against syntax, OS-reserved shortcuts, and all pairwise collisions.
+// Empty values normalize to their built-in defaults for legacy config compatibility;
+// if CircleAskHotkey is unset and its default collides with a customized PTT/Stop binding
+// from an older release, Circle-to-Ask is treated as auto-disabled to avoid corrupting upgrades.
+func ValidateHotkeyTriple(togglePTT, emergencyStop, circleAsk string, circleAskDisabled bool) error {
+	ptt := strings.TrimSpace(togglePTT)
+	stop := strings.TrimSpace(emergencyStop)
+	if ptt == "" {
+		ptt = DefaultTogglePTTHotkey
+	}
+	if stop == "" {
+		stop = DefaultEmergencyStopHotkey
+	}
+	if err := ValidateHotkeyPair(ptt, stop); err != nil {
+		return err
+	}
+	if circleAskDisabled {
+		return nil
+	}
+	ca := strings.TrimSpace(circleAsk)
+	if ca == "" {
+		if HotkeysCollide(ptt, DefaultCircleAskHotkey) || HotkeysCollide(stop, DefaultCircleAskHotkey) {
+			return nil
+		}
+		ca = DefaultCircleAskHotkey
+	}
+	if err := ValidateHotkey(ca); err != nil {
+		return err
+	}
+	if conflict, owner := DetectHotkeyConflict(ca); conflict {
+		return fmt.Errorf("%w: circle-to-ask hotkey conflicts with %s", ErrInvalidHotkeyFormat, owner)
+	}
+	if HotkeysCollide(ptt, ca) {
+		return fmt.Errorf("%w: circle-to-ask hotkey collides with toggle voice hotkey", ErrHotkeyCollision)
+	}
+	if HotkeysCollide(stop, ca) {
+		return fmt.Errorf("%w: circle-to-ask hotkey collides with emergency stop hotkey", ErrHotkeyCollision)
 	}
 	return nil
 }

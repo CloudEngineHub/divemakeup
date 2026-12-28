@@ -39,6 +39,7 @@ func TestWindowOptionsPlatformSafety(t *testing.T) {
 		{"QuickInputWindowOptions", QuickInputWindowOptions(NewQuickInputState(LangEN))},
 		{"IslandSheetWindowOptions", IslandSheetWindowOptions(NewQuickInputState(LangEN))},
 		{"OverlayWindowOptions", OverlayWindowOptions("d1", mygo.Rectangle{X: 0, Y: 0, Width: 1280, Height: 720}, NewOverlayStore(1, false))},
+		{"CircleAskWindowOptions", CircleAskWindowOptions(NewCircleAskState(langSig), "d1", mygo.Rectangle{X: 0, Y: 0, Width: 1280, Height: 720})},
 	}
 
 	for _, tc := range cases {

@@ -516,6 +516,9 @@ type UIConfig struct {
 	PendingTCCRestart             bool             `json:"pending_tcc_restart"`
 	TogglePTTHotkey               string           `json:"toggle_ptt_hotkey,omitempty"`
 	EmergencyStopHotkey           string           `json:"emergency_stop_hotkey,omitempty"`
+	CircleAskHotkey               string           `json:"circle_ask_hotkey,omitempty"`
+	CircleAskHotkeyDisabled       bool             `json:"circle_ask_hotkey_disabled,omitempty"`
+	SpeculativeModelPrefill       bool             `json:"speculative_model_prefill,omitempty"`
 	MouseTakeoverMode             string           `json:"mouse_takeover_mode,omitempty"`
 	GentleMouseDeadZonePx         int              `json:"gentle_mouse_dead_zone_px,omitempty"`
 	LiveBarDock                   LiveBarDock      `json:"live_bar_dock,omitempty"`
@@ -630,6 +633,23 @@ func (u UIConfig) EffectiveEmergencyStopHotkey() string {
 		return s
 	}
 	return DefaultEmergencyStopHotkey
+}
+
+// EffectiveCircleAskHotkey returns the configured circle-to-ask hotkey, "" when disabled
+// (or when an unset legacy default collides with a customized PTT/Emergency Stop hotkey),
+// or DefaultCircleAskHotkey.
+func (u UIConfig) EffectiveCircleAskHotkey() string {
+	if u.CircleAskHotkeyDisabled {
+		return ""
+	}
+	if s := strings.TrimSpace(u.CircleAskHotkey); s != "" {
+		return s
+	}
+	if HotkeysCollide(u.EffectiveTogglePTTHotkey(), DefaultCircleAskHotkey) ||
+		HotkeysCollide(u.EffectiveEmergencyStopHotkey(), DefaultCircleAskHotkey) {
+		return ""
+	}
+	return DefaultCircleAskHotkey
 }
 
 // ProviderConfig selects the cloud, custom, or local sandbox simulator backend without ever storing raw API keys.
@@ -1289,8 +1309,8 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("%w: unsupported action_feedback_motion %q", ErrInvalidConfig, c.UI.ActionFeedbackMotion)
 	}
-	if err := ValidateHotkeyPair(c.UI.TogglePTTHotkey, c.UI.EmergencyStopHotkey); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	if err := ValidateHotkeyTriple(c.UI.TogglePTTHotkey, c.UI.EmergencyStopHotkey, c.UI.CircleAskHotkey, c.UI.CircleAskHotkeyDisabled); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	if c.UI.GentleMouseDeadZonePx < 0 || c.UI.GentleMouseDeadZonePx > MaxGentleMouseDeadZonePx {
 		return fmt.Errorf("%w: gentle_mouse_dead_zone_px must be in [0, %d]", ErrInvalidConfig, MaxGentleMouseDeadZonePx)

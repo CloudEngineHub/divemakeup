@@ -155,10 +155,13 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 		}
 
 		// Walk up nearest named intermediate ancestor via read-only GetParent (capped at 8 hops)
-		// to populate container ParentTitle AND propagate intermediate sensitive containers (Pi Shard 2 P2-2).
-		resolveNearestParent := func(child uintptr) (pTitle string, ancSensitive bool) {
+		// to populate container ParentTitle, propagate intermediate sensitive containers (Pi Shard 2 P2-2),
+		// and detect embedded web-content render hosts. (Windows currently uses read-only Win32
+		// EnumChildWindows/GetClassNameW rather than COM UIA since ole32/oleaut32/UIAutomationCore
+		// are not allowlisted in scripts/check_readonly_ast.go.)
+		resolveNearestParent := func(child uintptr) (pTitle string, ancSensitive bool, ancInWeb bool) {
 			if rootSensitive {
-				return "", true
+				return "", true, false
 			}
 			cur := child
 			for hop := 0; hop < 8; hop++ {
@@ -172,11 +175,14 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 				if pClsLen > 0 {
 					pCls = windows.UTF16ToString(pClsBuf[:pClsLen])
 				}
+				if isWebContentWindowsUIANode(0, pCls) {
+					ancInWeb = true
+				}
 				var pTitleBuf [128]uint16
 				_, _, _ = procGetWindowTextW.Call(p, uintptr(unsafe.Pointer(&pTitleBuf[0])), uintptr(len(pTitleBuf)))
 				rawP := strings.TrimSpace(windows.UTF16ToString(pTitleBuf[:]))
 				if IsSensitiveAXContext(pCls, rawP) {
-					return "", true
+					return "", true, false
 				}
 				if pTitle == "" && rawP != "" {
 					pTitle = SanitizeAXLabel(rawP)
@@ -189,7 +195,7 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 			if pTitle == "" {
 				pTitle = parentTitle
 			}
-			return pTitle, false
+			return pTitle, false, ancInWeb
 		}
 
 		// Populate non-sensitive FocusedElement metadata only when the desktop is not secure
@@ -210,7 +216,8 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 					fStyle, _, _ := procGetWindowLongWPhase2.Call(focusedHWND, winGWLStyle)
 					fLowerCls := strings.ToLower(fCls)
 					fIsEdit := strings.Contains(fLowerCls, "edit") || strings.Contains(fLowerCls, "richedit")
-					fAncParent, fAncSensitive := resolveNearestParent(focusedHWND)
+					fAncParent, fAncSensitive, fAncInWeb := resolveNearestParent(focusedHWND)
+					fInWeb := fAncInWeb || isWebContentWindowsUIANode(0, fCls)
 					if !fAncSensitive && !isWindowsPasswordClass(fCls, fStyle) {
 						fName := ""
 						fSensitive := false
@@ -237,9 +244,10 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 									Width:  float64(fRC.Right - fRC.Left),
 									Height: float64(fRC.Bottom - fRC.Top),
 								},
-								Enabled:   fEn != 0,
-								Focused:   true,
-								Sensitive: false,
+								Enabled:      fEn != 0,
+								Focused:      true,
+								Sensitive:    false,
+								InWebContent: fInWeb,
 							}
 						}
 					}
@@ -272,7 +280,8 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 			style, _, _ := procGetWindowLongWPhase2.Call(child, winGWLStyle)
 			lowerCls := strings.ToLower(cls)
 			isEdit := strings.Contains(lowerCls, "edit") || strings.Contains(lowerCls, "richedit")
-			ancParent, ancSensitive := resolveNearestParent(child)
+			ancParent, ancSensitive, ancInWeb := resolveNearestParent(child)
+			inWeb := ancInWeb || isWebContentWindowsUIANode(0, cls)
 			sensitive := rootSensitive || ancSensitive || isWindowsPasswordClass(cls, style)
 
 			name := ""
@@ -301,9 +310,10 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 					Width:  float64(rc.Right - rc.Left),
 					Height: float64(rc.Bottom - rc.Top),
 				},
-				Enabled:   en != 0 && !sensitive,
-				Focused:   focusedHWND != 0 && child == focusedHWND,
-				Sensitive: sensitive,
+				Enabled:      en != 0 && !sensitive,
+				Focused:      focusedHWND != 0 && child == focusedHWND,
+				Sensitive:    sensitive,
+				InWebContent: inWeb,
 			})
 			return true
 		})

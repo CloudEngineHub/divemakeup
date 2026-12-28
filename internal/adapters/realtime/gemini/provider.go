@@ -2755,6 +2755,7 @@ func (p *Provider) handleServerContent(inst *connInstance, sc *serverContentPayl
 				TurnID:     tid,
 				ResponseID: fmt.Sprintf("gem-g%d-t%d", inst.gen, tSeq),
 				Text:       userTxt,
+				Partial:    true,
 			})
 		}
 		return
@@ -2824,6 +2825,7 @@ func (p *Provider) handleServerContent(inst *connInstance, sc *serverContentPayl
 			TurnID:     tid,
 			ResponseID: respID,
 			Text:       sc.InputTranscription.Text,
+			Partial:    true,
 		})
 	}
 

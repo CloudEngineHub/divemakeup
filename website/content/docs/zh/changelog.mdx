@@ -1,10 +1,24 @@
 ---
 title: 版本更新日志
-description: Dive Makeup 重要里程碑变更汇总，覆盖 v0.5.0 架构与本地引擎至 v0.10.1 跨平台修复与 TrustedRouter。
+description: Dive Makeup 重要里程碑变更汇总，覆盖 v0.5.0 架构与本地引擎至 v0.10.2 红笔圈选提问、并行只读问答与系统设置安全白名单。
 icon: git
 ---
 
 全部正式发布包与 `SHA256SUMS.txt` 校验文件仅通过 [GitHub Releases](https://github.com/web-casa/divemakeup/releases) 发布。
+
+## `v0.10.2`（`2026-12-28`）
+
+聚焦交互响应、语音精准度与视觉定位准确率的升级版本，在保持静态 Prefix KV-Cache 与 `SafetyBroker` 硬底线不变的前提下，合入五项核心改进。
+
+- **屏幕红笔圈选提问（Circle-to-Ask，`CmdOrCtrl+Shift+C`）**：支持通过悬浮岛 / QuickInput `⭕` 按钮或可配置全局快捷键（设置中心可改键或停用）触发。先抓干净隐私过滤帧再弹出瞬态透明 `#EF4444` 红笔画布（带白色外轮廓光晕，`Esc` / 右键取消），松手即隐藏画布并挂载可移除的 `[⭕ 已圈选区域 ×]` 胶囊；红圈笔迹仅在内存中合成为发往 VLM 首轮的副本（附带 `[USER_RED_INK_ROI]`），绝不污染干净回溯帧或落盘，同时支持 M1 只读问答与受控执行（`uiclient` → `ipc` → `dive-launcher` → `dive-runtime` 校验透传）。
+- **执行期并行只读 QA 车道与分层投机预热**：后台执行任务持有写租约期间，纯只读屏幕询问自动分流至无锁 `ParallelQAController` 并发作答（不触发 `errExecTaskBusy`、不打断执行任务；动作指令依旧 fail-closed 返回 `errExecTaskBusy`）。流式半句为所有提供商默认开启零计费 Tier-1 截图与 AX 快照预热（`TTL = 2.5s`）；Tier-2 模型级半句预请求（`TTL = 3.5s`，前缀重合度 `≥ 80%` 且无改口词时复用）仅对本地 loopback/mock 默认开启，云端按量 API 默认关闭（可在设置中手动开启 `speculative_model_prefill`）。
+- **句首祈使态语音停止语法（`stop_intent` 防误触）**：流式半句期间延迟判定易混淆裸词（`"停"`、`"取消"`、`"暂停"`、`"stop"`、`"cancel"`），避免 `"取消订阅"` / `"搜索停止响应"` 半句误杀；明确紧急祈使短语（`"停一下"`、`"别点了"`、`"stop now"`、`"stop clicking"`）半句仍 `<15ms` 立即急停。句末 EOS 支持剥离句首称呼（`"小潜，别点了"`、`"Dive, stop"`）并严格排除任务宾语语境。
+- **预测坐标唯一同名局部 AX 吸附与 `[web]` 网页内容过滤**：在 macOS `AXWebArea`、Win32 浏览器渲染宿主 HWND 类名检测（`Chrome_RenderWidgetHostHWND` / `MozillaCompositorWindowClass` / `WebView2`）与规划器 AX 表格中传递 `InWebContent`（`[web]` 标记），使网页内搜索/输入优先对齐网页内容区控件而非浏览器地址栏 Omnibox。当 `element_id == 0` 且 `80px`（按 HiDPI 帧比例缩放）范围内存在**唯一**可用非敏感同名控件时吸附至其中心，重名、敏感覆盖层或跨按钮跳跃一律拒绝（`ax_only` 保持严格 fail-closed）。
+- **封闭系统设置白名单与零污染动态应用微锦囊**：保持 `open_url` 严格仅允许 `http`/`https`，新增编译期封闭 `settings.<topic>` 话题白名单（支持 `@open_settings <topic>` 与中英文别名），直达 macOS、Windows（`ms-settings:*`）与 Linux 设置面板。安全边界页面（`firewall`、`proxy`、`vpn`、`privacy`、`security`、`accounts`、`update`）在 `严格` / `标准` / `AI 自动` 模式下强制标为 **`L3` 硬底线**，必须经 `cmd/dive-approval` 物理点击批准（`全自动` 无人值守 VM 模式对合法白名单话题保持免弹窗）。按前台窗口动态注入的 `[APP_HINT:BROWSER|FILE_MANAGER|EDITOR_IDE|VISUAL_ONLY|SYSTEM_SETTINGS]` 仅写入单轮易变提示，静态 System Prompt 零改动。
+
+[前往 GitHub Releases 查看 →](https://github.com/web-casa/divemakeup/releases/tag/v0.10.2)
+
+---
 
 ## `v0.10.1`（`2026-12-28`）
 

@@ -35,7 +35,7 @@ import (
 )
 
 // Version is stamped at release build time via -ldflags "-X github.com/web-casa/divemakeup/internal/launcher.Version=...".
-var Version = "0.10.1"
+var Version = "0.10.2"
 
 const (
 	defaultControlHeartbeat = 5 * time.Second
@@ -2867,6 +2867,7 @@ type execTaskLaunchParams struct {
 	hasPointer           bool
 	pointerX             float64
 	pointerY             float64
+	redInk               *domain.RedInkAnnotation
 }
 
 func normalizeExecTaskParams(shareMode string, displayIDs []string, maxSteps int) (string, []string, int, error) {
@@ -3104,6 +3105,14 @@ func (o *Orchestrator) handleRunExecTask(vp ipc.VerifiedPrincipal, req ipc.UserI
 		pointerX = req.PointerX
 		pointerY = req.PointerY
 	}
+	var redInk *domain.RedInkAnnotation
+	if req.RedInk != nil {
+		if err := req.RedInk.Validate(); err != nil {
+			return ipc.UserIntentResponse{}, fmt.Errorf("launcher: invalid red_ink annotation: %s", sanitizeLauncherText(err.Error(), 160))
+		}
+		cp := req.RedInk.Clone()
+		redInk = &cp
+	}
 
 	suffix, err := randHex12()
 	if err != nil {
@@ -3161,6 +3170,7 @@ func (o *Orchestrator) handleRunExecTask(vp ipc.VerifiedPrincipal, req ipc.UserI
 		hasPointer: hasPointer,
 		pointerX:   pointerX,
 		pointerY:   pointerY,
+		redInk:     redInk,
 	})
 
 	return ipc.UserIntentResponse{
@@ -3661,32 +3671,32 @@ func (o *Orchestrator) runExecTaskAsync(
 		rawBoot, err = json.Marshal(bootPayload)
 		bootPayload.Prompt = ""
 		bootPayload.FollowupPrompt = ""
-	} else if params.hasPointer {
-		bootPayload := struct {
-			TicketPath string  `json:"ticket_path"`
-			Prompt     string  `json:"prompt"`
-			HasPointer bool    `json:"has_pointer"`
-			PointerX   float64 `json:"pointer_x"`
-			PointerY   float64 `json:"pointer_y"`
-		}{
-			TicketPath: prov.TicketPath,
-			Prompt:     params.prompt,
-			HasPointer: true,
-			PointerX:   params.pointerX,
-			PointerY:   params.pointerY,
-		}
-		rawBoot, err = json.Marshal(bootPayload)
-		bootPayload.Prompt = ""
 	} else {
 		bootPayload := struct {
-			TicketPath string `json:"ticket_path"`
-			Prompt     string `json:"prompt"`
+			TicketPath string                   `json:"ticket_path"`
+			Prompt     string                   `json:"prompt"`
+			HasPointer bool                     `json:"has_pointer,omitempty"`
+			PointerX   *float64                 `json:"pointer_x,omitempty"`
+			PointerY   *float64                 `json:"pointer_y,omitempty"`
+			RedInk     *domain.RedInkAnnotation `json:"red_ink,omitempty"`
 		}{
 			TicketPath: prov.TicketPath,
 			Prompt:     params.prompt,
 		}
+		if params.hasPointer {
+			px := params.pointerX
+			py := params.pointerY
+			bootPayload.HasPointer = true
+			bootPayload.PointerX = &px
+			bootPayload.PointerY = &py
+		}
+		if params.redInk != nil {
+			cp := params.redInk.Clone()
+			bootPayload.RedInk = &cp
+		}
 		rawBoot, err = json.Marshal(bootPayload)
 		bootPayload.Prompt = ""
+		bootPayload.RedInk = nil
 	}
 	if err != nil {
 		_ = stdinPipe.Close()

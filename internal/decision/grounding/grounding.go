@@ -33,15 +33,16 @@ var (
 // Element is a pure-Go read-only UI control descriptor projected into desktop or frame coordinates.
 // Keeping this decoupled from internal/platform/observe preserves Pure-Go Core Gate 2c.
 type Element struct {
-	ID          string      `json:"id"`
-	Role        string      `json:"role"`
-	Name        string      `json:"name"`
-	ParentTitle string      `json:"parent_title,omitempty"`
-	Bounds      domain.Rect `json:"bounds"`
-	Enabled     bool        `json:"enabled"`
-	Focused     bool        `json:"focused"`
-	Sensitive   bool        `json:"sensitive"`
-	Checked     *bool       `json:"checked,omitempty"`
+	ID           string      `json:"id"`
+	Role         string      `json:"role"`
+	Name         string      `json:"name"`
+	ParentTitle  string      `json:"parent_title,omitempty"`
+	Bounds       domain.Rect `json:"bounds"`
+	Enabled      bool        `json:"enabled"`
+	Focused      bool        `json:"focused"`
+	Sensitive    bool        `json:"sensitive"`
+	InWebContent bool        `json:"in_web_content,omitempty"`
+	Checked      *bool       `json:"checked,omitempty"`
 }
 
 // Center returns the midpoint of the element bounds.
@@ -152,6 +153,7 @@ type ResolveRequest struct {
 	Mode              string
 	Target            string
 	SpatialHint       SpatialHint
+	PreferWebContent  bool
 	RawPoint          *domain.Point
 	Elements          []Element
 	SnapshotTruncated bool
@@ -451,8 +453,10 @@ func ResolveTarget(ctx context.Context, vlm VLMResolver, req ResolveRequest) (Re
 		}
 
 		matches, usedParentQual = matchByNameOrParent(target)
+		var cleanTarget string
+		var extractedHint SpatialHint
 		if len(matches) == 0 {
-			cleanTarget, extractedHint := ExtractSpatialHint(target)
+			cleanTarget, extractedHint = ExtractSpatialHint(target)
 			if extractedHint != SpatialNone && cleanTarget != "" && !strings.EqualFold(cleanTarget, target) {
 				matches, usedParentQual = matchByNameOrParent(cleanTarget)
 				if hint == SpatialNone {
@@ -460,12 +464,43 @@ func ResolveTarget(ctx context.Context, vlm VLMResolver, req ResolveRequest) (Re
 				}
 			}
 		}
+		if len(matches) == 0 && mode == ModeAXThenVLM {
+			tryLabelCandidates := func(raw string) bool {
+				for _, cand := range ExtractSnapLabelCandidates(raw) {
+					if strings.EqualFold(cand, raw) {
+						continue
+					}
+					if found, usedParent := matchByNameOrParent(cand); len(found) > 0 {
+						matches = found
+						usedParentQual = usedParent
+						return true
+					}
+				}
+				return false
+			}
+			if !tryLabelCandidates(target) && extractedHint != SpatialNone && cleanTarget != "" && !strings.EqualFold(cleanTarget, target) {
+				tryLabelCandidates(cleanTarget)
+			}
+		}
 		if len(matches) >= 2 && hint != SpatialNone {
 			if mode == ModeAXOnly && req.SnapshotTruncated && !usedParentQual {
 				return ResolveResult{}, ErrAXTargetAmbiguous
 			}
 			if chosen, ok := SelectElementBySpatialHint(matches, hint); ok {
-				return resolveAXMatch(mode, chosen, "ax_spatial", elements, req)
+				return resolveAXMatch(mode, chosen, "ax_spatial", elements, req, false)
+			}
+		}
+		narrowedByWebPref := false
+		if mode == ModeAXThenVLM && req.PreferWebContent && len(matches) >= 2 {
+			var webMatches []Element
+			for _, m := range matches {
+				if m.InWebContent {
+					webMatches = append(webMatches, m)
+				}
+			}
+			if len(webMatches) == 1 {
+				matches = webMatches
+				narrowedByWebPref = true
 			}
 		}
 		if len(matches) == 1 {
@@ -474,7 +509,7 @@ func ResolveTarget(ctx context.Context, vlm VLMResolver, req ResolveRequest) (Re
 			if mode == ModeAXOnly && req.SnapshotTruncated && !usedParentQual {
 				return ResolveResult{}, ErrAXTargetAmbiguous
 			}
-			return resolveAXMatch(mode, matches[0], "ax_exact", elements, req)
+			return resolveAXMatch(mode, matches[0], "ax_exact", elements, req, narrowedByWebPref)
 		}
 		if mode == ModeAXOnly {
 			if len(matches) > 1 {
@@ -525,10 +560,25 @@ func ResolveTarget(ctx context.Context, vlm VLMResolver, req ResolveRequest) (Re
 	return ResolveResult{}, ErrNoGroundingSource
 }
 
-func resolveAXMatch(mode string, m Element, source string, elements []Element, req ResolveRequest) (ResolveResult, error) {
+func resolveAXMatch(mode string, m Element, source string, elements []Element, req ResolveRequest, narrowedByWebPref bool) (ResolveResult, error) {
 	pt := m.Center()
 	if _, err := HitTest(pt, elements); err != nil {
 		return ResolveResult{}, err
+	}
+	if narrowedByWebPref && req.RawPoint != nil && isFinitePoint(*req.RawPoint) && (req.RawPoint.X != 0 || req.RawPoint.Y != 0) &&
+		distToRect(*req.RawPoint, m.Bounds) > DefaultLocalAXSnapRadiusPx {
+		hit, hitErr := HitTest(*req.RawPoint, elements)
+		if hitErr != nil {
+			return ResolveResult{}, hitErr
+		}
+		return ResolveResult{
+			Point:             *req.RawPoint,
+			Source:            "raw",
+			MatchedElement:    hit,
+			Confidence:        0.5,
+			UploadedImage:     false,
+			SnapshotTruncated: req.SnapshotTruncated,
+		}, nil
 	}
 	// Original-Point Coverage Guard (P1-6): in ax_then_vlm mode, never jump across the screen
 	// from a valid control under RawPoint to a different AX element with the same target label.

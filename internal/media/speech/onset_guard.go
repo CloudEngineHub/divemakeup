@@ -195,6 +195,7 @@ func (g *OnsetGuard) ActiveDeadline() (time.Time, bool) {
 type VoiceUtteranceAnalysis struct {
 	Raw                string
 	IsStandaloneStop   bool
+	DeferStopUntilEOS  bool
 	IsShortBackchannel bool
 	HasRevisionCue     bool
 	RevisedInstruction string
@@ -232,11 +233,68 @@ var (
 	}
 
 	zhStandaloneStops = map[string]struct{}{
-		"停": {}, "停止": {}, "停下": {}, "别动": {}, "暂停": {}, "取消": {},
+		"停": {}, "停止": {}, "停下": {}, "停吧": {}, "先停": {},
+		"别动": {}, "別動": {}, "别点": {}, "別點": {},
+		"暂停": {}, "暫停": {}, "等等": {}, "等一下": {},
+		"算了": {}, "取消": {}, "中止": {},
+	}
+
+	zhUrgentStops = map[string]struct{}{
+		"停一下": {}, "先停一下": {}, "暂停一下": {}, "暫停一下": {},
+		"快停": {}, "快停下": {}, "马上停": {}, "立刻停": {}, "立刻停止": {},
+		"停止操作": {}, "别点了": {}, "別點了": {}, "别动了": {}, "別動了": {},
+		"算了停": {}, "不要点了": {}, "不要點了": {},
 	}
 
 	enStandaloneStops = map[string]struct{}{
-		"stop": {}, "halt": {}, "cancel": {}, "abort": {},
+		"stop": {}, "halt": {}, "cancel": {}, "abort": {}, "pause": {}, "wait": {}, "freeze": {},
+	}
+
+	bareMultiLocaleStops = map[string]struct{}{
+		// English multi-word bare stop
+		"hold on": {},
+		// French
+		"arrête": {}, "arrete": {}, "arrêtez": {}, "arretez": {},
+		"attends": {}, "attendez": {}, "annule": {}, "annuler": {},
+		// German
+		"stopp": {}, "halt": {}, "warte": {}, "warten": {},
+		"abbrechen": {}, "abbruch": {},
+		// Spanish
+		"detente": {}, "detén": {}, "para": {}, "espera": {},
+		"pausa": {}, "cancelar": {}, "cancela": {}, "alto": {},
+		// Japanese
+		"止まって": {}, "とまって": {}, "ストップ": {}, "待って": {},
+		"まって": {}, "一時停止": {}, "キャンセル": {}, "やめて": {},
+		// Korean
+		"멈춰": {}, "멈춰요": {}, "잠깐": {}, "잠깐만": {},
+		"정지": {}, "일시정지": {}, "취소": {}, "그만": {},
+	}
+
+	urgentMultiWordStops = map[string]struct{}{
+		"stop now": {}, "stop right now": {}, "stop clicking": {},
+		"stop immediately": {}, "please stop now": {}, "stop it": {},
+		"stop that": {}, "wait a second": {}, "never mind stop": {},
+	}
+
+	// Longest-first order so multi-word/longer vocatives match before prefixes.
+	stopMultiWordASCIIVocatives = []string{
+		"hey divemakeup", "hey dive", "okay dive", "ok dive", "dive makeup",
+	}
+
+	stopSingleASCIIVocatives = []string{
+		"divemakeup", "dive", "please",
+	}
+
+	stopCJKVocatives = []string{
+		"小潜", "那个", "哎", "喂", "诶", "请",
+	}
+
+	zhOrderedStopTokens = []string{
+		"立刻停止", "暂停一下", "暫停一下", "先停一下", "停止操作", "不要点了", "不要點了",
+		"停一下", "快停下", "马上停", "立刻停", "别点了", "別點了", "别动了", "別動了",
+		"算了停", "等一下",
+		"停止", "停下", "停吧", "先停", "快停", "别动", "別動", "别点", "別點",
+		"暂停", "暫停", "等等", "算了", "取消", "中止", "停",
 	}
 
 	standaloneStopModifiers = map[string]struct{}{
@@ -255,10 +313,19 @@ var (
 	}
 )
 
-// AnalyzeVoiceUtterance inspects raw transcript text non-destructively using an internal
-// normalized boundary view (masking URLs, file paths, and code identifiers during cue scanning).
-// Raw is always returned verbatim.
+// AnalyzeVoiceUtterance inspects a finalized (EOS) raw transcript text non-destructively
+// using an internal normalized boundary view (masking URLs, file paths, and code identifiers
+// during cue scanning). Raw is always returned verbatim.
 func AnalyzeVoiceUtterance(raw string) VoiceUtteranceAnalysis {
+	return AnalyzeVoiceUtteranceStreaming(raw, false)
+}
+
+// AnalyzeVoiceUtteranceStreaming inspects raw transcript text non-destructively in either
+// streaming-partial mode (isPartial=true) or end-of-speech mode (isPartial=false).
+// In streaming-partial mode, prefix-ambiguous bare stop words set DeferStopUntilEOS=true
+// instead of IsStandaloneStop=true so task-object continuations (e.g. "取消订阅", "stop button")
+// do not false-abort before EOS. Raw is always returned verbatim.
+func AnalyzeVoiceUtteranceStreaming(raw string, isPartial bool) VoiceUtteranceAnalysis {
 	out := VoiceUtteranceAnalysis{Raw: raw}
 	if strings.TrimSpace(raw) == "" {
 		return out
@@ -275,8 +342,13 @@ func AnalyzeVoiceUtterance(raw string) VoiceUtteranceAnalysis {
 		out.RevisedInstruction = revised
 	}
 
-	if isStandaloneStopView(masked) {
+	stopNow, deferStop := classifyStandaloneStopView(masked, isPartial)
+	if stopNow {
 		out.IsStandaloneStop = true
+		return out
+	}
+	if deferStop {
+		out.DeferStopUntilEOS = true
 		return out
 	}
 
@@ -284,6 +356,13 @@ func AnalyzeVoiceUtterance(raw string) VoiceUtteranceAnalysis {
 		out.IsShortBackchannel = true
 	}
 	return out
+}
+
+// IsEmergencyStopUtterance classifies whether raw should immediately abort execution (stopNow)
+// or wait for end-of-speech disambiguation (deferUntilEOS).
+func IsEmergencyStopUtterance(raw string, isPartial bool) (stopNow bool, deferUntilEOS bool) {
+	a := AnalyzeVoiceUtteranceStreaming(raw, isPartial)
+	return a.IsStandaloneStop, a.DeferStopUntilEOS
 }
 
 // ContainsRevisionCue reports whether partial transcript text ends with or signals a bilingual
@@ -468,14 +547,20 @@ func isCJKRune(r rune) bool {
 		unicode.Is(unicode.Hangul, r)
 }
 
-func isStandaloneStopView(masked string) bool {
-	cleaned := strings.TrimFunc(masked, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
-	})
+func classifyStandaloneStopView(masked string, isPartial bool) (stopNow bool, deferUntilEOS bool) {
+	cleaned := trimStopOuter(masked)
 	if cleaned == "" {
-		return false
+		return false, false
 	}
-	// Split on clause punctuation (comma/semicolon/slash/etc.) to permit pure compound stops like "停，别动".
+	// Strip optional clause-initial vocatives/interjections BEFORE splitting on clause punctuation
+	// so utterances like "hey dive, stop now" or "小潜，别点了" remain intact.
+	cleaned = stripLeadingStopVocatives(cleaned)
+	cleaned = trimStopOuter(cleaned)
+	if cleaned == "" {
+		return false, false
+	}
+
+	// Split on clause punctuation (comma/semicolon/etc.) to permit pure compound stops like "停，别动".
 	clauses := strings.FieldsFunc(cleaned, func(r rune) bool {
 		switch r {
 		case ',', '，', '。', '.', '!', '！', '?', '？', ';', '；', '、', ':':
@@ -485,74 +570,176 @@ func isStandaloneStopView(masked string) bool {
 		}
 	})
 	if len(clauses) == 0 {
-		return false
+		return false, false
 	}
 	sawStop := false
+	sawUrgent := false
 	for _, cl := range clauses {
 		seg := strings.TrimSpace(cl)
 		if seg == "" {
 			continue
 		}
-		lower := strings.ToLower(seg)
-		if _, ok := zhStandaloneStops[seg]; ok {
-			sawStop = true
-			continue
+		segStop, segUrgent := classifyStopClause(seg)
+		if !segStop {
+			return false, false
 		}
-		// Allow simple concatenated Chinese stop repetitions such as "停停" or "停下别动".
-		if isPureZHStopSequence(seg) {
-			sawStop = true
-			continue
-		}
-		words := strings.Fields(lower)
-		if len(words) == 0 {
-			continue
-		}
-		segHasStop := false
-		for _, w := range words {
-			w = strings.TrimFunc(w, func(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) })
-			if w == "" {
-				continue
-			}
-			if _, ok := enStandaloneStops[w]; ok {
-				segHasStop = true
-				sawStop = true
-				continue
-			}
-			if _, ok := standaloneStopModifiers[w]; ok {
-				continue
-			}
-			return false
-		}
-		if !segHasStop {
-			return false
+		sawStop = true
+		if segUrgent {
+			sawUrgent = true
 		}
 	}
-	return sawStop
+	if !sawStop {
+		return false, false
+	}
+	if isPartial && !sawUrgent {
+		return false, true
+	}
+	return true, false
 }
 
-func isPureZHStopSequence(s string) bool {
-	if s == "" {
+func trimStopOuter(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+	})
+}
+
+func stripLeadingStopVocatives(s string) string {
+	rem := s
+	for i := 0; i < 2; i++ {
+		next, ok := stripOneStopVocative(rem)
+		if !ok {
+			break
+		}
+		rem = strings.TrimLeftFunc(next, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+		})
+	}
+	return rem
+}
+
+func stripOneStopVocative(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	// Multi-word ASCII vocatives require a whitespace or punctuation boundary.
+	for _, p := range stopMultiWordASCIIVocatives {
+		if strings.HasPrefix(lower, p) && hasASCIIVocativeBoundary(s, len(p)) {
+			return s[len(p):], true
+		}
+	}
+	// Single-word ASCII vocatives require a whitespace or punctuation boundary.
+	for _, p := range stopSingleASCIIVocatives {
+		if strings.HasPrefix(lower, p) && hasASCIIVocativeBoundary(s, len(p)) {
+			return s[len(p):], true
+		}
+	}
+	// CJK vocatives allow optional whitespace/punctuation (e.g. "小潜停一下", "哎等等").
+	for _, p := range stopCJKVocatives {
+		if strings.HasPrefix(s, p) {
+			return s[len(p):], true
+		}
+	}
+	return s, false
+}
+
+func hasASCIIVocativeBoundary(s string, idx int) bool {
+	if idx >= len(s) {
 		return false
 	}
-	// Greedy match only exact zhStandaloneStops tokens (longest first: 2-rune before 1-rune).
-	ordered := []string{"停止", "停下", "别动", "暂停", "取消", "停"}
+	r, _ := utf8.DecodeRuneInString(s[idx:])
+	return unicode.IsSpace(r) || unicode.IsPunct(r)
+}
+
+func classifyStopClause(seg string) (isStop bool, isUrgent bool) {
+	norm := strings.ToLower(strings.Join(strings.Fields(seg), " "))
+	if norm == "" {
+		return false, false
+	}
+	if _, ok := urgentMultiWordStops[norm]; ok {
+		return true, true
+	}
+	if _, ok := zhUrgentStops[seg]; ok {
+		return true, true
+	}
+	if _, ok := zhStandaloneStops[seg]; ok {
+		return true, false
+	}
+	if _, ok := bareMultiLocaleStops[norm]; ok {
+		return true, false
+	}
+	// Allow simple concatenated Chinese stop repetitions such as "停停", "停下别动", or "停一下别点了".
+	if matched, urgent := matchPureZHStopSequence(seg); matched {
+		return true, urgent
+	}
+
+	words := strings.Fields(norm)
+	if len(words) == 0 {
+		return false, false
+	}
+	// Trim trailing "please" and re-check multi-word phrases (e.g. "stop now please").
+	trimmedPlease := words
+	for len(trimmedPlease) > 0 && strings.TrimFunc(trimmedPlease[len(trimmedPlease)-1], func(r rune) bool {
+		return unicode.IsPunct(r) || unicode.IsSymbol(r)
+	}) == "please" {
+		trimmedPlease = trimmedPlease[:len(trimmedPlease)-1]
+	}
+	if len(trimmedPlease) > 0 && len(trimmedPlease) < len(words) {
+		rejoined := strings.Join(trimmedPlease, " ")
+		if _, ok := urgentMultiWordStops[rejoined]; ok {
+			return true, true
+		}
+		if _, ok := bareMultiLocaleStops[rejoined]; ok {
+			return true, false
+		}
+	}
+
+	segHasStop := false
+	segHasNow := false
+	for _, w := range words {
+		w = strings.TrimFunc(w, func(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) })
+		if w == "" {
+			continue
+		}
+		if _, ok := enStandaloneStops[w]; ok {
+			segHasStop = true
+			continue
+		}
+		if _, ok := standaloneStopModifiers[w]; ok {
+			if w == "now" {
+				segHasNow = true
+			}
+			continue
+		}
+		return false, false
+	}
+	if !segHasStop {
+		return false, false
+	}
+	return true, segHasNow
+}
+
+func matchPureZHStopSequence(s string) (matched bool, hasUrgent bool) {
+	if s == "" {
+		return false, false
+	}
 	rem := s
-	matched := 0
+	count := 0
 	for rem != "" {
 		hit := false
-		for _, tok := range ordered {
+		for _, tok := range zhOrderedStopTokens {
 			if strings.HasPrefix(rem, tok) {
 				rem = strings.TrimPrefix(rem, tok)
-				matched++
+				count++
+				if _, ok := zhUrgentStops[tok]; ok {
+					hasUrgent = true
+				}
 				hit = true
 				break
 			}
 		}
 		if !hit {
-			return false
+			return false, false
 		}
 	}
-	return matched > 0
+	return count > 0, hasUrgent
 }
 
 func isShortBackchannelView(masked string) bool {

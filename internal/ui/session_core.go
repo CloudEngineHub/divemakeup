@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/web-casa/divemakeup/internal/engine/realtime"
 	"github.com/web-casa/divemakeup/internal/engine/tutor"
 	"github.com/web-casa/divemakeup/internal/media"
+	"github.com/web-casa/divemakeup/internal/media/redink"
 	"github.com/web-casa/divemakeup/internal/media/speech"
 	"github.com/web-casa/divemakeup/internal/platform/observe"
 	"github.com/web-casa/divemakeup/internal/ports"
@@ -138,6 +140,7 @@ type SessionCoreCallbacks struct {
 	OnTranscriptDone               func(epoch uint64, turnID, text string)
 	OnTurnComplete                 func(epoch uint64, turnID string)
 	OnUserTranscript               func(epoch uint64, turnID, text string)
+	OnUserPartialTranscript        func(epoch uint64, turnID, text string)
 	OnDegradedNotice               func(notice tutor.DegradedNotice)
 	OnShortUtterance               func(transcript string)
 	OnEmptyUtterance               func()
@@ -228,6 +231,8 @@ type SessionCore struct {
 	activeResolvedSecretSlot config.SecretKey
 	activeTranscriptCap      realtime.UserTranscriptCapability
 	activeSandboxID          string
+	specObsCache             *SpeculativeObsCache
+	onPrivacyPaused          func(paused bool)
 	prevTargetRect           domain.Rect
 	prevTargetWin            domain.WindowIdentity
 	liveDisplays             []tutor.OverlayGeometry
@@ -3267,9 +3272,13 @@ func (c *SessionCore) SubmitTextTurnWithCursor(
 	var obsPtr *domain.ObservationSnapshot
 	var src tutor.ObservationSource
 	if pol.ScreenSharingAllowed() && c.observer != nil {
-		obs, err := c.capturePhysicalForTurn(ctx, *pol, eng)
-		if err != nil {
-			return "", err
+		obs, ok := c.tryConsumeSpeculativeObs(ctx)
+		if !ok {
+			var err error
+			obs, err = c.capturePhysicalForTurn(ctx, *pol, eng)
+			if err != nil {
+				return "", err
+			}
 		}
 		obsPtr = &obs
 		src = tutor.SourcePhysicalCapture
@@ -3286,7 +3295,386 @@ func (c *SessionCore) SubmitTextTurnWithCursor(
 	return turnID, nil
 }
 
+// SetSpeculativeObsCache wires a shared Tier-1 SpeculativeObsCache so SubmitTextTurnWithCursor
+// can reuse a fresh matching clean snapshot instead of re-capturing on EOS.
+func (c *SessionCore) SetSpeculativeObsCache(cache *SpeculativeObsCache) {
+	if c == nil {
+		return
+	}
+	c.opMu.Lock()
+	c.specObsCache = cache
+	c.opMu.Unlock()
+}
+
+// SetPrivacyPauseCallback registers an optional listener invoked when privacy pause state changes.
+func (c *SessionCore) SetPrivacyPauseCallback(fn func(paused bool)) {
+	if c == nil {
+		return
+	}
+	c.opMu.Lock()
+	c.onPrivacyPaused = fn
+	c.opMu.Unlock()
+}
+
+func (c *SessionCore) tryConsumeSpeculativeObs(ctx context.Context) (domain.ObservationSnapshot, bool) {
+	if c == nil {
+		return domain.ObservationSnapshot{}, false
+	}
+	c.opMu.Lock()
+	cache := c.specObsCache
+	observer := c.observer
+	prevWinID := strings.TrimSpace(c.prevTargetWin.WindowID)
+	c.opMu.Unlock()
+	if c.IsPrivacyPaused() {
+		if cache != nil {
+			cache.Invalidate()
+		}
+		return domain.ObservationSnapshot{}, false
+	}
+	if cache == nil || !c.exclHealth.CanUpload() {
+		return domain.ObservationSnapshot{}, false
+	}
+	var expectedDispRev uint64
+	if c.overlays != nil {
+		expectedDispRev, _ = c.overlays.CurrentRevisions()
+	}
+	expectedWinID := prevWinID
+	if observer != nil {
+		if obsRev := observer.DisplayRevision(); obsRev > expectedDispRev {
+			expectedDispRev = obsRev
+		}
+		if aw, ok := observer.(interface {
+			ActiveWindow(context.Context, int) (domain.WindowIdentity, error)
+		}); ok {
+			if win, err := aw.ActiveWindow(ctx, os.Getpid()); err == nil {
+				if win.SensitiveApp || win.IsSecureInput || domain.IsOSLockscreenWindow(win) {
+					cache.Invalidate()
+					return domain.ObservationSnapshot{}, false
+				}
+				expectedWinID = strings.TrimSpace(win.WindowID)
+			}
+		}
+	}
+	// Fail-closed: only reuse when current active window identity is verified non-empty.
+	if expectedWinID == "" {
+		return domain.ObservationSnapshot{}, false
+	}
+	obs, _, ok := cache.ConsumeFresh(c.nowFn(), SpeculativeObsTTL, expectedWinID, expectedDispRev)
+	if !ok {
+		return domain.ObservationSnapshot{}, false
+	}
+	return obs, true
+}
+
+func isDisplayAuthorizedByPolicy(pol config.SessionPolicy, dispID string) bool {
+	dispID = strings.TrimSpace(dispID)
+	if dispID == "" {
+		return false
+	}
+	switch pol.ShareMode() {
+	case domain.ShareDisabled:
+		return false
+	case domain.SharePinnedDisplay, domain.ShareExplicitDisplays:
+		return slices.Contains(pol.AuthorizedDisplayIDs(), dispID)
+	case domain.ShareFollowActive:
+		auth := pol.AuthorizedDisplayIDs()
+		return auth == nil || slices.Contains(auth, dispID)
+	default:
+		return false
+	}
+}
+
+func isDisplayAuthorizedByShareConfig(cfg config.ShareConfig, dispID string) bool {
+	dispID = strings.TrimSpace(dispID)
+	if dispID == "" {
+		return false
+	}
+	switch cfg.DefaultShareMode {
+	case domain.ShareDisabled:
+		return false
+	case domain.SharePinnedDisplay:
+		return len(cfg.AuthorizedDisplayIDs) == 0 || slices.Contains(cfg.AuthorizedDisplayIDs, dispID)
+	case domain.ShareExplicitDisplays:
+		return slices.Contains(cfg.AuthorizedDisplayIDs, dispID)
+	case domain.ShareFollowActive:
+		return len(cfg.AuthorizedDisplayIDs) == 0 || slices.Contains(cfg.AuthorizedDisplayIDs, dispID)
+	default:
+		return false
+	}
+}
+
+func (c *SessionCore) resolveDefaultObserverDisplayID(ctx context.Context) (string, []domain.DisplayInfo) {
+	if c == nil {
+		return "", nil
+	}
+	c.opMu.Lock()
+	observer := c.observer
+	liveDisplays := slices.Clone(c.liveDisplays)
+	c.opMu.Unlock()
+
+	type displayLister interface {
+		Displays(context.Context) ([]domain.DisplayInfo, error)
+	}
+	if lister, ok := observer.(displayLister); ok && lister != nil {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		dispCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		displays, err := lister.Displays(dispCtx)
+		cancel()
+		if err == nil && len(displays) > 0 {
+			first := ""
+			for _, d := range displays {
+				id := strings.TrimSpace(d.ID)
+				if id == "" {
+					continue
+				}
+				if d.IsPrimary {
+					return id, displays
+				}
+				if first == "" {
+					first = id
+				}
+			}
+			if first != "" {
+				return first, displays
+			}
+			return "", displays
+		}
+	}
+	for _, d := range liveDisplays {
+		if id := strings.TrimSpace(d.DisplayID); id != "" {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
+// CaptureCleanObservation captures a single privacy-filtered desktop frame before showing the
+// Circle-to-Ask red-ink canvas or running read-only Parallel QA, failing closed on sensitive windows
+// or self-pollution.
+func (c *SessionCore) CaptureCleanObservation(ctx context.Context) (domain.ObservationSnapshot, error) {
+	return c.CaptureCleanObservationForDisplay(ctx, "")
+}
+
+// CaptureCleanObservationForDisplay captures a single privacy-filtered desktop frame scoped to
+// preferredDisplayID (when non-empty and authorized by policy/config) with secondary tiles
+// disabled so Circle-to-Ask always aligns with the monitor being drawn on.
+func (c *SessionCore) CaptureCleanObservationForDisplay(ctx context.Context, preferredDisplayID string) (domain.ObservationSnapshot, error) {
+	if c == nil {
+		return domain.ObservationSnapshot{}, errors.New("circle_ask: session core unavailable")
+	}
+	preferred := strings.TrimSpace(preferredDisplayID)
+	c.opMu.Lock()
+	eng := c.activeEngine
+	pol := c.activePolicy
+	sandboxID := c.activeSandboxID
+	observer := c.observer
+	shareCfg := c.cfg.Share
+	c.opMu.Unlock()
+
+	if observer == nil {
+		return domain.ObservationSnapshot{}, errors.New("circle_ask: screen observer unavailable")
+	}
+	if pol != nil && eng != nil && sandboxID == "" {
+		if !pol.ScreenSharingAllowed() {
+			return domain.ObservationSnapshot{}, errors.New("circle_ask: screen sharing disabled")
+		}
+		if preferred != "" {
+			if !isDisplayAuthorizedByPolicy(*pol, preferred) {
+				return domain.ObservationSnapshot{}, errors.New("circle_ask: display not authorized for screen sharing")
+			}
+			return c.capturePhysicalForTurnWithDisplay(ctx, *pol, eng, preferred)
+		}
+		return c.capturePhysicalForTurn(ctx, *pol, eng)
+	}
+	if shareCfg.DefaultShareMode == domain.ShareDisabled {
+		return domain.ObservationSnapshot{}, errors.New("circle_ask: screen sharing disabled")
+	}
+	if !c.queryPermissions().ScreenGranted() {
+		return domain.ObservationSnapshot{}, errors.New("circle_ask: screen recording permission required")
+	}
+	shareMode := shareCfg.DefaultShareMode
+	authIDs := slices.Clone(shareCfg.AuthorizedDisplayIDs)
+	includeSecondary := shareCfg.IncludeSecondaryTile
+	if preferred != "" {
+		if !isDisplayAuthorizedByShareConfig(shareCfg, preferred) {
+			return domain.ObservationSnapshot{}, errors.New("circle_ask: display not authorized for screen sharing")
+		}
+		if len(shareCfg.AuthorizedDisplayIDs) == 0 {
+			defID, obsDisplays := c.resolveDefaultObserverDisplayID(ctx)
+			if len(obsDisplays) == 1 && defID != "" &&
+				!slices.ContainsFunc(obsDisplays, func(d domain.DisplayInfo) bool {
+					return strings.TrimSpace(d.ID) == preferred
+				}) {
+				preferred = defID
+			}
+		}
+		shareMode = domain.SharePinnedDisplay
+		authIDs = []string{preferred}
+		includeSecondary = false
+	} else if shareMode == domain.SharePinnedDisplay && len(authIDs) == 0 {
+		if defID, _ := c.resolveDefaultObserverDisplayID(ctx); defID != "" {
+			authIDs = []string{defID}
+		}
+	}
+	var ep uint64
+	if c.epochs != nil {
+		ep = c.epochs.Current()
+	}
+	req := ports.CaptureRequest{
+		SessionID:            "circle-ask",
+		Epoch:                ep,
+		ShareMode:            shareMode,
+		AuthorizedDisplayIDs: authIDs,
+		IncludeSecondaryTile: includeSecondary,
+		MaxLongEdgePx:        1920,
+		MaxEncodedBytes:      config.DefaultMaxJPEGBytes,
+	}
+	out, err := observer.CaptureDetailed(ctx, req)
+	if errors.Is(err, privacy.ErrCaptureBlockedSensitive) {
+		return domain.ObservationSnapshot{}, err
+	}
+	if errors.Is(err, privacy.ErrSelfPollutedCapture) || errors.Is(err, privacy.ErrExclusionFailed) {
+		return domain.ObservationSnapshot{}, err
+	}
+	if err != nil {
+		return domain.ObservationSnapshot{}, err
+	}
+	if out.Snapshot.SelfPolluted || len(out.Snapshot.SensitiveRects) > 0 ||
+		out.Snapshot.ActiveWindow.SensitiveApp || out.Snapshot.ActiveWindow.IsSecureInput ||
+		domain.IsOSLockscreenWindow(out.Snapshot.ActiveWindow) {
+		return domain.ObservationSnapshot{}, privacy.ErrCaptureBlockedSensitive
+	}
+	return out.Snapshot, nil
+}
+
+// SubmitPreCapturedTextTurn submits a Tutor text turn using a pre-captured clean snapshot and an
+// optional validated RedInkAnnotation. Never forges SessionID or Epoch: stale, undated, or
+// mismatched snapshots trigger a fresh capture. Red-ink strokes are projected onto obs's matching
+// display tile and composited strictly in memory onto a copy of JPEG bytes (never mutating preObs
+// or writing to disk).
+func (c *SessionCore) SubmitPreCapturedTextTurn(
+	ctx context.Context,
+	text string,
+	preObs *domain.ObservationSnapshot,
+	capturedAt time.Time,
+	redInk *domain.RedInkAnnotation,
+) (string, error) {
+	if c == nil {
+		return "", ErrSessionNotActive
+	}
+	if redInk != nil {
+		if err := redInk.Validate(); err != nil {
+			return "", err
+		}
+	}
+	c.opMu.Lock()
+	eng := c.activeEngine
+	pol := c.activePolicy
+	sandboxID := c.activeSandboxID
+	observer := c.observer
+	customInstr := strings.TrimSpace(c.cfg.UI.CustomInstructions)
+	c.opMu.Unlock()
+
+	if eng == nil || pol == nil {
+		return "", ErrSessionNotActive
+	}
+
+	effectiveText := text
+	if sandboxID == "" && customInstr != "" && strings.TrimSpace(effectiveText) != "" {
+		effectiveText = "[User guidance preferences]\n" + customInstr + "\n[/User guidance preferences]\n\n" + effectiveText
+	}
+
+	var (
+		obs domain.ObservationSnapshot
+		src tutor.ObservationSource
+	)
+	if sandboxID != "" {
+		var dispRev, targetRev uint64
+		if c.overlays != nil {
+			dispRev, targetRev = c.overlays.CurrentRevisions()
+		}
+		var err error
+		obs, err = tutor.BuildSandboxObservation(sandboxID, tutor.FlyerObservationOptions{
+			SessionID:       pol.SessionID(),
+			Epoch:           eng.CurrentEpoch(),
+			DisplayRevision: dispRev,
+			TargetRevision:  targetRev,
+		})
+		if err != nil {
+			return "", err
+		}
+		src = tutor.SourceOfflineSandbox
+	} else {
+		curEpoch := eng.CurrentEpoch()
+		now := c.nowFn()
+		age := now.Sub(capturedAt)
+		needFresh := preObs == nil ||
+			capturedAt.IsZero() ||
+			age < 0 ||
+			age > PendingCircleAskTTL ||
+			preObs.SessionID != pol.SessionID() ||
+			preObs.Epoch == 0 ||
+			preObs.Epoch != curEpoch
+		if needFresh {
+			if observer == nil || !pol.ScreenSharingAllowed() {
+				return "", tutor.ErrStaleTurnEpoch
+			}
+			var err error
+			if redInk != nil && strings.TrimSpace(redInk.DisplayID) != "" && isDisplayAuthorizedByPolicy(*pol, redInk.DisplayID) {
+				obs, err = c.capturePhysicalForTurnWithDisplay(ctx, *pol, eng, strings.TrimSpace(redInk.DisplayID))
+			} else {
+				obs, err = c.capturePhysicalForTurn(ctx, *pol, eng)
+			}
+			if err != nil {
+				return "", err
+			}
+		} else {
+			obs = cloneObservationSnapshot(*preObs)
+		}
+		src = tutor.SourcePhysicalCapture
+	}
+
+	if redInk != nil {
+		projectedInk, ok := domain.ProjectRedInkToObservation(*redInk, obs)
+		if !ok {
+			return "", errors.New("circle_ask: red-ink display mismatch")
+		}
+		composited, err := redink.CompositeJPEG(obs.EncodedJPEG, projectedInk)
+		if err != nil {
+			return "", err
+		}
+		obs.EncodedJPEG = composited
+		if hint := projectedInk.FormatPromptHint(); hint != "" {
+			if strings.TrimSpace(effectiveText) != "" {
+				effectiveText = effectiveText + "\n\n" + hint
+			} else {
+				effectiveText = hint
+			}
+		}
+	}
+	if sandboxID == "" && c.overlays != nil {
+		c.overlays.NotifyNewTurnStarted()
+	}
+	turnID, err := eng.SubmitTurn(ctx, tutor.TurnRequest{
+		Text:              effectiveText,
+		Observation:       &obs,
+		ObservationSource: src,
+	})
+	if err != nil {
+		c.emitIssue(control.ClassifyError(err))
+		return "", err
+	}
+	return turnID, nil
+}
+
 func (c *SessionCore) capturePhysicalForTurn(ctx context.Context, pol config.SessionPolicy, eng *tutor.TutorEngine) (domain.ObservationSnapshot, error) {
+	return c.capturePhysicalForTurnWithDisplay(ctx, pol, eng, "")
+}
+
+func (c *SessionCore) capturePhysicalForTurnWithDisplay(ctx context.Context, pol config.SessionPolicy, eng *tutor.TutorEngine, preferredDisplayID string) (domain.ObservationSnapshot, error) {
 	var (
 		out       observe.CaptureOutcome
 		dispRev   uint64
@@ -3307,6 +3695,11 @@ func (c *SessionCore) capturePhysicalForTurn(ctx context.Context, pol config.Ses
 		probeGen := c.exclHealth.Generation()
 		req := pol.CaptureRequest(1920)
 		req.Epoch = eng.CurrentEpoch()
+		if preferredDisplayID != "" {
+			req.ShareMode = domain.SharePinnedDisplay
+			req.AuthorizedDisplayIDs = []string{preferredDisplayID}
+			req.IncludeSecondaryTile = false
+		}
 		var err error
 		out, err = c.observer.CaptureDetailed(ctx, req)
 		if errors.Is(err, privacy.ErrCaptureBlockedSensitive) {
@@ -3984,12 +4377,21 @@ func (c *SessionCore) AbortMicIfOwnedBy(owner PTTSource) bool {
 // window blocks or user privacy shield), clearing owned mutable voice buffers fail-closed (Codex P0-1).
 func (c *SessionCore) SetPrivacyPaused(paused bool) {
 	c.privacyPaused.Store(paused)
+	var (
+		specCache *SpeculativeObsCache
+		pauseCB   func(bool)
+	)
+	c.opMu.Lock()
+	pol := c.activePolicy
+	eng := c.activeEngine
+	specCache = c.specObsCache
+	pauseCB = c.onPrivacyPaused
+	c.opMu.Unlock()
 	if paused {
+		if specCache != nil {
+			specCache.Invalidate()
+		}
 		c.ClearFailedVoiceTake()
-		c.opMu.Lock()
-		pol := c.activePolicy
-		eng := c.activeEngine
-		c.opMu.Unlock()
 		c.hfMu.Lock()
 		for i := range c.hfFrames {
 			clear(c.hfFrames[i].PCM16)
@@ -4002,6 +4404,9 @@ func (c *SessionCore) SetPrivacyPaused(paused bool) {
 			c.ledger.Record(pol.SessionID(), eng.CurrentEpoch(), tutor.LedgerPrivacyPaused, "", "privacy_pause", 0, 1)
 		}
 		c.hfMu.Unlock()
+	}
+	if pauseCB != nil {
+		pauseCB(paused)
 	}
 }
 
@@ -4955,14 +5360,10 @@ func (c *SessionCore) buildEngineCallbacks(sandboxID, sessionID string) tutor.Ca
 				c.cb.OnTranscriptDone(ep, turnID, full)
 			}
 		},
-		OnUserTranscript: func(ep uint64, turnID, text string) {
+		OnUserPartialTranscript: func(ep uint64, turnID, text string) {
 			if !isCurrentSession() {
 				return
 			}
-			if c.cb.OnLocalSTTInFlight != nil {
-				c.cb.OnLocalSTTInFlight(false)
-			}
-			c.voiceRetry.ClearPending()
 			c.lastActivityNano.Store(c.nowFn().UnixNano())
 			c.opMu.Lock()
 			pol := c.activePolicy
@@ -4975,7 +5376,8 @@ func (c *SessionCore) buildEngineCallbacks(sandboxID, sessionID string) tutor.Ca
 			if sched != nil {
 				sched.OnUserEngaged()
 			}
-			if judge != nil && pol != nil && strings.TrimSpace(text) != "" {
+			trimmedText := strings.TrimSpace(text)
+			if judge != nil && pol != nil && trimmedText != "" {
 				moment := tutor.MomentUserSpeaking
 				switch {
 				case c.isPrivacyPaused(pol):
@@ -5003,8 +5405,61 @@ func (c *SessionCore) buildEngineCallbacks(sandboxID, sessionID string) tutor.Ca
 					c.InterruptReply(control.StopSourceNewPTT, "turn_judge_overlap_interrupt")
 				}
 			}
-			if c.cb.OnUserTranscript != nil && strings.TrimSpace(text) != "" {
-				c.cb.OnUserTranscript(ep, turnID, strings.TrimSpace(text))
+			if trimmedText != "" && c.cb.OnUserPartialTranscript != nil {
+				c.cb.OnUserPartialTranscript(ep, turnID, trimmedText)
+			}
+		},
+		OnUserTranscript: func(ep uint64, turnID, text string) {
+			if !isCurrentSession() {
+				return
+			}
+			if c.cb.OnLocalSTTInFlight != nil {
+				c.cb.OnLocalSTTInFlight(false)
+			}
+			c.voiceRetry.ClearPending()
+			c.lastActivityNano.Store(c.nowFn().UnixNano())
+			c.opMu.Lock()
+			pol := c.activePolicy
+			c.opMu.Unlock()
+			c.hfMu.Lock()
+			sched := c.scheduler
+			judge := c.turnJudge
+			sw := c.sleepWake
+			c.hfMu.Unlock()
+			if sched != nil {
+				sched.OnUserEngaged()
+			}
+			trimmedText := strings.TrimSpace(text)
+			if judge != nil && pol != nil && trimmedText != "" {
+				moment := tutor.MomentUserSpeaking
+				switch {
+				case c.isPrivacyPaused(pol):
+					moment = tutor.MomentPausedPrivacy
+				case sw != nil && sw.State() != media.VoiceAwake:
+					moment = tutor.MomentSleeping
+				case c.clock != nil && c.clock.IsEchoSuppressed():
+					moment = tutor.MomentBothSpeaking
+				}
+				tc := tutor.TurnContext{
+					SessionID:       pol.SessionID(),
+					Epoch:           ep,
+					UtteranceSeq:    c.utteranceSeq.Add(1),
+					SnapshotVersion: 1,
+					Moment:          moment,
+					TranscriptCap:   realtime.UserTranscriptStreamingPartial,
+					TurnStyle:       pol.TurnStyle(),
+					UserText:        tutor.TruncateTurnExcerpt(text, 256),
+				}
+				dec := judge.Evaluate(context.Background(), tc)
+				if c.decisionLog != nil {
+					c.decisionLog.Record(tc, dec)
+				}
+				if dec.Action == tutor.TurnInterruptAssistant && moment == tutor.MomentBothSpeaking {
+					c.InterruptReply(control.StopSourceNewPTT, "turn_judge_overlap_interrupt")
+				}
+			}
+			if trimmedText != "" && c.cb.OnUserTranscript != nil {
+				c.cb.OnUserTranscript(ep, turnID, trimmedText)
 			}
 		},
 		OnTurnComplete: func(ep uint64, turnID string) {

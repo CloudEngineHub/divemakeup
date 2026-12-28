@@ -22,6 +22,7 @@ import (
 	"github.com/web-casa/divemakeup/internal/decision"
 	"github.com/web-casa/divemakeup/internal/decision/grounding"
 	"github.com/web-casa/divemakeup/internal/domain"
+	"github.com/web-casa/divemakeup/internal/media/redink"
 	"github.com/web-casa/divemakeup/internal/ports"
 	"github.com/web-casa/divemakeup/internal/privacy"
 	"github.com/web-casa/divemakeup/internal/telemetry"
@@ -270,6 +271,7 @@ type Config struct {
 	PostScrollSettleDelay  time.Duration                                                                     // Default 170ms after ActionScroll before next capture; negative disables delay.
 	AllowSensitiveTargets  bool                                                                              // Allows observing/driving sensitive/secure-input targets in unattended full_auto VM mode (lockscreens remain blocked).
 	UserPointer            *domain.Point                                                                     // Optional cursor position captured at PTT start; injected strictly on StepSeq == 1 for deictic disambiguation.
+	RedInk                 *domain.RedInkAnnotation                                                          // Optional user-drawn red-ink annotation (composited in-memory strictly on StepSeq == 1).
 	SkillGuidanceFn        func(activeWin domain.WindowIdentity, prompt string) string                       // Optional bounded non-authoritative built-in starter skill matcher.
 	ConversationMode       string                                                                            // "" / "prefix_cache" (default) or "single_turn".
 	ReflectMode            string                                                                            // "" / "smart" (default), "always", or "off".
@@ -1621,6 +1623,42 @@ func (e *Engine) runInternal(
 				}
 			}
 		}
+		// Turn-1 RedInk in-memory compositing: strictly onto plannerObs.EncodedJPEG after SoM/cursor
+		// rendering so clean recall frames (before.EncodedJPEG) stay unpolluted by user ink strokes.
+		var turn1RedInkJPEG []byte
+		if seq == 1 && e.cfg.RedInk != nil {
+			projectedInk, projectedOK := domain.ProjectRedInkToObservation(*e.cfg.RedInk, before)
+			redInkApplied := false
+			if !isSensObs && !before.SelfPolluted && imageAllowed && activeRecall == nil &&
+				len(inspectJPEG) == 0 && len(plannerObs.EncodedJPEG) > 0 && projectedOK {
+				if inkJPEG, inkErr := redink.CompositeJPEG(plannerObs.EncodedJPEG, projectedInk); inkErr == nil && len(inkJPEG) > 0 {
+					if e.cfg.MaxImageBytesPerTask <= 0 || plannerImageBytesSent+base64EncodedBytes(int64(len(inkJPEG))) <= e.cfg.MaxImageBytesPerTask {
+						plannerObs.EncodedJPEG = inkJPEG
+						activeImgLen = len(inkJPEG)
+						turn1RedInkJPEG = inkJPEG
+						redInkApplied = true
+						if inkHint := projectedInk.FormatPromptHint(); inkHint != "" {
+							if stepAdvisory == "" {
+								stepAdvisory = inkHint
+							} else {
+								stepAdvisory = stepAdvisory + " " + inkHint
+							}
+						}
+					}
+				}
+			}
+			if !redInkApplied {
+				e.emitProgress("planning", seq, "red_ink_skipped")
+				if !isSensObs {
+					skipNote := "Note: user red-ink annotation could not be projected onto the current frame; rely on text description or ask for clarification."
+					if stepAdvisory == "" {
+						stepAdvisory = skipNote
+					} else {
+						stepAdvisory = stepAdvisory + " " + skipNote
+					}
+				}
+			}
+		}
 		if !usePrefix && imageAllowed && activeImgLen > 0 && (e.cfg.MaxImagesPerTask > 0 || e.cfg.MaxImageBytesPerTask > 0) {
 			plannerImagesSent++
 			plannerImageBytesSent += base64EncodedBytes(int64(activeImgLen))
@@ -1730,7 +1768,9 @@ func (e *Engine) runInternal(
 			// propagating SnapshotTruncated from AXSnapshotFn — Pi Shard 2 P1-1 & P2-4).
 			// Keeps Elements, RawPoint, VLM output, and HitTest in a single frame pixel space and
 			// unprojects the grounded point back to desktop coordinates (Issue #43).
-			if e.cfg.GroundingMode != "" && isPointerAction && !resolvedByElementID {
+			// Also applies PreferWebContent on browser windows (unless navigating the address bar)
+			// and unique-name local AX snapping outside strict ax_only mode.
+			if isPointerAction && !resolvedByElementID {
 				var els []grounding.Element
 				var axTruncated bool
 				if axFetched && stepBefore.ActiveWindow.PID == before.ActiveWindow.PID {
@@ -1741,26 +1781,60 @@ func (e *Engine) runInternal(
 				} else if e.cfg.AXElementsFn != nil {
 					els = e.cfg.AXElementsFn(ctx, stepBefore.ActiveWindow.PID)
 				}
-				desktopPt, dispID, gErr := resolveGroundedActionPointForOS(
-					ctx,
-					e.cfg.VLMGrounder,
-					e.cfg.GroundingMode,
-					act.Summary,
-					act.TargetPoint,
-					els,
-					axTruncated,
-					stepBefore,
-					runtime.GOOS,
-				)
-				if gErr != nil {
-					return domain.Action{}, false, gErr
-				}
-				act.TargetPoint = desktopPt
-				if dispID != "" {
-					act.DisplayID = dispID
+				preferWeb := IsBrowserWindow(stepBefore.ActiveWindow) && !isAddressBarNavigationIntent(curPrompt, act)
+				if e.cfg.GroundingMode != "" {
+					groundObs := stepBefore
+					if seq == 1 && len(turn1RedInkJPEG) > 0 &&
+						stepBefore.ActiveWindow.WindowID == before.ActiveWindow.WindowID &&
+						stepBefore.DisplayRevision == before.DisplayRevision {
+						groundObs.EncodedJPEG = turn1RedInkJPEG
+					}
+					desktopPt, dispID, source, gErr := resolveGroundedActionPointWithWebPref(
+						ctx,
+						e.cfg.VLMGrounder,
+						e.cfg.GroundingMode,
+						act.Summary,
+						act.TargetPoint,
+						els,
+						axTruncated,
+						groundObs,
+						runtime.GOOS,
+						preferWeb,
+					)
+					if gErr != nil {
+						return domain.Action{}, false, gErr
+					}
+					act.TargetPoint = desktopPt
+					if dispID != "" {
+						act.DisplayID = dispID
+					}
+					if e.cfg.GroundingMode != grounding.ModeAXOnly && source == "raw" && len(els) > 0 && act.TargetPoint.Valid() {
+						if snappedPt, snapDispID, ok := snapActionPointToUniqueLocalAX(act.TargetPoint, act.Summary, els, stepBefore, runtime.GOOS, preferWeb); ok {
+							act.TargetPoint = snappedPt
+							if snapDispID != "" {
+								act.DisplayID = snapDispID
+							}
+						}
+					}
+				} else if len(els) > 0 && act.TargetPoint.Valid() {
+					if snappedPt, snapDispID, ok := snapActionPointToUniqueLocalAX(act.TargetPoint, act.Summary, els, stepBefore, runtime.GOOS, preferWeb); ok {
+						act.TargetPoint = snappedPt
+						if snapDispID != "" {
+							act.DisplayID = snapDispID
+						}
+					}
 				}
 			}
 			return act, false, nil
+		}
+
+		// Zero-prefix-cache-pollution per-turn dynamic app playbook hint (appended to volatile advisory).
+		if appHint := BuildDynamicAppPlaybookHint(before, len(topAX), runtime.GOOS); appHint != "" {
+			if stepAdvisory == "" {
+				stepAdvisory = appHint
+			} else {
+				stepAdvisory = stepAdvisory + " " + appHint
+			}
 		}
 
 		e.emitProgress("planning", seq, fmt.Sprintf("step %d", seq))
@@ -4864,6 +4938,91 @@ func projectAXElementToImageBoundsForOS(el grounding.Element, obs domain.Observa
 	return domain.Rect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0}, true
 }
 
+func isAddressBarNavigationIntent(goal string, act domain.Action) bool {
+	var text string
+	if strings.TrimSpace(act.Summary) == "" && strings.TrimSpace(act.Text) == "" {
+		text = strings.ToLower(goal)
+	} else {
+		text = strings.ToLower(act.Summary + " " + act.Text)
+	}
+	for _, kw := range []string{
+		"address bar",
+		"url bar",
+		"omnibox",
+		"地址栏",
+		"网址栏",
+		"http://",
+		"https://",
+	} {
+		if strings.Contains(text, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func projectAXElementsForObservation(origEls []grounding.Element, obs domain.ObservationSnapshot, frameW, frameH int, goos string) (projFrameElems []grounding.Element, projOrigMap []grounding.Element) {
+	projFrameElems = make([]grounding.Element, 0, len(origEls))
+	projOrigMap = make([]grounding.Element, 0, len(origEls))
+	for _, el := range origEls {
+		proj, ok := projectAXElementToImageBoundsForOS(el, obs, frameW, frameH, goos)
+		if !ok || !proj.Valid() {
+			continue
+		}
+		cp := el
+		cp.Bounds = proj
+		projFrameElems = append(projFrameElems, cp)
+		projOrigMap = append(projOrigMap, el)
+	}
+	return projFrameElems, projOrigMap
+}
+
+func snapActionPointToUniqueLocalAX(
+	origDesktopPt domain.Point,
+	targetOrSummary string,
+	origEls []grounding.Element,
+	obs domain.ObservationSnapshot,
+	goos string,
+	preferWebContent bool,
+) (domain.Point, string, bool) {
+	if !origDesktopPt.Valid() || len(origEls) == 0 {
+		return domain.Point{}, "", false
+	}
+	frameW, frameH := 0, 0
+	if obs.Layout.EncodedSize.Valid() {
+		frameW = int(obs.Layout.EncodedSize.Width)
+		frameH = int(obs.Layout.EncodedSize.Height)
+	}
+	hasLayout := frameW > 0 && frameH > 0 && len(obs.Layout.Tiles) > 0
+	if !hasLayout {
+		matched, ok := grounding.SnapPointToUniqueLocalAX(origDesktopPt, targetOrSummary, origEls, grounding.DefaultLocalAXSnapRadiusPx, preferWebContent)
+		if !ok {
+			return domain.Point{}, "", false
+		}
+		return matched.Center(), "", true
+	}
+	localPt, ok := projectDesktopPointToFrameFloatForOS(origDesktopPt, obs, frameW, frameH, goos)
+	if !ok {
+		return domain.Point{}, "", false
+	}
+	projFrameElems, projOrigMap := projectAXElementsForObservation(origEls, obs, frameW, frameH, goos)
+	matched, ok := grounding.SnapPointToUniqueLocalAX(localPt, targetOrSummary, projFrameElems, grounding.DefaultLocalAXSnapRadiusPx, preferWebContent)
+	if !ok {
+		return domain.Point{}, "", false
+	}
+	_, dispID, _ := mapFramePointToDesktopForOS(matched.Center(), obs, goos)
+	for i, pe := range projFrameElems {
+		if pe.ID == matched.ID && pe.Role == matched.Role && pe.Name == matched.Name && pe.ParentTitle == matched.ParentTitle && pe.Bounds == matched.Bounds {
+			return projOrigMap[i].Center(), dispID, true
+		}
+	}
+	desktopPt, dID, mapErr := mapFramePointToDesktopForOS(matched.Center(), obs, goos)
+	if mapErr != nil {
+		return domain.Point{}, "", false
+	}
+	return desktopPt, dID, true
+}
+
 func resolveGroundedActionPointForOS(
 	ctx context.Context,
 	vlm grounding.VLMResolver,
@@ -4875,6 +5034,22 @@ func resolveGroundedActionPointForOS(
 	obs domain.ObservationSnapshot,
 	goos string,
 ) (domain.Point, string, error) {
+	pt, dispID, _, err := resolveGroundedActionPointWithWebPref(ctx, vlm, mode, target, origDesktopPt, origEls, axTruncated, obs, goos, false)
+	return pt, dispID, err
+}
+
+func resolveGroundedActionPointWithWebPref(
+	ctx context.Context,
+	vlm grounding.VLMResolver,
+	mode string,
+	target string,
+	origDesktopPt domain.Point,
+	origEls []grounding.Element,
+	axTruncated bool,
+	obs domain.ObservationSnapshot,
+	goos string,
+	preferWebContent bool,
+) (domain.Point, string, string, error) {
 	frameW, frameH := 0, 0
 	if obs.Layout.EncodedSize.Valid() {
 		frameW = int(obs.Layout.EncodedSize.Width)
@@ -4885,6 +5060,7 @@ func resolveGroundedActionPointForOS(
 	gReq := grounding.ResolveRequest{
 		Mode:              mode,
 		Target:            target,
+		PreferWebContent:  preferWebContent,
 		RawPoint:          &reqPt,
 		Elements:          origEls,
 		SnapshotTruncated: axTruncated,
@@ -4906,31 +5082,20 @@ func resolveGroundedActionPointForOS(
 		}
 		// Always project elements via projectAXElementToImageBoundsForOS so ContentTileRect/Padding,
 		// multi-display compositions, and rotated displays share one exact frame pixel space.
-		projFrameElems = make([]grounding.Element, 0, len(origEls))
-		projOrigMap = make([]grounding.Element, 0, len(origEls))
-		for _, el := range origEls {
-			proj, ok := projectAXElementToImageBoundsForOS(el, obs, frameW, frameH, goos)
-			if !ok || !proj.Valid() {
-				continue
-			}
-			cp := el
-			cp.Bounds = proj
-			projFrameElems = append(projFrameElems, cp)
-			projOrigMap = append(projOrigMap, el)
-		}
+		projFrameElems, projOrigMap = projectAXElementsForObservation(origEls, obs, frameW, frameH, goos)
 		gReq.Elements = projFrameElems
 	}
 
 	gRes, gErr := grounding.ResolveTarget(ctx, vlm, gReq)
 	if gErr != nil {
-		return domain.Point{}, "", gErr
+		return domain.Point{}, "", "", gErr
 	}
 	if !hasLayout {
-		return gRes.Point, "", nil
+		return gRes.Point, "", gRes.Source, nil
 	}
 	if gRes.Source == "raw" {
 		if origDesktopPt.Valid() {
-			return origDesktopPt, "", nil
+			return origDesktopPt, "", gRes.Source, nil
 		}
 	}
 	if (gRes.Source == "ax_exact" || gRes.Source == "ax_spatial") && gRes.MatchedElement != nil {
@@ -4939,16 +5104,16 @@ func resolveGroundedActionPointForOS(
 			for i, pe := range projFrameElems {
 				if pe.ID == m.ID && pe.Role == m.Role && pe.Name == m.Name && pe.ParentTitle == m.ParentTitle && pe.Bounds == m.Bounds {
 					_, dispID, _ := mapFramePointToDesktopForOS(gRes.Point, obs, goos)
-					return projOrigMap[i].Center(), dispID, nil
+					return projOrigMap[i].Center(), dispID, gRes.Source, nil
 				}
 			}
 		}
 	}
 	desktopPt, dispID, mapErr := mapFramePointToDesktopForOS(gRes.Point, obs, goos)
 	if mapErr != nil {
-		return domain.Point{}, "", fmt.Errorf("classic: map grounded frame point to desktop failed: %w", mapErr)
+		return domain.Point{}, "", "", fmt.Errorf("classic: map grounded frame point to desktop failed: %w", mapErr)
 	}
-	return desktopPt, dispID, nil
+	return desktopPt, dispID, gRes.Source, nil
 }
 
 func visibleAXFilterBounds(obs domain.ObservationSnapshot) domain.Rect {

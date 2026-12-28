@@ -14,7 +14,7 @@ import (
 
 const (
 	ServerName    = "divemakeup-mcp"
-	ServerVersion = "0.10.1"
+	ServerVersion = "0.10.2"
 )
 
 // Backend abstracts the authenticated local IPC channel to the single login-session SafetyBroker.

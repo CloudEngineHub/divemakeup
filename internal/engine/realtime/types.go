@@ -88,6 +88,7 @@ type Event struct {
 	CancelledToolCallIDs []string
 	ObservedAt           time.Time
 	Text                 string
+	Partial              bool   // True when EventUserTranscript carries an uncommitted streaming partial chunk rather than a completed transcript.
 	AudioPCM16           []byte // Downstream mono PCM16LE audio chunk (typically 24 kHz).
 	AnnotationEnv        dsl.AnnotationEnvelope
 	Annotations          []dsl.AnnotationCommand

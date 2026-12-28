@@ -1,10 +1,24 @@
 ---
 title: Changelog
-description: Milestone-by-milestone release history for Dive Makeup, from Foundation (v0.5.0) through v0.10.1 cross-platform fixes and TrustedRouter.
+description: Milestone-by-milestone release history for Dive Makeup, from Foundation (v0.5.0) through v0.10.2 Circle-to-Ask, Parallel QA Lane, and Safe System Settings.
 icon: git
 ---
 
 Release binaries and `SHA256SUMS.txt` are published exclusively on [GitHub Releases](https://github.com/web-casa/divemakeup/releases).
+
+## `v0.10.2` (`2026-12-28`)
+
+Interactive responsiveness, voice precision, and grounding accuracy release adding five focused upgrades while keeping static Prefix KV-Cache prompts and `SafetyBroker` hard floors intact.
+
+- **Screen Red-Pen Circle-to-Ask (`CmdOrCtrl+Shift+C`)**: Trigger via the Floating Island / QuickInput `⭕` button or configurable global shortcut (modifiable or disableable in Control Center). Captures a clean privacy-filtered frame first, renders a transient transparent `#EF4444` draw canvas with white contrast halo (`Esc` / right-click cancels), composites ink purely in memory onto the Turn-1 VLM copy (`[USER_RED_INK_ROI]`) without mutating clean recall frames or touching disk, and attaches a removable `[⭕ Area circled ×]` pill across both read-only Tutor QA and Controlled Execution (`uiclient` → `ipc` → `dive-launcher` → `dive-runtime`).
+- **Parallel Read-Only QA Lane & Tiered Speculative Prefill**: Read-only observational screen questions submitted during an active execution task route lock-free to `ParallelQAController` without `errExecTaskBusy` or interrupting the write lease (imperative commands continue failing closed with `errExecTaskBusy`). Streaming partials warm a zero-billing Tier-1 observation + AX snapshot cache (`TTL = 2.5s`) for all providers; Tier-2 speculative model pre-requests (`TTL = 3.5s`, reused when prefix overlap `>= 80%`) default **ON** only for local loopback/mock backends and remain opt-in (`speculative_model_prefill`, default `false`) for metered cloud APIs.
+- **Clause-Initial Imperative Voice Stop Grammar**: Streaming partials defer bare prefix-ambiguous stop stems (`"stop"`, `"cancel"`, `"pause"`, `"停"`, `"取消"`) until EOS so dictation/search phrases like `"cancel subscription"` never false-abort, while unambiguous urgent imperatives (`"stop now"`, `"stop clicking"`, `"停一下"`, `"别点了"`) still preempt execution immediately. EOS strips optional leading vocatives (`"Dive, stop"`, `"小潜，别点了"`) and preserves task-object rejections.
+- **Unique-Name Local AX/UIA Snapping & `[web]` Content Filtering**: Propagates `InWebContent` across macOS `AXWebArea`, Win32 browser render-host HWND class detection (`Chrome_RenderWidgetHostHWND` / `MozillaCompositorWindowClass` / `WebView2`), and planner AX tables (`[web]` tag) so in-page searches prefer webpage controls over browser chrome/Omnibox. When `element_id == 0`, clicks snap to `el.Center()` iff uniquely one matching enabled non-sensitive element lies within `80px` (HiDPI frame-scaled), refusing duplicates, sensitive overlays, or cross-button jumps (`ax_only` remains strictly fail-closed).
+- **Closed System Settings Allowlist & Dynamic App Playbooks**: Keeps `open_url` strictly `http`/`https` only while adding a closed compile-time `settings.<topic>` allowlist (plus `@open_settings <topic>` and EN/ZH aliases) across macOS, Windows (`ms-settings:*`), and Linux. Security-boundary panes (`firewall`, `proxy`, `vpn`, `privacy`, `security`, `accounts`, `update`) enforce **`L3` hard-floor physical approval** via `cmd/dive-approval` across `Strict` / `Standard` / `AI Auto` modes (while `Full Auto` unattended VM mode remains popup-free for valid allowlisted topics). Per-turn dynamic `[APP_HINT:BROWSER|FILE_MANAGER|EDITOR_IDE|VISUAL_ONLY|SYSTEM_SETTINGS]` hints stay strictly in volatile advisory text without modifying static System Prompts.
+
+[View on GitHub Releases →](https://github.com/web-casa/divemakeup/releases/tag/v0.10.2)
+
+---
 
 ## `v0.10.1` (`2026-12-28`)
 

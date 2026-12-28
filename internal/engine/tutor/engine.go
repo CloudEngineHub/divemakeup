@@ -174,17 +174,18 @@ type DegradedNotice struct {
 // callback dispatcher goroutine so invoking Close() inside any callback NEVER self-deadlocks.
 // Callers bridging to MyGo UI MUST marshal any ui.Signal writes onto the UI thread via ui.Context.Post.
 type Callbacks struct {
-	OnTranscriptDelta    func(epoch uint64, turnID, delta string)
-	OnTranscriptDone     func(epoch uint64, turnID, fullText string)
-	OnUserTranscript     func(epoch uint64, turnID, text string)
-	OnTurnComplete       func(epoch uint64, turnID string)
-	OnDegradedNotice     func(notice DegradedNotice)
-	OnWarning            func(reasonCode, detail string)
-	OnError              func(err error)
-	OnStopReport         func(rep control.StopReport)
-	OnCutInputs          func(mode control.StopMode, newPhase control.SessionPhase)
-	OnAudioDuck          func(ducked bool, gain float32)
-	OnHonestActionNotice func(text string)
+	OnTranscriptDelta       func(epoch uint64, turnID, delta string)
+	OnTranscriptDone        func(epoch uint64, turnID, fullText string)
+	OnUserPartialTranscript func(epoch uint64, turnID, text string)
+	OnUserTranscript        func(epoch uint64, turnID, text string)
+	OnTurnComplete          func(epoch uint64, turnID string)
+	OnDegradedNotice        func(notice DegradedNotice)
+	OnWarning               func(reasonCode, detail string)
+	OnError                 func(err error)
+	OnStopReport            func(rep control.StopReport)
+	OnCutInputs             func(mode control.StopMode, newPhase control.SessionPhase)
+	OnAudioDuck             func(ducked bool, gain float32)
+	OnHonestActionNotice    func(text string)
 }
 
 // EngineCallbacks aliases Callbacks for compatibility with callers referencing tutor.EngineCallbacks.
@@ -1332,7 +1333,11 @@ func (e *TutorEngine) handleEvent(ev realtime.Event) {
 
 	case realtime.EventUserTranscript:
 		// Strictly read-only user speech subtitle: never routed to TTS, logs, diagnostics, or approval.
-		if e.callbacks.OnUserTranscript != nil && ev.Text != "" {
+		if ev.Partial && e.callbacks.OnUserPartialTranscript != nil && ev.Text != "" {
+			cb := e.callbacks.OnUserPartialTranscript
+			ep, tid, txt := ev.Epoch, ev.TurnID, ev.Text
+			e.enqueueCallback(func() { cb(ep, tid, txt) })
+		} else if e.callbacks.OnUserTranscript != nil && ev.Text != "" {
 			cb := e.callbacks.OnUserTranscript
 			ep, tid, txt := ev.Epoch, ev.TurnID, ev.Text
 			e.enqueueCallback(func() { cb(ep, tid, txt) })

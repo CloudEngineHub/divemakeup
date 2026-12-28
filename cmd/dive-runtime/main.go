@@ -227,13 +227,14 @@ const (
 )
 
 type stdinBootstrapPayload struct {
-	TicketPath     string  `json:"ticket_path"`
-	Prompt         string  `json:"prompt"`
-	FollowupPrompt string  `json:"followup_prompt,omitempty"`
-	MaxSteps       int     `json:"max_steps,omitempty"`
-	HasPointer     bool    `json:"has_pointer,omitempty"`
-	PointerX       float64 `json:"pointer_x,omitempty"`
-	PointerY       float64 `json:"pointer_y,omitempty"`
+	TicketPath     string                   `json:"ticket_path"`
+	Prompt         string                   `json:"prompt"`
+	FollowupPrompt string                   `json:"followup_prompt,omitempty"`
+	MaxSteps       int                      `json:"max_steps,omitempty"`
+	HasPointer     bool                     `json:"has_pointer,omitempty"`
+	PointerX       float64                  `json:"pointer_x,omitempty"`
+	PointerY       float64                  `json:"pointer_y,omitempty"`
+	RedInk         *domain.RedInkAnnotation `json:"red_ink,omitempty"`
 }
 
 func extractBootstrapUserPointer(boot stdinBootstrapPayload) *domain.Point {
@@ -245,6 +246,17 @@ func extractBootstrapUserPointer(boot stdinBootstrapPayload) *domain.Point {
 		return nil
 	}
 	return &pt
+}
+
+func extractBootstrapRedInk(boot stdinBootstrapPayload) (*domain.RedInkAnnotation, error) {
+	if boot.RedInk == nil {
+		return nil, nil
+	}
+	if err := boot.RedInk.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid red_ink annotation: %w", err)
+	}
+	cp := boot.RedInk.Clone()
+	return &cp, nil
 }
 
 func defaultAXQueryTimeoutForOS(goos string) time.Duration {
@@ -763,6 +775,7 @@ func runClassicTask(
 	approvalWait time.Duration,
 	resumeCheckpointFile, uiLang string,
 	userPointer *domain.Point,
+	redInk *domain.RedInkAnnotation,
 	prefixOpts classicPrefixCLIOpts,
 ) int {
 	shareMode, err := parseShareMode(shareModeStr)
@@ -1179,15 +1192,16 @@ func runClassicTask(
 		out := make([]grounding.Element, 0, len(snap.Elements))
 		for _, el := range snap.Elements {
 			out = append(out, grounding.Element{
-				ID:          el.ID,
-				Role:        el.Role,
-				Name:        el.Name,
-				ParentTitle: el.ParentTitle,
-				Bounds:      el.Bounds,
-				Enabled:     el.Enabled,
-				Focused:     el.Focused,
-				Sensitive:   el.Sensitive,
-				Checked:     el.Checked,
+				ID:           el.ID,
+				Role:         el.Role,
+				Name:         el.Name,
+				ParentTitle:  el.ParentTitle,
+				Bounds:       el.Bounds,
+				Enabled:      el.Enabled,
+				Focused:      el.Focused,
+				Sensitive:    el.Sensitive,
+				InWebContent: el.InWebContent,
+				Checked:      el.Checked,
 			})
 		}
 		return out, snap.Truncated
@@ -1241,6 +1255,7 @@ func runClassicTask(
 		Language:              effectiveUILang,
 		AllowSensitiveTargets: fullAutoVM,
 		UserPointer:           userPointer,
+		RedInk:                redInk,
 		ConversationMode:      effConvMode,
 		ReflectMode:           effReflectMode,
 		MaxInPrefixImages:     effMaxPrefixImgs,
@@ -1441,6 +1456,11 @@ func main() {
 			logger.Error("read stdin bootstrap failed", "err", bErr)
 			os.Exit(1)
 		}
+		redInk, riErr := extractBootstrapRedInk(boot)
+		if riErr != nil {
+			logger.Error("fail-closed: invalid stdin bootstrap red_ink", "err", riErr)
+			os.Exit(1)
+		}
 		effectiveMaxSteps := *classicMaxSteps
 		if boot.MaxSteps > 0 {
 			effectiveMaxSteps = boot.MaxSteps
@@ -1450,7 +1470,7 @@ func main() {
 			ReflectMode:      *classicReflectMode,
 			MaxPrefixImages:  *classicMaxPrefixImages,
 		}
-		os.Exit(runClassicTask(logger, *configPath, boot.TicketPath, *classicTaskID, boot.Prompt, boot.FollowupPrompt, *classicProvider, *classicEndpoint, *classicModel, *classicKeyEnv, *classicShareMode, *classicDisplayIDs, excludePIDs, effectiveMaxSteps, *classicApprovalWait, *classicResumeCheckpoint, *classicUILang, extractBootstrapUserPointer(boot), prefixOpts))
+		os.Exit(runClassicTask(logger, *configPath, boot.TicketPath, *classicTaskID, boot.Prompt, boot.FollowupPrompt, *classicProvider, *classicEndpoint, *classicModel, *classicKeyEnv, *classicShareMode, *classicDisplayIDs, excludePIDs, effectiveMaxSteps, *classicApprovalWait, *classicResumeCheckpoint, *classicUILang, extractBootstrapUserPointer(boot), redInk, prefixOpts))
 	}
 
 	if *readonlyBridge {
@@ -1483,7 +1503,7 @@ func main() {
 			ReflectMode:      *classicReflectMode,
 			MaxPrefixImages:  *classicMaxPrefixImages,
 		}
-		os.Exit(runClassicTask(logger, *configPath, *ticketFile, *classicTaskID, resolvedPrompt, "", *classicProvider, *classicEndpoint, *classicModel, *classicKeyEnv, *classicShareMode, *classicDisplayIDs, excludePIDs, *classicMaxSteps, *classicApprovalWait, *classicResumeCheckpoint, *classicUILang, nil, prefixOpts))
+		os.Exit(runClassicTask(logger, *configPath, *ticketFile, *classicTaskID, resolvedPrompt, "", *classicProvider, *classicEndpoint, *classicModel, *classicKeyEnv, *classicShareMode, *classicDisplayIDs, excludePIDs, *classicMaxSteps, *classicApprovalWait, *classicResumeCheckpoint, *classicUILang, nil, nil, prefixOpts))
 	}
 
 	if *ticketFile != "" {

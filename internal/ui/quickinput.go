@@ -102,6 +102,10 @@ type QuickInputState struct {
 	OnUndoLastTask         func()
 	OnToggleVoice          func()
 	OnOpenControlCenter    func()
+	OnCircleAsk            func()
+	HasCircleAsk           *ui.Signal[bool]
+	OnClearCircleAsk       func()
+	ParallelQAText         *ui.Signal[string]
 	OnDraftNonEmpty        func()
 	OnStop                 func()
 	OnToggleMic            func()
@@ -168,6 +172,8 @@ func NewQuickInputStateWithLang(langSig *ui.Signal[Language]) *QuickInputState {
 		RecentTasks:         ui.NewSignalFunc[[]TaskPanelRecentItem](nil, slices.Equal),
 		VoiceEnabled:        ui.NewSignal(true),
 		ShowTaskPanelFooter: ui.NewSignal(false),
+		HasCircleAsk:        ui.NewSignal(false),
+		ParallelQAText:      ui.NewSignal(""),
 		QuickSettings:       NewQuickSettingsStateWithLang(langSig),
 		EscCtrl:             NewTwoStageEscController(nil),
 		lastNonSettings:     IslandModePrompt,
@@ -607,6 +613,28 @@ func (st *QuickInputState) desiredSize(reactive bool) (int, int) {
 	}
 	if hasErr {
 		h += islandSheetOuterGap + 46 // room for a message that wraps to two lines
+	}
+	hasCircle := false
+	if st.HasCircleAsk != nil {
+		if reactive {
+			hasCircle = st.HasCircleAsk.Get()
+		} else {
+			hasCircle = st.HasCircleAsk.Peek()
+		}
+	}
+	if hasCircle && mode != IslandModeSettings {
+		h += islandSheetOuterGap + 34
+	}
+	hasParallelQA := false
+	if st.ParallelQAText != nil {
+		if reactive {
+			hasParallelQA = strings.TrimSpace(st.ParallelQAText.Get()) != ""
+		} else {
+			hasParallelQA = strings.TrimSpace(st.ParallelQAText.Peek()) != ""
+		}
+	}
+	if hasParallelQA && mode != IslandModeSettings {
+		h += islandSheetOuterGap + 42
 	}
 	if showNoAICard {
 		h += islandSheetOuterGap + islandSheetNoAICardH
@@ -1069,6 +1097,31 @@ func RenderQuickInput(state *QuickInputState) {
 				promptIn.Focus()
 			}
 
+			// Optional Circle-to-Ask trigger icon inside the glass bar.
+			if state.OnCircleAsk != nil {
+				circleLblFn := func() string {
+					return circleAskLabel(state.Lang.Get(), "trigger_btn")
+				}
+				ui.Box().Style(
+					s.Width(28),
+					s.Height(28),
+					s.Radius(999),
+					s.NoShrink(true),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Background(s.Transparent),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(tokSurfaceHover)),
+					s.Pressed(s.Scale(0.95)),
+				).Label(circleLblFn).OnClick(func() {
+					if state.OnCircleAsk != nil {
+						state.OnCircleAsk()
+					}
+				}).Children(func() {
+					renderCircleAskRingIcon(14)
+				})
+			}
+
 			// Inline Quick Settings gear button.
 			ui.Box().Style(
 				s.Width(28),
@@ -1181,6 +1234,114 @@ func RenderQuickInput(state *QuickInputState) {
 				return copyFor(state.Lang.Get()).Cancel
 			}).OnClick(closeWin).Children(func() {
 				ui.Icon(iconX).Style(s.Width(13), s.Height(13), s.TextColor(tokInkSecondary))
+			})
+		})
+
+		// Removable circled-area badge shown when a Circle-to-Ask annotation is attached to the next prompt.
+		ui.Show(func() bool {
+			if state.HasCircleAsk == nil {
+				return false
+			}
+			if state.Mode != nil && state.Mode.Get() == IslandModeSettings {
+				return false
+			}
+			return state.HasCircleAsk.Get()
+		}, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(s.Pad(0, 4)), s.Align(s.Center)).Children(func() {
+				ui.Row().Style(
+					s.Padding(s.Pad(4, 10, 4, 9)),
+					s.Gap(6),
+					s.Align(s.Center),
+					s.Radius(999),
+					s.Background(s.LightDark(s.Hex("#FEF2F2"), s.RGBA(239, 68, 68, 0.16))),
+					s.BorderWidth(1),
+					s.BorderColor(s.LightDark(s.Hex("#FECACA"), s.RGBA(239, 68, 68, 0.42))),
+				).Children(func() {
+					renderCircleAskRingIcon(12)
+					ui.Text(func() string {
+						return circleAskLabel(state.Lang.Get(), "pill_badge")
+					}).Style(
+						s.FontSize(CaptionFontSize),
+						s.FontWeight(s.Semibold),
+						s.TextColor(tokStatusDangerFg),
+						s.NoWrap(true),
+					)
+					ui.Box().Style(
+						s.Width(18),
+						s.Height(18),
+						s.Radius(999),
+						s.NoShrink(true),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(s.RGBA(239, 68, 68, 0.18))),
+					).Label(func() string {
+						return circleAskLabel(state.Lang.Get(), "pill_clear")
+					}).OnClick(func() {
+						if state.OnClearCircleAsk != nil {
+							state.OnClearCircleAsk()
+							return
+						}
+						if state.HasCircleAsk != nil {
+							state.HasCircleAsk.Set(false)
+						}
+					}).Children(func() {
+						ui.Icon(iconX).Style(s.Width(10), s.Height(10), s.TextColor(tokStatusDangerFg))
+					})
+				})
+			})
+		})
+
+		// Compact read-only Parallel QA answer callout line below the input bar.
+		ui.Show(func() bool {
+			if state.ParallelQAText == nil {
+				return false
+			}
+			if state.Mode != nil && state.Mode.Get() == IslandModeSettings {
+				return false
+			}
+			return strings.TrimSpace(state.ParallelQAText.Get()) != ""
+		}, func() {
+			ui.Row().Style(
+				quickInputDrawerShell,
+				s.Radius(rad.Card),
+				s.Padding(s.Pad(7, 10)),
+				s.Gap(8),
+				s.Align(s.Center),
+			).Material(glacierGlassMaterial(false)).Children(func() {
+				ui.Icon(iconSparkles).Style(s.Width(13), s.Height(13), s.TextColor(tokAccentInk), s.NoShrink(true))
+				ui.Text(func() string {
+					if state.ParallelQAText == nil {
+						return ""
+					}
+					return strings.TrimSpace(state.ParallelQAText.Get())
+				}).Style(
+					s.FontSize(CaptionFontSize),
+					s.FontWeight(s.Medium),
+					s.TextColor(tokInkPrimary),
+					s.Grow(1),
+					s.MinWidth(0),
+					s.MaxLines(2),
+					s.Ellipsis("…"),
+				)
+				ui.Box().Style(
+					s.Width(20),
+					s.Height(20),
+					s.Radius(10),
+					s.NoShrink(true),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(tokSurfaceHover)),
+				).Label(func() string {
+					return copyFor(state.Lang.Get()).Cancel
+				}).OnClick(func() {
+					if state.ParallelQAText != nil {
+						state.ParallelQAText.Set("")
+					}
+				}).Children(func() {
+					ui.Icon(iconX).Style(s.Width(11), s.Height(11), s.TextColor(tokInkMuted))
+				})
 			})
 		})
 

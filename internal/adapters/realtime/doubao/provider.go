@@ -626,13 +626,13 @@ func (p *Provider) handleServerEvent(connCtx context.Context, ev serverEvent, _ 
 		if ev.Delta == "" {
 			return
 		}
-		p.emitUserTranscript(ev.Delta)
+		p.emitUserTranscript(ev.Delta, true)
 
 	case "conversation.item.input_audio_transcription.completed":
 		if ev.Transcript == "" {
 			return
 		}
-		p.emitUserTranscript(ev.Transcript)
+		p.emitUserTranscript(ev.Transcript, false)
 
 	case "response.created":
 		p.mu.Lock()
@@ -910,7 +910,7 @@ func (p *Provider) isSessionReady() bool {
 	return ok
 }
 
-func (p *Provider) emitUserTranscript(text string) {
+func (p *Provider) emitUserTranscript(text string, partial bool) {
 	p.mu.Lock()
 	t := p.activeTurn
 	if t == nil || t.revoked || t.epoch <= p.maxRevokedEpoch {
@@ -927,6 +927,7 @@ func (p *Provider) emitUserTranscript(text string) {
 		ResponseID: rid,
 		ObservedAt: time.Now(),
 		Text:       text,
+		Partial:    partial,
 	})
 }
 

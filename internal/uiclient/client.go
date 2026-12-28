@@ -520,15 +520,27 @@ func (lc *LauncherClient) RevealAppInFinder(ctx context.Context) error {
 	return err
 }
 
+// ExecTaskOptions carries optional per-task deictic context (pointer anchor and/or red-ink strokes).
+type ExecTaskOptions struct {
+	Pointer *domain.Point
+	RedInk  *domain.RedInkAnnotation
+}
+
 // RunExecTask submits a user-confirmed controlled-execution task intent strictly via MsgUserIntent.
 // dive-launcher rejects it unless controlled_exec mode is already active after double confirmation.
 func (lc *LauncherClient) RunExecTask(ctx context.Context, prompt, shareMode string, displayIDs []string, maxSteps int) (ExecTaskStatus, error) {
-	return lc.RunExecTaskWithPointer(ctx, prompt, shareMode, displayIDs, maxSteps, nil)
+	return lc.RunExecTaskWithOptions(ctx, prompt, shareMode, displayIDs, maxSteps, ExecTaskOptions{})
 }
 
 // RunExecTaskWithPointer submits a controlled-execution task intent optionally carrying the
 // desktop pointer coordinates captured when the user issued a voice/PTT command ("point & speak").
 func (lc *LauncherClient) RunExecTaskWithPointer(ctx context.Context, prompt, shareMode string, displayIDs []string, maxSteps int, ptr *domain.Point) (ExecTaskStatus, error) {
+	return lc.RunExecTaskWithOptions(ctx, prompt, shareMode, displayIDs, maxSteps, ExecTaskOptions{Pointer: ptr})
+}
+
+// RunExecTaskWithOptions submits a controlled-execution task intent optionally carrying pointer
+// coordinates and/or a validated RedInkAnnotation. Invalid RedInkAnnotations fail closed before IPC.
+func (lc *LauncherClient) RunExecTaskWithOptions(ctx context.Context, prompt, shareMode string, displayIDs []string, maxSteps int, opts ExecTaskOptions) (ExecTaskStatus, error) {
 	trimmedPrompt := strings.TrimSpace(prompt)
 	if trimmedPrompt == "" {
 		return ExecTaskStatus{}, errors.New("uiclient: execution task prompt must not be empty")
@@ -540,10 +552,17 @@ func (lc *LauncherClient) RunExecTaskWithPointer(ctx context.Context, prompt, sh
 		DisplayIDs: append([]string(nil), displayIDs...),
 		MaxSteps:   maxSteps,
 	}
-	if ptr != nil && ptr.Valid() {
+	if opts.Pointer != nil && opts.Pointer.Valid() {
 		req.HasPointer = true
-		req.PointerX = ptr.X
-		req.PointerY = ptr.Y
+		req.PointerX = opts.Pointer.X
+		req.PointerY = opts.Pointer.Y
+	}
+	if opts.RedInk != nil {
+		if err := opts.RedInk.Validate(); err != nil {
+			return ExecTaskStatus{}, fmt.Errorf("uiclient: invalid red_ink annotation: %w", err)
+		}
+		cp := opts.RedInk.Clone()
+		req.RedInk = &cp
 	}
 	st, err := lc.sendIntent(ctx, req)
 	if err != nil {

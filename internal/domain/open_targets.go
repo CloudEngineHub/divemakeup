@@ -138,6 +138,14 @@ func ValidateOpenAppTarget(raw string) (clean string, highRiskShellOrAdmin bool,
 		}
 	}
 	norm := strings.Join(strings.Fields(s), " ")
+	if topic, spec, isSettingsPrefix, ok := CanonicalizeSystemSettingsTopic(norm); isSettingsPrefix {
+		if !ok {
+			return "", false, fmt.Errorf("%w: unknown system settings topic %q", ErrInvalidOpenApp, norm)
+		}
+		return topic, spec.HighRisk, nil
+	} else if ok {
+		return topic, spec.HighRisk, nil
+	}
 	lower := strings.ToLower(norm)
 	base := lower
 	for _, suf := range []string{".desktop", ".app", ".exe"} {

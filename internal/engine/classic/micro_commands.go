@@ -200,13 +200,24 @@ func LookupHybridWebFallbackURL(appName string) (string, bool) {
 // 1 step with zero LLM calls while preserving SafetyBroker risk checks (e.g. Terminal -> RiskL3HighRisk).
 func MatchDesktopMicroCommand(goal string, goos string) (domain.Action, string, bool) {
 	trimmed := strings.TrimSpace(goal)
-	if trimmed == "" || hasBoundaryQuote(trimmed) {
+	if trimmed == "" {
 		return domain.Action{}, "", false
 	}
 
 	// 1. Structured fast-click token emitted by UI badge resolver.
 	if act, summary, ok := parseFastClickToken(trimmed); ok {
 		return act, summary, true
+	}
+
+	// 1.5. Explicit @open_settings <topic> micro-command (fail-closed against closed allowlist).
+	// Checked before hasBoundaryQuote so quoted JSON arguments like `@open_settings "proxy"` work
+	// while natural-language quoted sentences remain rejected.
+	if act, summary, ok := parseOpenSettingsToken(trimmed); ok {
+		return act, summary, true
+	}
+
+	if hasBoundaryQuote(trimmed) {
+		return domain.Action{}, "", false
 	}
 
 	core := stripPolitePrefix(trimmed)
@@ -233,10 +244,18 @@ func MatchDesktopMicroCommand(goal string, goos string) (domain.Action, string, 
 		return act, summary, true
 	}
 
-	// 4. Single-step Open URL / Open App.
+	// 4. Single-step Open System Settings / Open URL / Open App.
 	if target, ok := stripSingleOpenVerb(core); ok {
 		// Reject empty or trailing multi-step clauses cleanly.
 		targetNoEndPunct := strings.TrimRight(strings.TrimSpace(target), "。！，；")
+		if act, summary, matched, isSettingsPrefix := matchSingleSystemSettings(targetNoEndPunct); isSettingsPrefix {
+			if matched {
+				return act, summary, true
+			}
+			return domain.Action{}, "", false
+		} else if matched {
+			return act, summary, true
+		}
 		if act, summary, ok := resolveMicroURLTarget(targetNoEndPunct); ok {
 			return act, summary, true
 		}
@@ -454,6 +473,85 @@ func isBoundaryQuoteRune(r rune) bool {
 func normalizeMicroCommandText(s string) string {
 	s = strings.TrimSpace(s)
 	return strings.Trim(s, "。！!？?，,、\"'“”‘’")
+}
+
+func canonicalizeOpenSettingsArg(raw string) (topic string, isSettingsPrefix bool, ok bool) {
+	norm := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(raw)), " "))
+	if norm == "" {
+		return "", false, false
+	}
+	if strings.HasPrefix(norm, "settings.") {
+		t, _, pref, found := domain.CanonicalizeSystemSettingsTopic(norm)
+		return t, pref, found
+	}
+	if t, _, _, found := domain.CanonicalizeSystemSettingsTopic("settings." + norm); found {
+		return t, false, true
+	}
+	if t, _, pref, found := domain.CanonicalizeSystemSettingsTopic(norm); found {
+		return t, pref, true
+	}
+	return "", false, false
+}
+
+func buildOpenSettingsAction(canonTopic string) (domain.Action, string, bool) {
+	cleanTopic, highRisk, err := domain.ValidateOpenAppTarget(canonTopic)
+	if err != nil {
+		return domain.Action{}, "", false
+	}
+	risk := domain.RiskL1LowImpact
+	if highRisk {
+		risk = domain.RiskL3HighRisk
+	}
+	summary := "Open settings " + cleanTopic
+	return domain.Action{
+		Kind:     domain.ActionOpenApp,
+		Text:     cleanTopic,
+		Summary:  summary,
+		BaseRisk: risk,
+	}, summary, true
+}
+
+func parseOpenSettingsToken(s string) (domain.Action, string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if !hasASCIIPrefixFold(trimmed, "@open_settings") {
+		return domain.Action{}, "", false
+	}
+	afterVerb := trimmed[len("@open_settings"):]
+	if afterVerb == "" || (afterVerb[0] != ' ' && afterVerb[0] != '\t') {
+		return domain.Action{}, "", false
+	}
+	arg := strings.TrimSpace(afterVerb)
+	if arg == "" {
+		return domain.Action{}, "", false
+	}
+	if strings.HasPrefix(arg, `"`) {
+		val, rest, err := parseJSONQuotedString(arg)
+		if err != nil || rest != "" {
+			return domain.Action{}, "", false
+		}
+		arg = val
+	}
+	canonTopic, _, ok := canonicalizeOpenSettingsArg(arg)
+	if !ok {
+		return domain.Action{}, "", false
+	}
+	return buildOpenSettingsAction(canonTopic)
+}
+
+func matchSingleSystemSettings(raw string) (domain.Action, string, bool, bool) {
+	cleaned := strings.TrimRight(strings.TrimSpace(raw), "。！!？?，,、.")
+	if cleaned == "" {
+		return domain.Action{}, "", false, false
+	}
+	topic, _, isSettingsPrefix, ok := domain.CanonicalizeSystemSettingsTopic(cleaned)
+	if !ok {
+		return domain.Action{}, "", false, isSettingsPrefix
+	}
+	act, summary, valid := buildOpenSettingsAction(topic)
+	if !valid {
+		return domain.Action{}, "", false, isSettingsPrefix
+	}
+	return act, summary, true, isSettingsPrefix
 }
 
 func parseFastClickToken(s string) (domain.Action, string, bool) {

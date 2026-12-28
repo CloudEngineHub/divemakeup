@@ -675,6 +675,15 @@ func (e *windowsExecutor) ExecuteWithProgress(ctx context.Context, act domain.Ac
 		if err != nil {
 			return domain.OutcomeRejected, broker.ExecProgress{}, err
 		}
+		if spec, ok := domain.LookupSystemSettingsTopic(cleanApp); ok {
+			if spec.WindowsURI == "" {
+				return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("windows open_app: system settings topic %q has no URI", cleanApp)
+			}
+			if err := shellExecuteOpen(spec.WindowsURI); err != nil {
+				return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("windows open_app: %w", err)
+			}
+			return domain.OutcomeSubmitted, broker.ExecProgress{}, nil
+		}
 		resolved, err := resolveWindowsAppPath(cleanApp)
 		if err != nil {
 			return domain.OutcomeFailed, broker.ExecProgress{}, err

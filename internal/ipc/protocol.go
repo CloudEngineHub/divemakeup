@@ -522,29 +522,30 @@ type UndoActionResponse struct {
 
 // UserIntentRequest is accepted ONLY by cmd/dive-launcher's local control server from RoleUI.
 type UserIntentRequest struct {
-	Action              string   `json:"action"` // "status" | "enable_execution" | "disable_execution" | "emergency_stop" | "set_approval_tier" | "set_window_lock" | "open_os_execution_settings" | "local_llm_status" | "local_llm_download" | "local_llm_cancel" | "local_llm_start" | "local_llm_stop" | "local_stt_download" | "local_stt_cancel_download" | "local_stt_start" | "local_stt_stop" | "reveal_app_in_finder" | "run_exec_task" | "exec_task_status" | "cancel_exec_task"
-	ConsentAcknowledged bool     `json:"consent_acknowledged,omitempty"`
-	ApprovalTier        string   `json:"approval_tier,omitempty"`
-	WindowLockEnabled   bool     `json:"window_lock_enabled,omitempty"`
-	STTModelID          string   `json:"stt_model_id,omitempty"`
-	Target              string   `json:"target,omitempty"`
-	WantBrokerTicket    bool     `json:"want_broker_ticket,omitempty"`
-	ModelID             string   `json:"model_id,omitempty"`
-	CustomGGUFPath      string   `json:"custom_gguf_path,omitempty"`
-	CustomMMProjPath    string   `json:"custom_mmproj_path,omitempty"`
-	Accelerator         string   `json:"accelerator,omitempty"`
-	Port                int      `json:"port,omitempty"`
-	ContextSize         int      `json:"context_size,omitempty"`
-	UseMirror           bool     `json:"use_mirror,omitempty"`
-	Prompt              string   `json:"prompt,omitempty"`
-	ShareMode           string   `json:"share_mode,omitempty"`
-	DisplayIDs          []string `json:"display_ids,omitempty"`
-	MaxSteps            int      `json:"max_steps,omitempty"`
-	JobID               string   `json:"job_id,omitempty"`
-	ResumeTaskID        string   `json:"resume_task_id,omitempty"`
-	HasPointer          bool     `json:"has_pointer,omitempty"`
-	PointerX            float64  `json:"pointer_x,omitempty"`
-	PointerY            float64  `json:"pointer_y,omitempty"`
+	Action              string                   `json:"action"` // "status" | "enable_execution" | "disable_execution" | "emergency_stop" | "set_approval_tier" | "set_window_lock" | "open_os_execution_settings" | "local_llm_status" | "local_llm_download" | "local_llm_cancel" | "local_llm_start" | "local_llm_stop" | "local_stt_download" | "local_stt_cancel_download" | "local_stt_start" | "local_stt_stop" | "reveal_app_in_finder" | "run_exec_task" | "exec_task_status" | "cancel_exec_task"
+	ConsentAcknowledged bool                     `json:"consent_acknowledged,omitempty"`
+	ApprovalTier        string                   `json:"approval_tier,omitempty"`
+	WindowLockEnabled   bool                     `json:"window_lock_enabled,omitempty"`
+	STTModelID          string                   `json:"stt_model_id,omitempty"`
+	Target              string                   `json:"target,omitempty"`
+	WantBrokerTicket    bool                     `json:"want_broker_ticket,omitempty"`
+	ModelID             string                   `json:"model_id,omitempty"`
+	CustomGGUFPath      string                   `json:"custom_gguf_path,omitempty"`
+	CustomMMProjPath    string                   `json:"custom_mmproj_path,omitempty"`
+	Accelerator         string                   `json:"accelerator,omitempty"`
+	Port                int                      `json:"port,omitempty"`
+	ContextSize         int                      `json:"context_size,omitempty"`
+	UseMirror           bool                     `json:"use_mirror,omitempty"`
+	Prompt              string                   `json:"prompt,omitempty"`
+	ShareMode           string                   `json:"share_mode,omitempty"`
+	DisplayIDs          []string                 `json:"display_ids,omitempty"`
+	MaxSteps            int                      `json:"max_steps,omitempty"`
+	JobID               string                   `json:"job_id,omitempty"`
+	ResumeTaskID        string                   `json:"resume_task_id,omitempty"`
+	HasPointer          bool                     `json:"has_pointer,omitempty"`
+	PointerX            float64                  `json:"pointer_x,omitempty"`
+	PointerY            float64                  `json:"pointer_y,omitempty"`
+	RedInk              *domain.RedInkAnnotation `json:"red_ink,omitempty"`
 }
 
 // UserIntentResponse reports launcher mode, optional freshly provisioned RoleUI broker ticket,

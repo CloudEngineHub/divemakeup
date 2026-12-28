@@ -188,3 +188,29 @@ func TestAXWebAreaHelpersAndPrioritization(t *testing.T) {
 		t.Fatalf("expected balanced Top-40 (1 sensitive + 15 web + 24 chrome), got web=%d chrome=%d", top40Web, top40Chrome)
 	}
 }
+
+func TestIsWebContentWindowsUIANode(t *testing.T) {
+	cases := []struct {
+		name        string
+		controlType int32
+		className   string
+		want        bool
+	}{
+		{name: "UIA_DocumentControlTypeId", controlType: 50030, className: "", want: true},
+		{name: "Chrome render host", controlType: 0, className: "Chrome_RenderWidgetHostHWND", want: true},
+		{name: "Chrome render host lowercase", controlType: 0, className: "  chrome_renderwidgethosthwnd ", want: true},
+		{name: "Firefox compositor", controlType: 0, className: "MozillaCompositorWindowClass", want: true},
+		{name: "IE/Trident server", controlType: 0, className: "Internet Explorer_Server", want: true},
+		{name: "CEF browser window", controlType: 0, className: "CefBrowserWindow", want: true},
+		{name: "WebView2 exact", controlType: 0, className: "WebView2", want: true},
+		{name: "WebView2 class prefix", controlType: 0, className: "Microsoft.Web.WebView2", want: true},
+		{name: "Normal Win32 Button", controlType: 50000, className: "Button", want: false},
+		{name: "Normal Chrome window chrome", controlType: 50032, className: "Chrome_WidgetWin_1", want: false},
+		{name: "Empty", controlType: 0, className: "", want: false},
+	}
+	for _, tc := range cases {
+		if got := isWebContentWindowsUIANode(tc.controlType, tc.className); got != tc.want {
+			t.Fatalf("%s: isWebContentWindowsUIANode(%d, %q) = %v, want %v", tc.name, tc.controlType, tc.className, got, tc.want)
+		}
+	}
+}

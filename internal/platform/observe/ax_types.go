@@ -36,15 +36,16 @@ var (
 // UIElement is a strictly read-only accessibility/UIA node snapshot.
 // Password/secure fields are excluded and text values inside input fields are NEVER captured.
 type UIElement struct {
-	ID          string      `json:"id"`
-	Role        string      `json:"role"`
-	Name        string      `json:"name"`
-	ParentTitle string      `json:"parent_title,omitempty"`
-	Bounds      domain.Rect `json:"bounds"`
-	Enabled     bool        `json:"enabled"`
-	Focused     bool        `json:"focused"`
-	Sensitive   bool        `json:"sensitive"`
-	Checked     *bool       `json:"checked,omitempty"`
+	ID           string      `json:"id"`
+	Role         string      `json:"role"`
+	Name         string      `json:"name"`
+	ParentTitle  string      `json:"parent_title,omitempty"`
+	Bounds       domain.Rect `json:"bounds"`
+	Enabled      bool        `json:"enabled"`
+	Focused      bool        `json:"focused"`
+	Sensitive    bool        `json:"sensitive"`
+	InWebContent bool        `json:"in_web_content,omitempty"`
+	Checked      *bool       `json:"checked,omitempty"`
 }
 
 // AXElement aliases UIElement for callers referencing focused accessibility controls.
@@ -193,6 +194,24 @@ func (r *BoundedAXRunner) DroppedCount() int {
 
 func isWebAreaAXRole(role string) bool {
 	return strings.EqualFold(strings.TrimSpace(role), "AXWebArea")
+}
+
+// isWebContentWindowsUIANode reports whether a Windows UIA/Win32 node represents embedded web content.
+// Control type 50030 is UIA_DocumentControlTypeId.
+func isWebContentWindowsUIANode(controlType int32, className string) bool {
+	if controlType == 50030 {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(className))
+	switch lower {
+	case "chrome_renderwidgethosthwnd",
+		"mozillacompositorwindowclass",
+		"internet explorer_server",
+		"cefbrowserwindow",
+		"webview2":
+		return true
+	}
+	return strings.Contains(lower, "webview2")
 }
 
 func isDeepAXContainerRole(role string) bool {

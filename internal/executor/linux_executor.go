@@ -240,6 +240,9 @@ func (e *linuxExecutor) ExecuteWithProgress(ctx context.Context, act domain.Acti
 		}
 		e.setAutomation(true)
 		defer e.setAutomation(false)
+		if spec, ok := domain.LookupSystemSettingsTopic(cleanApp); ok {
+			return e.executeLinuxSystemSettings(ctx, cleanApp, spec)
+		}
 		candidates := []string{cleanApp}
 		if lower := strings.ToLower(cleanApp); lower != cleanApp {
 			candidates = append(candidates, lower)
@@ -598,4 +601,80 @@ func resolveTrustedLinuxBrowserPath(cleanBrowser string, searchDirs, trustedPref
 		}
 	}
 	return "", fmt.Errorf("linux open_url: trusted executable for browser %q not found", cleanBrowser)
+}
+
+func (e *linuxExecutor) executeLinuxSystemSettings(ctx context.Context, cleanApp string, spec domain.SystemSettingsSpec) (domain.Outcome, broker.ExecProgress, error) {
+	var lastErr error
+	allNotFound := true
+	attemptedAny := false
+	for _, cand := range spec.LinuxCandidates {
+		if len(cand) == 0 || cand[0] == "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			if attemptedAny {
+				return domain.OutcomeUnknown, broker.ExecProgress{}, fmt.Errorf("linux open_app timed out or canceled for %q: %w", cleanApp, err)
+			}
+			return domain.OutcomeNotStarted, broker.ExecProgress{}, err
+		}
+		binPath, lookErr := exec.LookPath(cand[0])
+		if lookErr != nil {
+			lastErr = lookErr
+			if !errors.Is(lookErr, exec.ErrNotFound) {
+				allNotFound = false
+			}
+			continue
+		}
+		if cand[0] != "gtk-launch" && cand[0] != "gio" {
+			// Direct GUI binaries (gnome-control-center, systemsettings, etc.) stay alive
+			// until the user closes the window; launch them detached so openAppLaunchAttemptTimeout
+			// never kills the Settings window or returns OutcomeUnknown.
+			if err := ctx.Err(); err != nil {
+				if attemptedAny {
+					return domain.OutcomeUnknown, broker.ExecProgress{}, fmt.Errorf("linux open_app timed out or canceled for %q: %w", cleanApp, err)
+				}
+				return domain.OutcomeNotStarted, broker.ExecProgress{}, err
+			}
+			attemptedAny = true
+			cmd := exec.Command(binPath, cand[1:]...)
+			cmd.Stdin = nil
+			cmd.Stdout = nil
+			cmd.Stderr = nil
+			if err := cmd.Start(); err != nil {
+				lastErr = err
+				if !errors.Is(err, exec.ErrNotFound) {
+					allNotFound = false
+				}
+				continue
+			}
+			go func() { _ = cmd.Wait() }()
+			return domain.OutcomeSubmitted, broker.ExecProgress{}, nil
+		}
+		attemptedAny = true
+		out, err := runCommandNoPipeOutput(ctx, openAppLaunchAttemptTimeout, false, cand[0], cand[1:]...)
+		if err == nil {
+			return domain.OutcomeSubmitted, broker.ExecProgress{}, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return domain.OutcomeUnknown, broker.ExecProgress{}, fmt.Errorf("linux open_app timed out or canceled for %q: %w", cleanApp, err)
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			continue
+		}
+		lowOut := strings.ToLower(strings.TrimSpace(out))
+		if lowOut == "" ||
+			(!strings.Contains(lowOut, "no such application") &&
+				!strings.Contains(lowOut, "unable to find") &&
+				!strings.Contains(lowOut, "not found")) {
+			allNotFound = false
+		}
+	}
+	if lastErr == nil {
+		return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("linux open_app failed for %q [open_app_not_found]: no settings candidates available", cleanApp)
+	}
+	if allNotFound {
+		return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("linux open_app failed for %q [open_app_not_found]: %w", cleanApp, lastErr)
+	}
+	return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("linux open_app failed for %q: %w", cleanApp, lastErr)
 }

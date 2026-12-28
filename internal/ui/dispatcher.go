@@ -16,6 +16,7 @@ const (
 	WindowRoleOnboarding WindowRole = "onboarding"
 	WindowRoleReplay     WindowRole = "replay"
 	WindowRoleSandbox    WindowRole = "sandbox"
+	WindowRoleCircleAsk  WindowRole = "circleask"
 )
 
 const maxQueuedPerWindow = 128

@@ -22,6 +22,9 @@ import (
 type V041ControlSection struct {
 	TogglePTTShortcut        *ui.Signal[ui.KeyShortcut]
 	EmergencyStopShortcut    *ui.Signal[ui.KeyShortcut]
+	CircleAskShortcut        *ui.Signal[ui.KeyShortcut]
+	CircleAskDisabled        *ui.Signal[bool]
+	SpeculativeModelPrefill  *ui.Signal[bool]
 	ShortcutStatusText       *ui.Signal[string]
 	ShortcutStatusError      *ui.Signal[bool]
 	ShortcutTesting          *ui.Signal[bool]
@@ -62,6 +65,9 @@ func NewV041ControlSection(cfg config.Config) *V041ControlSection {
 	return &V041ControlSection{
 		TogglePTTShortcut:        ui.NewSignal(parseShortcutOrDefault(cfg.UI.EffectiveTogglePTTHotkey(), config.DefaultTogglePTTHotkey)),
 		EmergencyStopShortcut:    ui.NewSignal(parseShortcutOrDefault(cfg.UI.EffectiveEmergencyStopHotkey(), config.DefaultEmergencyStopHotkey)),
+		CircleAskShortcut:        ui.NewSignal(parseShortcutOrDefault(cfg.UI.CircleAskHotkey, config.DefaultCircleAskHotkey)),
+		CircleAskDisabled:        ui.NewSignal(cfg.UI.CircleAskHotkeyDisabled),
+		SpeculativeModelPrefill:  ui.NewSignal(cfg.UI.SpeculativeModelPrefill),
 		ShortcutStatusText:       ui.NewSignal(""),
 		ShortcutStatusError:      ui.NewSignal(false),
 		ShortcutTesting:          ui.NewSignal(false),
@@ -87,6 +93,15 @@ func (sec *V041ControlSection) SyncFromConfig(cfg config.Config) {
 	}
 	sec.TogglePTTShortcut.Set(parseShortcutOrDefault(cfg.UI.EffectiveTogglePTTHotkey(), config.DefaultTogglePTTHotkey))
 	sec.EmergencyStopShortcut.Set(parseShortcutOrDefault(cfg.UI.EffectiveEmergencyStopHotkey(), config.DefaultEmergencyStopHotkey))
+	if sec.CircleAskShortcut != nil {
+		sec.CircleAskShortcut.Set(parseShortcutOrDefault(cfg.UI.CircleAskHotkey, config.DefaultCircleAskHotkey))
+	}
+	if sec.CircleAskDisabled != nil {
+		sec.CircleAskDisabled.Set(cfg.UI.CircleAskHotkeyDisabled)
+	}
+	if sec.SpeculativeModelPrefill != nil {
+		sec.SpeculativeModelPrefill.Set(cfg.UI.SpeculativeModelPrefill)
+	}
 	sec.ShortcutStatusText.Set("")
 	sec.ShortcutStatusError.Set(false)
 	if sec.ShortcutTestPassed != nil {
@@ -137,6 +152,28 @@ func (sec *V041ControlSection) ApplyToConfig(cfg *config.Config) {
 		}
 	} else {
 		cfg.UI.EmergencyStopHotkey = config.DefaultEmergencyStopHotkey
+	}
+
+	if sec.CircleAskDisabled != nil {
+		cfg.UI.CircleAskHotkeyDisabled = sec.CircleAskDisabled.Get()
+	}
+	if sec.CircleAskShortcut != nil {
+		if ks := sec.CircleAskShortcut.Get(); !ks.IsZero() {
+			acc := ks.Accelerator()
+			switch {
+			case config.SameHostHotkey(acc, cfg.UI.CircleAskHotkey) && strings.TrimSpace(cfg.UI.CircleAskHotkey) != "":
+				// Preserve existing portable accelerator string untouched.
+			case config.SameHostHotkey(acc, config.DefaultCircleAskHotkey):
+				cfg.UI.CircleAskHotkey = config.DefaultCircleAskHotkey
+			default:
+				cfg.UI.CircleAskHotkey = acc
+			}
+		} else {
+			cfg.UI.CircleAskHotkey = config.DefaultCircleAskHotkey
+		}
+	}
+	if sec.SpeculativeModelPrefill != nil {
+		cfg.UI.SpeculativeModelPrefill = sec.SpeculativeModelPrefill.Get()
 	}
 }
 
@@ -282,6 +319,12 @@ func (sec *V041ControlSection) resetDefaultShortcuts(lang Language) {
 	}
 	sec.TogglePTTShortcut.Set(parseShortcutOrDefault(config.DefaultTogglePTTHotkey, config.DefaultTogglePTTHotkey))
 	sec.EmergencyStopShortcut.Set(parseShortcutOrDefault(config.DefaultEmergencyStopHotkey, config.DefaultEmergencyStopHotkey))
+	if sec.CircleAskShortcut != nil {
+		sec.CircleAskShortcut.Set(parseShortcutOrDefault(config.DefaultCircleAskHotkey, config.DefaultCircleAskHotkey))
+	}
+	if sec.CircleAskDisabled != nil {
+		sec.CircleAskDisabled.Set(false)
+	}
 	sec.ShortcutStatusError.Set(false)
 	sec.ShortcutStatusText.Set(v041Text(lang, "defaults_restored"))
 	if sec.ShortcutTestPassed != nil {
@@ -465,6 +508,11 @@ func (sec *V041ControlSection) ApplyFallbackShortcut(acc string, lang Language) 
 			return fail()
 		}
 	}
+	if sec.CircleAskShortcut != nil && (sec.CircleAskDisabled == nil || !sec.CircleAskDisabled.Get()) {
+		if circle := sec.CircleAskShortcut.Get(); !circle.IsZero() && config.HotkeysCollide(acc, circle.Accelerator()) {
+			return fail()
+		}
+	}
 	ks, err := ui.ParseKeyShortcut(acc)
 	if err != nil || ks.IsZero() {
 		return fail()
@@ -568,6 +616,12 @@ func renderInteractiveShortcutsCard(state *SettingsState, c Copy) {
 				if stop := sec.EmergencyStopShortcut.Get(); !stop.IsZero() && config.HotkeysCollide(acc, stop.Accelerator()) {
 					sec.MarkShortcutConflict(config.ErrHotkeyCollision.Error(), state.Lang.Get())
 					return config.ErrHotkeyCollision
+				}
+				if sec.CircleAskShortcut != nil && (sec.CircleAskDisabled == nil || !sec.CircleAskDisabled.Get()) {
+					if circle := sec.CircleAskShortcut.Get(); !circle.IsZero() && config.HotkeysCollide(acc, circle.Accelerator()) {
+						sec.MarkShortcutConflict(config.ErrHotkeyCollision.Error(), state.Lang.Get())
+						return config.ErrHotkeyCollision
+					}
 				}
 				return nil
 			}).
@@ -689,6 +743,11 @@ func renderInteractiveShortcutsCard(state *SettingsState, c Copy) {
 				if ptt := sec.TogglePTTShortcut.Get(); !ptt.IsZero() && config.HotkeysCollide(ptt.Accelerator(), acc) {
 					return config.ErrHotkeyCollision
 				}
+				if sec.CircleAskShortcut != nil && (sec.CircleAskDisabled == nil || !sec.CircleAskDisabled.Get()) {
+					if circle := sec.CircleAskShortcut.Get(); !circle.IsZero() && config.HotkeysCollide(circle.Accelerator(), acc) {
+						return config.ErrHotkeyCollision
+					}
+				}
 				return nil
 			}).
 			OnChange(func() {
@@ -704,6 +763,85 @@ func renderInteractiveShortcutsCard(state *SettingsState, c Copy) {
 				sec.ShortcutStatusError.Set(false)
 			})
 	})
+
+	if sec.CircleAskShortcut != nil {
+		renderGlacierDivider()
+
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
+			ui.Text(func() string {
+				return circleAskLabel(state.Lang.Get(), "hotkey_title")
+			}).Style(styleBodyLabel)
+			ui.Spacer()
+			ui.Dynamic(func() {
+				curLang := state.Lang.Get()
+				disabled := sec.CircleAskDisabled != nil && sec.CircleAskDisabled.Get()
+				if disabled {
+					ui.Text(circleAskLabel(curLang, "hotkey_disabled_hint")).Style(styleMutedCaption)
+					enableLbl := circleAskLabel(curLang, "hotkey_enable")
+					ui.Row().Style(styleGhostPillBtn, style.NoShrink(true)).Label(enableLbl).OnClick(func() {
+						if sec.CircleAskDisabled != nil {
+							sec.CircleAskDisabled.Set(false)
+						}
+						if sec.CircleAskShortcut.Get().IsZero() {
+							sec.CircleAskShortcut.Set(parseShortcutOrDefault(config.DefaultCircleAskHotkey, config.DefaultCircleAskHotkey))
+						}
+						sec.ShortcutStatusText.Set("")
+						sec.ShortcutStatusError.Set(false)
+					}).Children(func() {
+						ui.Text(enableLbl).Style(style.FontSize(12), style.FontWeight(style.Medium), style.TextColor(tokInkPrimary), style.NoWrap(true))
+					})
+					return
+				}
+				ui.ShortcutRecorder(sec.CircleAskShortcut).
+					Label(circleAskLabel(curLang, "hotkey_title")).
+					OnRecording(onRec).
+					Validate(func(k ui.KeyShortcut) error {
+						if k.IsZero() {
+							return nil
+						}
+						acc := k.Accelerator()
+						if err := config.ValidateHotkey(acc); err != nil {
+							sec.ShortcutStatusError.Set(true)
+							sec.ShortcutStatusText.Set(err.Error())
+							return err
+						}
+						if conflict, owner := config.DetectHotkeyConflict(acc); conflict {
+							sec.MarkShortcutConflict(owner, state.Lang.Get())
+							return fmt.Errorf("conflicts with %s", owner)
+						}
+						if ptt := sec.TogglePTTShortcut.Get(); !ptt.IsZero() && config.HotkeysCollide(ptt.Accelerator(), acc) {
+							sec.MarkShortcutConflict(config.ErrHotkeyCollision.Error(), state.Lang.Get())
+							return config.ErrHotkeyCollision
+						}
+						if stop := sec.EmergencyStopShortcut.Get(); !stop.IsZero() && config.HotkeysCollide(stop.Accelerator(), acc) {
+							sec.MarkShortcutConflict(config.ErrHotkeyCollision.Error(), state.Lang.Get())
+							return config.ErrHotkeyCollision
+						}
+						return nil
+					}).
+					OnChange(func() {
+						if sec.CircleAskShortcut.Get().IsZero() {
+							if sec.CircleAskDisabled != nil {
+								sec.CircleAskDisabled.Set(true)
+							}
+							sec.CircleAskShortcut.Set(parseShortcutOrDefault(config.DefaultCircleAskHotkey, config.DefaultCircleAskHotkey))
+						}
+						sec.ShortcutStatusText.Set("")
+						sec.ShortcutStatusError.Set(false)
+					})
+				disableLbl := circleAskLabel(curLang, "hotkey_disable")
+				ui.Row().Style(styleGhostPillBtn, style.NoShrink(true)).Label(disableLbl).OnClick(func() {
+					if sec.CircleAskDisabled != nil {
+						sec.CircleAskDisabled.Set(true)
+					}
+					sec.ShortcutStatusText.Set("")
+					sec.ShortcutStatusError.Set(false)
+				}).Children(func() {
+					ui.Text(disableLbl).Style(style.FontSize(12), style.FontWeight(style.Medium), style.TextColor(tokInkSecondary), style.NoWrap(true))
+				})
+			})
+		})
+	}
 
 	renderGlacierDivider()
 
@@ -736,6 +874,23 @@ func renderInteractiveShortcutsCard(state *SettingsState, c Copy) {
 			ui.Text(resetLabel).Style(style.FontSize(12), style.FontWeight(style.Medium), style.TextColor(tokInkPrimary), style.NoWrap(true))
 		})
 	})
+
+	if sec.SpeculativeModelPrefill != nil {
+		renderGlacierDivider()
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(12)).Children(func() {
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+				ui.Text(func() string {
+					return circleAskLabel(state.Lang.Get(), "spec_prefill_title")
+				}).Style(styleBodyLabel)
+				ui.Text(func() string {
+					return circleAskLabel(state.Lang.Get(), "spec_prefill_desc")
+				}).Style(styleMutedCaption)
+			})
+			ui.Switch(sec.SpeculativeModelPrefill, "").Label(func() string {
+				return circleAskLabel(state.Lang.Get(), "spec_prefill_title")
+			})
+		})
+	}
 }
 
 func renderAboutUpdateCard(ctx *ui.Context, state *SettingsState, openURL func(string)) {
@@ -1013,6 +1168,136 @@ func RebindGlobalShortcutPairAtomically(
 		finalStop = newStop
 	}
 	return finalPTT, finalStop, nil
+}
+
+// RebindGlobalShortcutTripleAtomically performs a two-phase atomic commit across Toggle PTT,
+// Emergency Stop, and optional Circle-to-Ask shortcuts (newCircle == "" disables Circle-to-Ask).
+// On any validation or registration failure, all newly registered bindings are rolled back and
+// all previous active bindings remain intact.
+func RebindGlobalShortcutTripleAtomically(
+	reg shortcutRegistrar,
+	oldPTT, oldStop, oldCircle,
+	newPTT, newStop, newCircle string,
+	pttFn, stopFn, circleFn func(),
+) (activePTT, activeStop, activeCircle string, err error) {
+	oldPTT = strings.TrimSpace(oldPTT)
+	oldStop = strings.TrimSpace(oldStop)
+	oldCircle = strings.TrimSpace(oldCircle)
+	newPTT = strings.TrimSpace(newPTT)
+	newStop = strings.TrimSpace(newStop)
+	newCircle = strings.TrimSpace(newCircle)
+
+	circleDisabled := newCircle == ""
+	if err := config.ValidateHotkeyTriple(newPTT, newStop, newCircle, circleDisabled); err != nil {
+		return oldPTT, oldStop, oldCircle, err
+	}
+	if newPTT == "" {
+		newPTT = config.DefaultTogglePTTHotkey
+	}
+	if newStop == "" {
+		newStop = config.DefaultEmergencyStopHotkey
+	}
+
+	type bindingSlot struct {
+		oldAcc string
+		newAcc string
+		fn     func()
+		same   bool
+	}
+	sameAcc := func(a, b string) bool {
+		if a == "" && b == "" {
+			return true
+		}
+		if a == "" || b == "" {
+			return false
+		}
+		return a == b || config.SameHostHotkey(a, b)
+	}
+	slots := [3]bindingSlot{
+		{oldAcc: oldPTT, newAcc: newPTT, fn: pttFn, same: sameAcc(oldPTT, newPTT)},
+		{oldAcc: oldStop, newAcc: newStop, fn: stopFn, same: sameAcc(oldStop, newStop)},
+		{oldAcc: oldCircle, newAcc: newCircle, fn: circleFn, same: sameAcc(oldCircle, newCircle)},
+	}
+
+	crossSwap := false
+	for i := range slots {
+		if slots[i].same || slots[i].newAcc == "" {
+			continue
+		}
+		for j := range slots {
+			if i == j || slots[j].oldAcc == "" {
+				continue
+			}
+			if config.SameHostHotkey(slots[i].newAcc, slots[j].oldAcc) {
+				crossSwap = true
+				break
+			}
+		}
+		if crossSwap {
+			break
+		}
+	}
+
+	if crossSwap {
+		var unregisteredOld []bindingSlot
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+				unregisteredOld = append(unregisteredOld, sl)
+			}
+		}
+		var registeredNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if err := reg.Register(sl.newAcc, sl.fn); err != nil {
+				for _, acc := range registeredNew {
+					reg.Unregister(acc)
+				}
+				for _, old := range unregisteredOld {
+					_ = reg.Register(old.oldAcc, old.fn)
+				}
+				return oldPTT, oldStop, oldCircle, err
+			}
+			registeredNew = append(registeredNew, sl.newAcc)
+		}
+	} else {
+		// Phase 1: Register ALL changed new bindings BEFORE unregistering ANY old binding.
+		var registeredNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if err := reg.Register(sl.newAcc, sl.fn); err != nil {
+				for _, acc := range registeredNew {
+					reg.Unregister(acc)
+				}
+				return oldPTT, oldStop, oldCircle, err
+			}
+			registeredNew = append(registeredNew, sl.newAcc)
+		}
+		// Phase 2: Unregister all replaced or disabled old bindings.
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+			}
+		}
+	}
+
+	finalPTT := oldPTT
+	if !slots[0].same {
+		finalPTT = newPTT
+	}
+	finalStop := oldStop
+	if !slots[1].same {
+		finalStop = newStop
+	}
+	finalCircle := oldCircle
+	if !slots[2].same {
+		finalCircle = newCircle
+	}
+	return finalPTT, finalStop, finalCircle, nil
 }
 
 // isNonFatalShortcutPlatformError reports whether err indicates the OS desktop environment or

@@ -48,11 +48,11 @@ func (r *recordingAudioSink) Interrupt(_ uint64) error { return nil }
 func (r *recordingAudioSink) PlayedDuration() time.Duration { return 0 }
 
 func TestV0710_VersionBump(t *testing.T) {
-	if AppVersion != "0.10.1" {
-		t.Fatalf("AppVersion = %q, want 0.10.1", AppVersion)
+	if AppVersion != "0.10.2" {
+		t.Fatalf("AppVersion = %q, want 0.10.2", AppVersion)
 	}
-	if defaultQuickSettingsVer != "v0.10.1" {
-		t.Fatalf("defaultQuickSettingsVer = %q, want v0.10.1", defaultQuickSettingsVer)
+	if defaultQuickSettingsVer != "v0.10.2" {
+		t.Fatalf("defaultQuickSettingsVer = %q, want v0.10.2", defaultQuickSettingsVer)
 	}
 }
 
@@ -253,7 +253,7 @@ func TestV0710_MCPQuickCopyTrayCostAndOpenAITierFallback(t *testing.T) {
 			copied = snip
 			return nil
 		}
-		tt := mygoui.NewTester(func() { RenderSettings(st) }, 920, 1280)
+		tt := mygoui.NewTester(func() { RenderSettings(st) }, 920, 1600)
 		defer tt.Close()
 		tt.Frame()
 		if !tt.HasText("Antigravity (agy)") || !tt.HasText("Copy config") {

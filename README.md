@@ -180,9 +180,9 @@ make bench
 make visual-offline
 
 # Local installers
-VERSION=0.10.1 ARCH=arm64 ./scripts/package_macos.sh
-VERSION=0.10.1 ARCH=amd64 ./scripts/package_windows.sh
-VERSION=0.10.1 ARCH=amd64 ./scripts/package_linux.sh
+VERSION=0.10.2 ARCH=arm64 ./scripts/package_macos.sh
+VERSION=0.10.2 ARCH=amd64 ./scripts/package_windows.sh
+VERSION=0.10.2 ARCH=amd64 ./scripts/package_linux.sh
 ```
 
 </details>

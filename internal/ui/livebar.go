@@ -269,6 +269,7 @@ type LiveBarState struct {
 	OnLatchPTT               func()
 	OnAbortPTT               func()
 	OnOpenInput              func()
+	OnCircleAsk              func()
 	OnOpenIslandSheet        func(initialMode IslandSheetMode)
 	OnStartLive              func()
 	OnOpenSetting            func()
@@ -1623,6 +1624,33 @@ func RenderLiveBar(state *LiveBarState) {
 						ui.Icon(qsGearIconSVG).Style(s.Width(14), s.Height(14), s.TextColor(tokSkyMuted))
 					})
 
+					// Subtle Circle-to-Ask button (only rendered when wired so legacy/nil-callback geometry stays unchanged).
+					if state.OnCircleAsk != nil {
+						circleLbl := func() string {
+							return circleAskLabel(state.Lang.Get(), "trigger_btn")
+						}
+						ui.Box().Style(
+							s.Width(26),
+							s.Height(26),
+							s.Radius(999),
+							s.NoShrink(true),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(tokSurfaceHover)),
+							s.Pressed(s.Scale(0.95)),
+						).Label(circleLbl).OnClick(func() {
+							if state.MenuOpen != nil {
+								state.MenuOpen.Set(false)
+							}
+							if state.OnCircleAsk != nil {
+								state.OnCircleAsk()
+							}
+						}).Children(func() {
+							renderCircleAskRingIcon(14)
+						})
+					}
+
 					// Fixed right-hand 32×32 action slot: accent Mic circle when idle; the stronger CTA circle
 					// carries Send while voice is active and Stop while busy.
 					var pressAt time.Time
@@ -1938,6 +1966,22 @@ func RenderLiveBar(state *LiveBarState) {
 						ui.Text(c.Stop).Style(s.FontSize(CaptionFontSize), s.FontWeight(s.Semibold), s.TextColor(tokStatusDangerFg), s.NoWrap(true))
 					})
 				})
+
+				// Optional Circle-to-Ask icon button in legacy 520px bar.
+				if state.OnCircleAsk != nil {
+					ui.Box().Style(styleIconCircleBtn).Label(func() string {
+						return circleAskLabel(state.Lang.Get(), "trigger_btn")
+					}).OnClick(func() {
+						if state.MenuOpen != nil {
+							state.MenuOpen.Set(false)
+						}
+						if state.OnCircleAsk != nil {
+							state.OnCircleAsk()
+						}
+					}).Children(func() {
+						renderCircleAskRingIcon(15)
+					})
+				}
 
 				// Circular Quick Ask icon button.
 				ui.Box().Style(styleIconCircleBtn).Label(func() string {

@@ -184,6 +184,47 @@ func isToggleAXRole(role string) bool {
 	}
 }
 
+func isAXElementInWebArea(elem uintptr, maxHops int) bool {
+	if elem == 0 || axCopyAttributeValue == nil || maxHops <= 0 {
+		return false
+	}
+	if isWebAreaAXRole(readAXStringAttr(elem, "AXRole")) {
+		return true
+	}
+	parentAttr := makeCFString("AXParent")
+	if parentAttr == 0 {
+		return false
+	}
+	defer darwinAXCFRelease(parentAttr)
+
+	cur := elem
+	ownsCur := false
+	defer func() {
+		if ownsCur && cur != 0 {
+			darwinAXCFRelease(cur)
+		}
+	}()
+	for hop := 0; hop < maxHops; hop++ {
+		var parent uintptr
+		if axCopyAttributeValue(cur, parentAttr, &parent) != 0 || parent == 0 {
+			return false
+		}
+		if parent == cur {
+			darwinAXCFRelease(parent)
+			return false
+		}
+		if ownsCur {
+			darwinAXCFRelease(cur)
+		}
+		cur = parent
+		ownsCur = true
+		if isWebAreaAXRole(readAXStringAttr(cur, "AXRole")) {
+			return true
+		}
+	}
+	return false
+}
+
 func readAXBoolAttr(elem uintptr, attrName string) (bool, bool) {
 	if axCopyAttributeValue == nil || darwinAXCFGetTypeID == nil || darwinAXCFBoolTypeID == nil || darwinAXCFBoolValue == nil {
 		return false, false
@@ -331,13 +372,14 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 					}
 					if !IsSensitiveAXContext(fRole, fName) && !IsSensitiveAXContext(fSubrole, fName) {
 						snap.FocusedElement = &AXElement{
-							ID:        fmt.Sprintf("ax-%d-focused", pid),
-							Role:      fRole,
-							Name:      SanitizeAXLabelWithLimit(fName, MaxAXNameRunes),
-							Bounds:    fBounds,
-							Enabled:   true,
-							Focused:   true,
-							Sensitive: false,
+							ID:           fmt.Sprintf("ax-%d-focused", pid),
+							Role:         fRole,
+							Name:         SanitizeAXLabelWithLimit(fName, MaxAXNameRunes),
+							Bounds:       fBounds,
+							Enabled:      true,
+							Focused:      true,
+							Sensitive:    false,
+							InWebContent: isAXElementInWebArea(focusedElem, axWebMaxDepth+4),
 						}
 						if rawSel := readAXStringAttrBuf(focusedElem, "AXSelectedText", 4096); rawSel != "" {
 							snap.SelectedText = SanitizeAXSelectedText(rawSel)
@@ -404,14 +446,15 @@ func SnapshotUIElements(ctx context.Context, runner *BoundedAXRunner, pid int) (
 			if bounds, ok := readAXBounds(elem); ok {
 				if sensitive || interactive || cleanName != "" {
 					el := UIElement{
-						Role:        role,
-						Name:        cleanName,
-						ParentTitle: cleanParent,
-						Bounds:      bounds,
-						Enabled:     !sensitive,
-						Focused:     focused,
-						Sensitive:   sensitive,
-						Checked:     checked,
+						Role:         role,
+						Name:         cleanName,
+						ParentTitle:  cleanParent,
+						Bounds:       bounds,
+						Enabled:      !sensitive,
+						Focused:      focused,
+						Sensitive:    sensitive,
+						InWebContent: nextInWeb,
+						Checked:      checked,
 					}
 					switch {
 					case sensitive:

@@ -805,6 +805,31 @@ func parseCompactVerbPlan(raw string) (PlanDecision, bool, error) {
 		act.Kind = domain.ActionOpenApp
 		act.Text = appName
 
+	case "@open_settings":
+		topicArg := strings.TrimSpace(args)
+		if strings.HasPrefix(topicArg, `"`) {
+			var rest string
+			topicArg, rest, err = parseJSONQuotedString(topicArg)
+			if err != nil || rest != "" {
+				return PlanDecision{}, true, &SchemaValidationError{Reason: "@open_settings requires a single topic or quoted JSON string"}
+			}
+		}
+		canonTopic, _, ok := canonicalizeOpenSettingsArg(topicArg)
+		if !ok {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@open_settings requires a valid allowlisted settings topic"}
+		}
+		cleanTopic, highRisk, vErr := domain.ValidateOpenAppTarget(canonTopic)
+		if vErr != nil {
+			return PlanDecision{}, true, &SchemaValidationError{Reason: "@open_settings invalid topic: " + vErr.Error()}
+		}
+		act.Kind = domain.ActionOpenApp
+		act.Text = cleanTopic
+		if highRisk {
+			act.BaseRisk = domain.RiskL3HighRisk
+		} else {
+			act.BaseRisk = domain.RiskL1LowImpact
+		}
+
 	case "@wait":
 		ms, pErr := strconv.Atoi(args)
 		if pErr != nil || ms < 0 || ms > domain.MaxActionWaitMS {
@@ -976,8 +1001,12 @@ func FormatAXElementsTable(els []grounding.Element) string {
 		c := el.Center()
 		role := sanitizePlannerText(el.Role)
 		name := sanitizePlannerText(el.Name)
-		fmt.Fprintf(&b, "  [%d] role=%q name=%q center=(%.0f,%.0f) focused=%t\n",
-			i+1, role, name, c.X, c.Y, el.Focused)
+		webTag := ""
+		if el.InWebContent {
+			webTag = " [web]"
+		}
+		fmt.Fprintf(&b, "  [%d] role=%q name=%q center=(%.0f,%.0f) focused=%t%s\n",
+			i+1, role, name, c.X, c.Y, el.Focused, webTag)
 	}
 	return b.String()
 }

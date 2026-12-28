@@ -1174,7 +1174,12 @@ func (e *darwinExecutor) ExecuteWithProgress(ctx context.Context, act domain.Act
 		}
 		e.setAutomation(true)
 		defer e.setAutomation(false)
-		cands := darwinOpenAppArgs(cleanApp)
+		var cands [][]string
+		if spec, ok := domain.LookupSystemSettingsTopic(cleanApp); ok {
+			cands = darwinSystemSettingsArgs(spec)
+		} else {
+			cands = darwinOpenAppArgs(cleanApp)
+		}
 		var lastErr error
 		allNotFound := ctx.Err() == nil && len(cands) > 0
 		for _, args := range cands {
@@ -1530,4 +1535,16 @@ func darwinModifierFlag(name string) uint64 {
 	default:
 		return 0
 	}
+}
+
+func darwinSystemSettingsArgs(spec domain.SystemSettingsSpec) [][]string {
+	var cands [][]string
+	if spec.DarwinURI != "" {
+		cands = append(cands, []string{spec.DarwinURI})
+	}
+	cands = append(cands,
+		[]string{"-a", "System Settings"},
+		[]string{"-a", "System Preferences"},
+	)
+	return cands
 }
