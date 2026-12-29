@@ -299,13 +299,35 @@ func locale8Field(l locale8, lang Language) string {
 	}
 }
 
+func findASTFileWithFunc(t *testing.T, files map[string]*ast.File, funcName string) *ast.File {
+	t.Helper()
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var matches []string
+	var matched *ast.File
+	for _, name := range names {
+		af := files[name]
+		for _, decl := range af.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == funcName {
+				matches = append(matches, name)
+				matched = af
+			}
+		}
+	}
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly 1 declaration of %s across internal/ui non-test files, got %d (%v)", funcName, len(matches), matches)
+	}
+	return matched
+}
+
 // extractModelsV042Dict parses the local `dict := map[string]locale8{...}` literal inside modelsV042Label.
 func extractModelsV042Dict(t *testing.T, fset *token.FileSet, files map[string]*ast.File) map[string]locale8 {
 	t.Helper()
-	af, ok := files["settings_models_v042.go"]
-	if !ok {
-		t.Fatal("settings_models_v042.go not found")
-	}
+	af := findASTFileWithFunc(t, files, "modelsV042Label")
 	out := make(map[string]locale8)
 	found := false
 	ast.Inspect(af, func(n ast.Node) bool {
@@ -385,7 +407,7 @@ func extractModelsV042Dict(t *testing.T, fset *token.FileSet, files map[string]*
 		return false
 	})
 	if !found || len(out) == 0 {
-		t.Fatal("failed to locate local dict in modelsV042Label (settings_models_v042.go)")
+		t.Fatal("failed to locate local dict in modelsV042Label")
 	}
 	return out
 }
@@ -420,29 +442,109 @@ func assertLocale8DictComplete(t *testing.T, dictName string, dict map[string]lo
 	}
 }
 
+// uiI18nLocale8Registry enumerates every package-level map[string]locale8 dictionary
+// in internal/ui by symbol name (never filename) so file splits/renames keep 100% coverage.
+type uiI18nLocale8Entry struct {
+	name string
+	dict map[string]locale8
+}
+
+func uiI18nLocale8Registry() []uiI18nLocale8Entry {
+	return []uiI18nLocale8Entry{
+		{name: "skillsI18nDict", dict: skillsI18nDict},
+		{name: "v050Dict", dict: v050Dict},
+		{name: "v071I18nDict", dict: v071I18nDict},
+		{name: "v0710I18nDict", dict: v0710I18nDict},
+		{name: "v0711I18nDict", dict: v0711I18nDict},
+		{name: "v0712I18nDict", dict: v0712I18nDict},
+		{name: "v0715I18nDict", dict: v0715I18nDict},
+		{name: "v091I18nDict", dict: v091I18nDict},
+		{name: "v092I18nDict", dict: v092I18nDict},
+		{name: "firstRunI18nDict", dict: firstRunI18nDict},
+		{name: "sandboxTargetI18nDict", dict: sandboxTargetI18nDict},
+		{name: "replayI18nDict", dict: replayI18nDict},
+		{name: "storeDict", dict: storeDict},
+	}
+}
+
+// assertAllPackageLocale8DictsRegistered scans all non-test ASTs in internal/ui to ensure
+// every package-level `var <name> = map[string]locale8{...}` is covered by uiI18nLocale8Registry.
+func assertAllPackageLocale8DictsRegistered(t *testing.T, files map[string]*ast.File, registry []uiI18nLocale8Entry) {
+	t.Helper()
+	registered := make(map[string]bool, len(registry))
+	for _, e := range registry {
+		registered[e.name] = true
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	isStringLocale8Map := func(expr ast.Expr) bool {
+		comp, ok := expr.(*ast.CompositeLit)
+		if !ok {
+			return false
+		}
+		mt, ok := comp.Type.(*ast.MapType)
+		if !ok {
+			return false
+		}
+		kt, ok1 := mt.Key.(*ast.Ident)
+		vt, ok2 := mt.Value.(*ast.Ident)
+		return ok1 && ok2 && kt.Name == "string" && vt.Name == "locale8"
+	}
+
+	discovered := 0
+	for _, fileName := range names {
+		af := files[fileName]
+		for _, decl := range af.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, ident := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					if isStringLocale8Map(vs.Values[i]) {
+						discovered++
+						if !registered[ident.Name] {
+							t.Errorf("%s: package-level map[string]locale8 %q is not registered in uiI18nLocale8Registry", fileName, ident.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	if discovered == 0 {
+		t.Fatal("expected AST scan to discover package-level map[string]locale8 dicts, found 0")
+	}
+}
+
 // Gate 2: Every 8-language struct/dictionary is 100% populated, and every literal label key used in code exists.
 func TestI18nGate_AllDictionariesCompleteAndUsedKeysExist(t *testing.T) {
 	fset, files := parseNonTestUIFiles(t)
 	modelsV042Dict := extractModelsV042Dict(t, fset, files)
+	locale8Registry := uiI18nLocale8Registry()
+	assertAllPackageLocale8DictsRegistered(t, files, locale8Registry)
 
 	// 2a. Verify completeness across all 8 languages.
 	for _, lang := range all8GateLangs {
 		assertStructStringsComplete(t, "Copy", lang, copyFor(lang))
 		assertStructStringsComplete(t, "v070Copy", lang, v070For(lang))
+		assertStructStringsComplete(t, "v076Copy", lang, v076For(lang))
+		assertStructStringsComplete(t, "v078Copy", lang, v078For(lang))
 	}
-	assertLocale8DictComplete(t, "skillsI18nDict", skillsI18nDict)
-	assertLocale8DictComplete(t, "v050Dict", v050Dict)
+	for _, e := range locale8Registry {
+		assertLocale8DictComplete(t, e.name, e.dict)
+	}
 	assertLocale8DictComplete(t, "modelsV042Dict", modelsV042Dict)
-	assertLocale8DictComplete(t, "v071I18nDict", v071I18nDict)
-	assertLocale8DictComplete(t, "v0710I18nDict", v0710I18nDict)
-	assertLocale8DictComplete(t, "v0711I18nDict", v0711I18nDict)
-	assertLocale8DictComplete(t, "v0712I18nDict", v0712I18nDict)
-	assertLocale8DictComplete(t, "v0715I18nDict", v0715I18nDict)
-	assertLocale8DictComplete(t, "v091I18nDict", v091I18nDict)
-	assertLocale8DictComplete(t, "v092I18nDict", v092I18nDict)
-	assertLocale8DictComplete(t, "firstRunI18nDict", firstRunI18nDict)
-	assertLocale8DictComplete(t, "sandboxTargetI18nDict", sandboxTargetI18nDict)
-	assertLocale8DictComplete(t, "replayI18nDict", replayI18nDict)
 
 	if len(v090Strings[LangEN]) == 0 {
 		t.Fatal("v090Strings[LangEN] is empty")
@@ -519,6 +621,15 @@ func TestI18nGate_AllDictionariesCompleteAndUsedKeysExist(t *testing.T) {
 		case "firstRunLabel":
 			_, ok := firstRunI18nDict[key]
 			return ok
+		case "storeLabel":
+			_, ok := storeDict[key]
+			return ok
+		case "v090Label":
+			_, ok := v090Strings[LangEN][key]
+			return ok
+		case "v0716Label":
+			_, ok := v0716Labels[key]
+			return ok
 		default:
 			return true
 		}
@@ -536,7 +647,7 @@ func TestI18nGate_AllDictionariesCompleteAndUsedKeysExist(t *testing.T) {
 				return true
 			}
 			switch ident.Name {
-			case "skillsLabel", "v050Label", "modelsV042Label", "v071Label", "v0710Label", "v0711Label", "v0712Label", "v0715Label", "v091Label", "v092Label", "firstRunLabel":
+			case "skillsLabel", "v050Label", "modelsV042Label", "v071Label", "v0710Label", "v0711Label", "v0712Label", "v0715Label", "v0716Label", "v090Label", "v091Label", "v092Label", "firstRunLabel", "storeLabel":
 			default:
 				return true
 			}
@@ -961,8 +1072,8 @@ func TestI18nGate_RenderedTreesAndSinglePageTitle(t *testing.T) {
 
 	// 5f. Single stylePageTitle across renderPracticeReplayTab + RenderSkillsPanel.
 	_, files := parseNonTestUIFiles(t)
-	replayCount := countStylePageTitleInFunc(t, files["settings.go"], "renderPracticeReplayTab")
-	skillsCount := countStylePageTitleInFunc(t, files["skills_panel.go"], "RenderSkillsPanel")
+	replayCount := countStylePageTitleInFunc(t, findASTFileWithFunc(t, files, "renderPracticeReplayTab"), "renderPracticeReplayTab")
+	skillsCount := countStylePageTitleInFunc(t, findASTFileWithFunc(t, files, "RenderSkillsPanel"), "RenderSkillsPanel")
 	if replayCount != 1 || skillsCount != 0 {
 		t.Fatalf("expected renderPracticeReplayTab=1 stylePageTitle and RenderSkillsPanel=0, got replay=%d skills=%d", replayCount, skillsCount)
 	}

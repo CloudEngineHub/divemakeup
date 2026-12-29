@@ -947,11 +947,29 @@ func TestSaveConfigPatchCommitFromLatestAndResumePausedSession(t *testing.T) {
 }
 
 func TestLiveBarPathsUseSnapLiveBarAnchorWithInset(t *testing.T) {
-	data, err := os.ReadFile("app.go")
+	entries, err := os.ReadDir(".")
 	if err != nil {
-		t.Fatalf("read app.go: %v", err)
+		t.Fatalf("read internal/ui dir: %v", err)
 	}
-	src := string(data)
+	type uiSource struct {
+		name string
+		src  string
+	}
+	var sources []uiSource
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		sources = append(sources, uiSource{name: name, src: string(data)})
+	}
+	if len(sources) == 0 {
+		t.Fatal("expected non-test .go files in internal/ui, found none")
+	}
 	// All LiveBar repositioning & persistence closures must use SnapLiveBarAnchorWithInset(..., liveBarSnapEdgeInsetPx),
 	// never bare SnapAnchorToWorkArea (which drops the 8px breathing inset).
 	for _, fn := range []struct {
@@ -963,17 +981,24 @@ func TestLiveBarPathsUseSnapLiveBarAnchorWithInset(t *testing.T) {
 		{"onLiveBarDockChangeFunc", "a.onLiveBarDockChangeFunc.Store", "startLiveBarGlide := func"},
 		{"closeIslandSheetWithMode", "closeIslandSheetWithMode := func(hideBar bool)", "closeIslandSheet := func()"},
 	} {
-		i := strings.Index(src, fn.start)
-		j := strings.Index(src, fn.end)
-		if i < 0 || j <= i {
-			t.Fatalf("could not locate %s block in app.go", fn.name)
+		var matchNames []string
+		var block string
+		for _, f := range sources {
+			i := strings.Index(f.src, fn.start)
+			j := strings.Index(f.src, fn.end)
+			if i >= 0 && j > i {
+				matchNames = append(matchNames, f.name)
+				block = f.src[i:j]
+			}
 		}
-		block := src[i:j]
+		if len(matchNames) != 1 {
+			t.Fatalf("expected unique non-test .go file containing %s block, got %d (%v)", fn.name, len(matchNames), matchNames)
+		}
 		if strings.Contains(block, "SnapAnchorToWorkArea(") {
-			t.Fatalf("%s must not call SnapAnchorToWorkArea; use SnapLiveBarAnchorWithInset with liveBarSnapEdgeInsetPx", fn.name)
+			t.Fatalf("%s (%s) must not call SnapAnchorToWorkArea; use SnapLiveBarAnchorWithInset with liveBarSnapEdgeInsetPx", fn.name, matchNames[0])
 		}
 		if !strings.Contains(block, "SnapLiveBarAnchorWithInset(") || !strings.Contains(block, "liveBarSnapEdgeInsetPx") {
-			t.Fatalf("%s must call SnapLiveBarAnchorWithInset(..., liveBarSnapEdgeInsetPx)", fn.name)
+			t.Fatalf("%s (%s) must call SnapLiveBarAnchorWithInset(..., liveBarSnapEdgeInsetPx)", fn.name, matchNames[0])
 		}
 	}
 }
