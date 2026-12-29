@@ -229,6 +229,23 @@ func TestHostedBrokerInProcessApprovalFlow(t *testing.T) {
 	}
 }
 
+func shortBrokerHostRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "dv-bh-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	if runtime.GOOS != "windows" && len(filepath.Join(dir, "broker.sock")) > 90 {
+		_ = os.RemoveAll(dir)
+		dir, err = os.MkdirTemp("/tmp", "dv-bh-")
+		if err != nil {
+			t.Fatalf("MkdirTemp(/tmp): %v", err)
+		}
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestHostedBrokerDaemonAndProvisionPeer(t *testing.T) {
 	tmp := t.TempDir()
 	binDir := filepath.Join(tmp, "bin")
@@ -253,7 +270,7 @@ func TestHostedBrokerDaemonAndProvisionPeer(t *testing.T) {
 	w := takeover.New(takeover.Options{})
 
 	h, err := Start(context.Background(), HostedConfig{
-		RuntimeDir:             filepath.Join(tmp, "rt"),
+		RuntimeDir:             shortBrokerHostRuntimeDir(t),
 		DBPath:                 filepath.Join(tmp, "state.db"),
 		SessionID:              "sess-ipc",
 		ConfigPath:             filepath.Join(tmp, "config.json"),
@@ -325,7 +342,7 @@ func TestHostedBrokerDaemonWithInProcessApproval(t *testing.T) {
 	w := takeover.New(takeover.Options{NowFn: nowFn})
 
 	h, err := Start(context.Background(), HostedConfig{
-		RuntimeDir:             filepath.Join(tmp, "rt"),
+		RuntimeDir:             shortBrokerHostRuntimeDir(t),
 		DBPath:                 filepath.Join(tmp, "state.db"),
 		SessionID:              "sess-ipc-inproc",
 		ConfigPath:             filepath.Join(tmp, "config.json"),

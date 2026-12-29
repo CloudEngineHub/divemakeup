@@ -677,15 +677,15 @@ fi
 run_mas_gate7_arch() {
   local mas_arch="$1"
   local mas_out="${BUILD_DIR}/mas-darwin-${mas_arch}"
-  export GOOS=darwin GOARCH="$mas_arch" CGO_ENABLED=0
   local ui_mygo_out
-  ui_mygo_out="$("$GO_BIN" list -tags="mygo_appstore,mas" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
+  ui_mygo_out="$(GOOS=darwin GOARCH="$mas_arch" CGO_ENABLED=0 "$GO_BIN" list -tags="mygo_appstore,mas" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
   mapfile -t ui_mygo_dirs <<<"$ui_mygo_out"
   if [[ -z "$ui_mygo_out" || "${#ui_mygo_dirs[@]}" -eq 0 ]]; then
     echo "FAIL [Gate7-MAS-Gate2d:darwin/${mas_arch}]: empty ui/mygo package list" >&2
     exit 1
   fi
   "$GO_BIN" run ./scripts/check_readonly_ast.go -mode mygo-ui-allowlist -store=true -tags="mygo_appstore,mas" -goos darwin -goarch "$mas_arch" "${ui_mygo_dirs[@]}"
+  export GOOS=darwin GOARCH="$mas_arch" CGO_ENABLED=0
   check_forbidden_deps "Gate7-MAS-Gate1:darwin/${mas_arch}" '^github\.com/egoist/mygo($|/)' -tags="mygo_appstore,mas" "${ZERO_MYGO_PKGS[@]}"
   check_forbidden_deps "Gate7-MAS-Gate2:darwin/${mas_arch}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|mcpserver|launcher|platform/takeover)|modernc\.org/sqlite)($|/)' -tags="mygo_appstore,mas" ./cmd/dive
   check_forbidden_deps "Gate7-MAS-RuntimeHost-NoExec:darwin/${mas_arch}" '^os/exec($|/)' -tags="mygo_appstore,mas" ./internal/runtimehost
@@ -713,15 +713,15 @@ PY
 run_msstore_gate7_arch() {
   local ms_arch="$1"
   local ms_out="${BUILD_DIR}/msstore-windows-${ms_arch}"
-  export GOOS=windows GOARCH="$ms_arch" CGO_ENABLED=0
   local ui_mygo_out
-  ui_mygo_out="$("$GO_BIN" list -tags="msstore" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
+  ui_mygo_out="$(GOOS=windows GOARCH="$ms_arch" CGO_ENABLED=0 "$GO_BIN" list -tags="msstore" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
   mapfile -t ui_mygo_dirs <<<"$ui_mygo_out"
   if [[ -z "$ui_mygo_out" || "${#ui_mygo_dirs[@]}" -eq 0 ]]; then
     echo "FAIL [Gate7-MSStore-Gate2d:windows/${ms_arch}]: empty ui/mygo package list" >&2
     exit 1
   fi
   "$GO_BIN" run ./scripts/check_readonly_ast.go -mode mygo-ui-allowlist -store=true -tags="msstore" -goos windows -goarch "$ms_arch" "${ui_mygo_dirs[@]}"
+  export GOOS=windows GOARCH="$ms_arch" CGO_ENABLED=0
   check_forbidden_deps "Gate7-MSStore-Gate1:windows/${ms_arch}" '^github\.com/egoist/mygo($|/)' -tags="msstore" "${ZERO_MYGO_PKGS[@]}"
   check_forbidden_deps "Gate7-MSStore-Gate2:windows/${ms_arch}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|mcpserver|launcher|platform/takeover)|modernc\.org/sqlite)($|/)' -tags="msstore" ./cmd/dive
   check_forbidden_deps "Gate7-MSStore-Gate2e:windows/${ms_arch}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|platform/takeover)|modernc\.org/sqlite)($|/)' -tags="msstore" ./internal/runtimehost/... ./internal/engine/classic/... ./internal/mcpserver/...

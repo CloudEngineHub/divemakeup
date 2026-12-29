@@ -433,6 +433,9 @@ func (m *MicCapturer) SetIncludeSystemAudio(enabled bool) {
 		m.sysRec = sysRec
 		m.sysRecPtr.Store(sysRec)
 	}
+	if m.rec == nil {
+		m.sysOnly.Store(true)
+	}
 	m.sysDegraded.Store(false)
 	if m.activeEpoch.Load() != 0 && !m.aborted.Load() && !m.maxDurFired.Load() {
 		if startErr := m.sysRec.Start(); startErr != nil {
@@ -961,12 +964,13 @@ func (m *MicCapturer) Start(epoch uint64) error {
 	if m.rec != nil {
 		if err := m.rec.Start(); err != nil {
 			if m.includeSystemAudio.Load() && systemAudioAllowedOnBuild() && m.sysRec != nil {
-				// Mic-less fallback: let system audio loopback drive framer directly.
+				// Mic-less fallback: set sysOnly BEFORE m.sysRec.Start() so initial callbacks route directly to onSamples.
+				m.sysOnly.Store(true)
+				m.sysDegraded.Store(false)
 				if sysErr := m.sysRec.Start(); sysErr == nil {
-					m.sysOnly.Store(true)
-					m.sysDegraded.Store(false)
 					sysStarted = true
 				} else {
+					m.sysOnly.Store(false)
 					m.activeEpoch.Store(0)
 					m.cancelCaptureContext()
 					return fmt.Errorf("%w (system audio fallback failed: %v)", err, sysErr)

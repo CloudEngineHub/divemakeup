@@ -351,7 +351,7 @@ func TestV092ResumeExecTaskEndToEndAndCleanup(t *testing.T) {
 		t.Fatalf("writeExecCheckpointAtomic safe: %v", err)
 	}
 	sPath, _ := orch.checkpointPathForTask(safeID)
-	if fi, err := os.Stat(sPath); err != nil || fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(sPath); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
 		t.Fatalf("expected 0600 checkpoint at %s, got fi=%v err=%v", sPath, fi, err)
 	}
 	if _, err := lc.ResumeExecTask(ctx, "../"+safeID, "", "follow_active", nil, 0); err == nil {

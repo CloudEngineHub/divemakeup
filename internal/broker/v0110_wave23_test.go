@@ -598,7 +598,7 @@ func TestV0110DaemonCombinedApprovalAndUnifiedBinaryProvision(t *testing.T) {
 	if err := os.WriteFile(launcherBin, []byte("stub"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sockPath := filepath.Join(tmp, "b.sock")
+	sockPath := shortActionVisualSockPath(t)
 
 	var gotPrompt atomic.Bool
 	var empties atomic.Int32
@@ -683,7 +683,7 @@ func TestV0110DaemonCombinedApprovalAndUnifiedBinaryProvision(t *testing.T) {
 	}
 	var lastCh atomic.Value
 	d2, err := NewDaemon(DaemonConfig{
-		SocketPath:    filepath.Join(tmp, "b2.sock"),
+		SocketPath:    shortActionVisualSockPath(t),
 		AllowedBinDir: binDir,
 		TicketDir:     filepath.Join(tmp, "t2"),
 		ApprovalSink: func(p ApprovalPrompt) {
