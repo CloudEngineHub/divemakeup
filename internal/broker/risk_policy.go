@@ -597,9 +597,28 @@ func classifyClauseIntent(clause string, tokens []string) intentMatchState {
 	return state
 }
 
+var intentQuotedNegationMarkers = []string{
+	"not", "no", "never", "don't", "do not", "dont", "cannot", "can't", "stop", "avoid",
+	"nicht", "kein", "keine", "niemals", "nie",
+	"nunca", "jamás", "sin",
+	"ne", "pas", "jamais", "aucun",
+	"不", "不要", "别", "勿", "切勿", "禁止", "甭", "没",
+	"ない", "ないで", "しないで", "ダメ", "やめ",
+	"마", "마세요", "하지", "안", "금지",
+}
+
+func hasQuotedNegationOrAmbiguity(q string) bool {
+	if isQuestionOrConditionalClause(q) ||
+		isReportedSpeechOrExampleClause(q) ||
+		matchesIntentMarkerList(q, intentExampleOrHypotheticalMarkers) {
+		return true
+	}
+	return matchesIntentMarkerList(q, intentQuotedNegationMarkers)
+}
+
 func classifyIntentCategory(clauses []string, quotedLower []string, tokens []string) intentMatchState {
 	for _, q := range quotedLower {
-		if containsAnyIntentToken(q, tokens) {
+		if containsAnyIntentToken(q, tokens) || hasQuotedNegationOrAmbiguity(q) {
 			return intentNegativeOrAmbiguous
 		}
 	}

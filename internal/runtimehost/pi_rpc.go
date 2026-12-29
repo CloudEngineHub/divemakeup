@@ -151,6 +151,102 @@ func startPiSession(parentCtx context.Context, caps piProbeCaps, modelID string,
 	return s, nil
 }
 
+const piAgentSettledDrainTimeout = 30 * time.Millisecond
+
+type piRPCEvent struct {
+	ID                    string `json:"id"`
+	Type                  string `json:"type"`
+	Status                string `json:"status"`
+	StopReason            string `json:"stopReason"`
+	Success               *bool  `json:"success"`
+	Error                 string `json:"error"`
+	WillRetry             bool   `json:"willRetry"`
+	Aborted               bool   `json:"aborted"`
+	Delta                 string `json:"delta"`
+	Text                  string `json:"text"`
+	AssistantMessageEvent struct {
+		Type  string `json:"type"`
+		Delta string `json:"delta"`
+	} `json:"assistantMessageEvent"`
+	Message struct {
+		Role       string `json:"role"`
+		StopReason string `json:"stopReason"`
+		Content    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"message"`
+	Data struct {
+		Text        string `json:"text"`
+		Reply       string `json:"reply"`
+		Disposition string `json:"disposition"`
+	} `json:"data"`
+}
+
+func isBenignIdlePiAgentSettled(line []byte) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil || len(fields) == 0 {
+		return false
+	}
+	var evtType string
+	rawType, ok := fields["type"]
+	if !ok || json.Unmarshal(rawType, &evtType) != nil || evtType != "agent_settled" {
+		return false
+	}
+	for k, rawVal := range fields {
+		switch k {
+		case "type":
+		case "aborted":
+			var aborted bool
+			if err := json.Unmarshal(rawVal, &aborted); err != nil || aborted {
+				return false
+			}
+		case "id":
+			var id string
+			if err := json.Unmarshal(rawVal, &id); err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validatePiTerminalEvent(evt piRPCEvent, stderr string) error {
+	if evt.Success != nil && !*evt.Success {
+		if strings.TrimSpace(evt.Error) != "" {
+			return formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), stderr, nil)
+		}
+		return formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s reported failure", evt.Type), stderr, nil)
+	}
+	if strings.TrimSpace(evt.Error) != "" {
+		return formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), stderr, nil)
+	}
+	switch strings.ToLower(strings.TrimSpace(evt.Status)) {
+	case "", "ok", "completed", "complete", "done", "end_turn", "stop":
+	default:
+		return fmt.Errorf("cli-bridge pi %s ended with status %q", evt.Type, evt.Status)
+	}
+	stopReason := strings.ToLower(strings.TrimSpace(evt.StopReason))
+	if stopReason == "" {
+		stopReason = strings.ToLower(strings.TrimSpace(evt.Message.StopReason))
+	}
+	switch stopReason {
+	case "", "stop", "end_turn", "completed":
+	default:
+		return fmt.Errorf("cli-bridge pi %s ended with stopReason %q", evt.Type, stopReason)
+	}
+	return nil
+}
+
+func (s *piSession) stderrText() string {
+	if s == nil || s.stderr == nil {
+		return ""
+	}
+	return s.stderr.String()
+}
+
 func (s *piSession) readLoop() {
 	defer close(s.readerDone)
 	for {
@@ -174,6 +270,9 @@ func (s *piSession) readLoop() {
 			continue
 		}
 		if ch == nil || done == nil {
+			if isBenignIdlePiAgentSettled(line) {
+				continue
+			}
 			// Unexpected unsolicited output while idle (or leftover frame from a prior turn):
 			// mark dead so the next acquire discards this subprocess cleanly.
 			s.dead.Store(true)
@@ -182,6 +281,9 @@ func (s *piSession) readLoop() {
 		select {
 		case ch <- lineReadResult{line: line}:
 		case <-done:
+			if isBenignIdlePiAgentSettled(line) {
+				continue
+			}
 			// Turn exited while this frame arrived: leftover frame; mark dead.
 			s.dead.Store(true)
 			return
@@ -580,9 +682,6 @@ func (b *PiRPCBridge) probeCLIWithKey(ctx context.Context) (piProbeCaps, binaryP
 		return piProbeCaps{}, key, keyOK, helpErr
 	}
 	if helpErr != nil || strings.TrimSpace(helpText) == "" {
-		if b.probeCache != nil && keyOK {
-			b.probeCache.setCaps(ctx, key, nil, ErrCLIToolLockUnsupported)
-		}
 		return piProbeCaps{}, key, keyOK, ErrCLIToolLockUnsupported
 	}
 	if !hasHelpToken(helpText, "--mode") ||
@@ -782,6 +881,7 @@ func (s *piSession) runTurnWithContext(ctx context.Context, prompt string, image
 
 	var reply strings.Builder
 	var gotContent bool
+	var sawTurnEnd bool
 	for {
 		line, err := s.readLine(perCallCtx, lineCh)
 		if err != nil {
@@ -792,7 +892,10 @@ func (s *piSession) runTurnWithContext(ctx context.Context, prompt string, image
 				return "", gotContent, false, perCallCtx.Err()
 			}
 			if errors.Is(err, io.EOF) {
-				if errText := s.stderr.String(); strings.TrimSpace(errText) != "" {
+				if sawTurnEnd {
+					return strings.TrimSpace(reply.String()), gotContent, false, nil
+				}
+				if errText := s.stderrText(); strings.TrimSpace(errText) != "" {
 					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", ErrCLITruncatedTurn.Error(), errText, ErrCLITruncatedTurn)
 				}
 				return "", gotContent, false, ErrCLITruncatedTurn
@@ -802,32 +905,7 @@ func (s *piSession) runTurnWithContext(ctx context.Context, prompt string, image
 		if len(line) == 0 {
 			continue
 		}
-		var evt struct {
-			ID                    string `json:"id"`
-			Type                  string `json:"type"`
-			Status                string `json:"status"`
-			StopReason            string `json:"stopReason"`
-			Success               *bool  `json:"success"`
-			Error                 string `json:"error"`
-			Delta                 string `json:"delta"`
-			Text                  string `json:"text"`
-			AssistantMessageEvent struct {
-				Type  string `json:"type"`
-				Delta string `json:"delta"`
-			} `json:"assistantMessageEvent"`
-			Message struct {
-				Role       string `json:"role"`
-				StopReason string `json:"stopReason"`
-				Content    []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"message"`
-			Data struct {
-				Text  string `json:"text"`
-				Reply string `json:"reply"`
-			} `json:"data"`
-		}
+		var evt piRPCEvent
 		if err := json.Unmarshal(line, &evt); err != nil {
 			continue
 		}
@@ -842,11 +920,15 @@ func (s *piSession) runTurnWithContext(ctx context.Context, prompt string, image
 			}
 			if evt.Success != nil && !*evt.Success {
 				if strings.TrimSpace(evt.Error) != "" {
-					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi error: %s", strings.TrimSpace(evt.Error)), s.stderr.String(), nil)
+					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi error: %s", strings.TrimSpace(evt.Error)), s.stderrText(), nil)
 				}
-				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", "cli-bridge pi returned error response", s.stderr.String(), nil)
+				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", "cli-bridge pi returned error response", s.stderrText(), nil)
 			}
 			if evt.Success != nil && *evt.Success {
+				if strings.EqualFold(strings.TrimSpace(evt.Data.Disposition), "handled") {
+					// No agent run starts when disposition is "handled"; do NOT wait for agent_settled.
+					return strings.TrimSpace(reply.String()), true, true, nil
+				}
 				if t := strings.TrimSpace(evt.Data.Text); t != "" {
 					// Returning early before draining up to agent_end/turn_end leaves unread frames
 					// on the stream; mark reusable=false so the pooled session is discarded.
@@ -899,31 +981,83 @@ func (s *piSession) runTurnWithContext(ctx context.Context, prompt string, image
 					}
 				}
 			}
-		case "agent_end", "turn_end":
-			if evt.Success != nil && !*evt.Success {
-				if strings.TrimSpace(evt.Error) != "" {
-					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), s.stderr.String(), nil)
+		case "turn_end":
+			if err := validatePiTerminalEvent(evt, s.stderrText()); err != nil {
+				return "", gotContent, false, err
+			}
+			if reply.Len() == 0 && evt.Message.Role == "assistant" {
+				for _, c := range evt.Message.Content {
+					if c.Type == "text" {
+						if reply.Len()+len(c.Text) > maxCLIOutputBytes {
+							s.killNow()
+							return "", gotContent, false, ErrCLIOutputTooLarge
+						}
+						if c.Text != "" {
+							gotContent = true
+						}
+						reply.WriteString(c.Text)
+					}
 				}
-				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s reported failure", evt.Type), s.stderr.String(), nil)
 			}
-			if strings.TrimSpace(evt.Error) != "" {
-				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), s.stderr.String(), nil)
+			sawTurnEnd = true
+			continue
+		case "agent_end":
+			if err := validatePiTerminalEvent(evt, s.stderrText()); err != nil {
+				return "", gotContent, false, err
 			}
-			switch strings.ToLower(strings.TrimSpace(evt.Status)) {
-			case "", "ok", "completed", "complete", "done", "end_turn", "stop":
-			default:
-				return "", gotContent, false, fmt.Errorf("cli-bridge pi %s ended with status %q", evt.Type, evt.Status)
+			if evt.WillRetry {
+				sawTurnEnd = false
+				continue
 			}
-			stopReason := strings.ToLower(strings.TrimSpace(evt.StopReason))
-			if stopReason == "" {
-				stopReason = strings.ToLower(strings.TrimSpace(evt.Message.StopReason))
-			}
-			switch stopReason {
-			case "", "stop", "end_turn", "completed":
-			default:
-				return "", gotContent, false, fmt.Errorf("cli-bridge pi %s ended with stopReason %q", evt.Type, stopReason)
+			return s.drainUntilAgentSettled(ctx, perCallCtx, lineCh, reqID, strings.TrimSpace(reply.String()), gotContent)
+		case "agent_settled":
+			if evt.Aborted {
+				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", "cli-bridge pi agent_settled aborted", s.stderrText(), nil)
 			}
 			return strings.TrimSpace(reply.String()), gotContent, true, nil
+		}
+	}
+}
+
+func (s *piSession) drainUntilAgentSettled(ctx, perCallCtx context.Context, lineCh <-chan lineReadResult, reqID, reply string, gotContent bool) (string, bool, bool, error) {
+	drainTimer := time.NewTimer(piAgentSettledDrainTimeout)
+	defer drainTimer.Stop()
+	for {
+		select {
+		case <-perCallCtx.Done():
+			if ctx.Err() != nil {
+				return "", gotContent, false, ctx.Err()
+			}
+			return "", gotContent, false, perCallCtx.Err()
+		case <-drainTimer.C:
+			return reply, gotContent, true, nil
+		case res := <-lineCh:
+			if res.err != nil {
+				if errors.Is(res.err, io.EOF) {
+					return reply, gotContent, false, nil
+				}
+				return "", gotContent, false, res.err
+			}
+			if len(res.line) == 0 {
+				continue
+			}
+			var drainEvt piRPCEvent
+			if err := json.Unmarshal(res.line, &drainEvt); err != nil {
+				continue
+			}
+			switch drainEvt.Type {
+			case "tool_execution_start", "tool_execution_update", "tool_execution_end", "tool_call", "extension_ui_request":
+				s.killNow()
+				return "", gotContent, false, ErrCLIPermissionViolation
+			case "agent_settled":
+				if drainEvt.ID != "" && drainEvt.ID != reqID {
+					continue
+				}
+				if drainEvt.Aborted {
+					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", "cli-bridge pi agent_settled aborted", s.stderrText(), nil)
+				}
+				return reply, gotContent, true, nil
+			}
 		}
 	}
 }

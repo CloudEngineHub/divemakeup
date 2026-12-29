@@ -79,6 +79,14 @@ func (b *IPCBackend) ReleaseLease(ctx context.Context) (ipc.LeaseResponse, error
 	return out, nil
 }
 
+func (b *IPCBackend) ReleaseAutoScopedLease(ctx context.Context, leaseGen uint64) (ipc.LeaseResponse, error) {
+	var out ipc.LeaseResponse
+	if err := b.client.Call(ctx, ipc.MsgLeaseRelease, ipc.LeaseReleaseRequest{AutoScoped: true, LeaseGen: leaseGen}, &out); err != nil {
+		return ipc.LeaseResponse{}, err
+	}
+	return out, nil
+}
+
 func (b *IPCBackend) ProposeAction(ctx context.Context, proposal domain.ActionProposal) (domain.ActionResult, error) {
 	var resp ipc.ProposalResponse
 	if err := b.client.Call(ctx, ipc.MsgActionProposal, ipc.ProposalRequest{Proposal: proposal}, &resp); err != nil {

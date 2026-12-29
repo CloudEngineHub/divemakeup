@@ -1290,16 +1290,20 @@ func (c *SessionCore) CommitSettingsTransaction(req SettingsCommitRequest) Setti
 	}
 	defer zeroBackups()
 
-	restoreBackups := func(deleted []staleBackup) {
+	restoreBackups := func(deleted []staleBackup) error {
+		var restoreErrs []error
 		for i := len(deleted) - 1; i >= 0; i-- {
 			b := deleted[i]
 			if !b.existed || len(b.value) == 0 {
 				continue
 			}
 			cp := bytes.Clone(b.value)
-			_ = c.secrets.Set(b.key, cp)
+			if err := c.secrets.Set(b.key, cp); err != nil {
+				restoreErrs = append(restoreErrs, fmt.Errorf("slot %s: %w", b.key, err))
+			}
 			config.ZeroBytes(cp)
 		}
+		return errors.Join(restoreErrs...)
 	}
 
 	clearedHosts := make(map[config.SecretKey]string, len(req.StaleHosts))
@@ -1339,9 +1343,12 @@ func (c *SessionCore) CommitSettingsTransaction(req SettingsCommitRequest) Setti
 				continue
 			}
 			if err := config.ValidateSecretKey(sk); err != nil {
-				restoreBackups(deleted)
+				primaryErr := fmt.Errorf("config: invalid stale secret slot: %w", err)
+				if restoreErr := restoreBackups(deleted); restoreErr != nil {
+					primaryErr = errors.Join(primaryErr, fmt.Errorf("config: rollback secret restore failed: %w", restoreErr))
+				}
 				zeroBackups()
-				res.Err = fmt.Errorf("config: invalid stale secret slot: %w", err)
+				res.Err = primaryErr
 				return res
 			}
 			var snap staleBackup
@@ -1352,16 +1359,22 @@ func (c *SessionCore) CommitSettingsTransaction(req SettingsCommitRequest) Setti
 				snap.value = bytes.Clone(raw)
 				config.ZeroBytes(raw)
 			} else if !config.IsSecretMissing(err) {
-				restoreBackups(deleted)
+				primaryErr := fmt.Errorf("config: backup secret slot %s failed: %w", sk, err)
+				if restoreErr := restoreBackups(deleted); restoreErr != nil {
+					primaryErr = errors.Join(primaryErr, fmt.Errorf("config: rollback secret restore failed: %w", restoreErr))
+				}
 				zeroBackups()
-				res.Err = fmt.Errorf("config: backup secret slot %s failed: %w", sk, err)
+				res.Err = primaryErr
 				return res
 			}
 			backups = append(backups, snap)
 			if err := c.secrets.Delete(sk); err != nil && !config.IsSecretMissing(err) {
-				restoreBackups(deleted)
+				primaryErr := err
+				if restoreErr := restoreBackups(deleted); restoreErr != nil {
+					primaryErr = errors.Join(primaryErr, fmt.Errorf("config: rollback secret restore failed: %w", restoreErr))
+				}
 				zeroBackups()
-				res.Err = err
+				res.Err = primaryErr
 				return res
 			}
 			deleted = append(deleted, snap)
@@ -1373,13 +1386,16 @@ func (c *SessionCore) CommitSettingsTransaction(req SettingsCommitRequest) Setti
 	// safely restore transient backups of cleared old-host slots and immediately zero all backup bytes.
 	if c.cfgStore != nil {
 		if err := c.cfgStore.Save(clean); err != nil {
+			primaryErr := err
 			if len(backups) > 0 && c.secrets != nil {
-				restoreBackups(backups)
+				if restoreErr := restoreBackups(backups); restoreErr != nil {
+					primaryErr = errors.Join(primaryErr, fmt.Errorf("config: rollback secret restore failed: %w", restoreErr))
+				}
 			}
 			zeroBackups()
 			finishTransition()
 			c.emitIssue(control.ClassifyError(err))
-			res.Err = err
+			res.Err = primaryErr
 			return res
 		}
 	}

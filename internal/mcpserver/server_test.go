@@ -1103,6 +1103,106 @@ func (b *autoScopedRecordingBackend) AcquireLeaseAutoScoped(_ context.Context, s
 	return ipc.LeaseResponse{}, nil
 }
 
+type autoScopedReleaserRecordingBackend struct {
+	autoScopedRecordingBackend
+	onReleaseAutoScoped func(ctx context.Context, leaseGen uint64) (ipc.LeaseResponse, error)
+}
+
+func (b *autoScopedReleaserRecordingBackend) ReleaseAutoScopedLease(ctx context.Context, leaseGen uint64) (ipc.LeaseResponse, error) {
+	if b.onReleaseAutoScoped != nil {
+		return b.onReleaseAutoScoped(ctx, leaseGen)
+	}
+	return ipc.LeaseResponse{}, nil
+}
+
+func TestWave5Batch1AutoScopedLeaseReleaserRetryNoEpochFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu              sync.Mutex
+		autoRelAttempts int
+		gotLeaseGens    []uint64
+		explicitRel     int
+		errTransient    = errors.New("transient ipc blip")
+	)
+	backend := &autoScopedReleaserRecordingBackend{
+		autoScopedRecordingBackend: autoScopedRecordingBackend{
+			onAcquireAutoScoped: func(_ string, autoScoped bool) (ipc.LeaseResponse, error) {
+				if !autoScoped {
+					t.Error("expected autoScoped=true")
+				}
+				return ipc.LeaseResponse{SessionID: "sess-w5", Acquired: true, Epoch: 9, Preexisting: false, LeaseGen: 42}, nil
+			},
+			recordingMCPBackend: recordingMCPBackend{
+				onObserve: func(_ ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+					return ipc.BrokerObserveResponse{ObservationID: "obs-w5"}, nil
+				},
+				onReleaseLease: func(_ context.Context) (ipc.LeaseResponse, error) {
+					mu.Lock()
+					explicitRel++
+					mu.Unlock()
+					return ipc.LeaseResponse{}, nil
+				},
+				onPropose: func(p domain.ActionProposal) (domain.ActionResult, error) {
+					return domain.ActionResult{ActionID: p.ActionID, Epoch: p.Epoch, Outcome: domain.OutcomeVerified}, nil
+				},
+			},
+		},
+		onReleaseAutoScoped: func(relCtx context.Context, leaseGen uint64) (ipc.LeaseResponse, error) {
+			mu.Lock()
+			autoRelAttempts++
+			attempt := autoRelAttempts
+			gotLeaseGens = append(gotLeaseGens, leaseGen)
+			mu.Unlock()
+			if _, hasDL := relCtx.Deadline(); !hasDL {
+				t.Error("expected deadline on ReleaseAutoScopedLease context")
+			}
+			if attempt == 1 {
+				return ipc.LeaseResponse{}, errTransient
+			}
+			return ipc.LeaseResponse{SessionID: "sess-w5", Acquired: false, Epoch: 9, LeaseGen: leaseGen}, nil
+		},
+	}
+
+	srv, err := mcpserver.NewServer(backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	stT, clT := mcp.NewInMemoryTransports()
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx, stT) }()
+	cli := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, nil)
+	session, err := cli.Connect(ctx, clT, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-done
+	}()
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "move", "x": 10, "y": 10},
+	})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("propose failed: res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if autoRelAttempts != 2 {
+		t.Fatalf("expected 1 retry (2 total ReleaseAutoScopedLease calls), got %d", autoRelAttempts)
+	}
+	if len(gotLeaseGens) != 2 || gotLeaseGens[0] != 42 || gotLeaseGens[1] != 42 {
+		t.Fatalf("expected leaseGen=42 passed on both attempts, got %v", gotLeaseGens)
+	}
+	if explicitRel != 0 {
+		t.Fatalf("MUST NOT fall through to epoch-revoking ReleaseLease, got %d calls", explicitRel)
+	}
+}
+
 func TestV0110Wave1A2AutoScopedPreexistingAndEndToEndRelease(t *testing.T) {
 	// 1. Mock test: AutoScopedLeaseBackend receives autoScoped=true and Preexisting=true suppresses ReleaseLease.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

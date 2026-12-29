@@ -44,6 +44,12 @@ type AutoScopedLeaseBackend interface {
 	AcquireLeaseAutoScoped(ctx context.Context, sessionID string, autoScoped bool) (ipc.LeaseResponse, error)
 }
 
+// AutoScopedLeaseReleaser is optionally implemented by Backends that support releasing
+// an auto-scoped write lease generation without revoking the broker execution epoch.
+type AutoScopedLeaseReleaser interface {
+	ReleaseAutoScopedLease(ctx context.Context, leaseGen uint64) (ipc.LeaseResponse, error)
+}
+
 // ObserveInput requests a privacy-filtered desktop observation and single-use 5m token.
 type ObserveInput struct {
 	IncludeImage bool `json:"include_image,omitempty" jsonschema:"Include a privacy-filtered base64 JPEG snapshot when permitted"`
@@ -248,6 +254,14 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		}
 		out := ObserveToolOutput{BrokerObserveResponse: res}
 		if res.Redacted {
+			out.Outcome = "rejected"
+			if strings.TrimSpace(out.Reason) == "" {
+				if rr := strings.TrimSpace(res.RedactionReason); rr != "" {
+					out.Reason = fmt.Sprintf("observation redacted (%s)", rr)
+				} else {
+					out.Reason = "observation redacted (fail-closed)"
+				}
+			}
 			if !isRecoverableErrorCode(out.ErrorCode) {
 				out.ErrorCode = observeRedactionErrorCode(res.RedactionReason)
 			}
@@ -315,14 +329,28 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		sessionID := strings.TrimSpace(in.SessionID)
 		epoch := in.Epoch
 		autoAcquired := false
+		autoLeaseGen := uint64(0)
 		releaseAutoLease := func() {
 			if !autoAcquired {
 				return
 			}
-			autoAcquired = false
+			if autoReleaser, ok := backend.(AutoScopedLeaseReleaser); ok {
+				relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, err := autoReleaser.ReleaseAutoScopedLease(relCtx, autoLeaseGen)
+				relCancel()
+				if err != nil {
+					time.Sleep(50 * time.Millisecond)
+					retryCtx, retryCancel := context.WithTimeout(context.Background(), time.Second)
+					_, _ = autoReleaser.ReleaseAutoScopedLease(retryCtx, autoLeaseGen)
+					retryCancel()
+				}
+				autoAcquired = false
+				return
+			}
 			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer relCancel()
 			_, _ = backend.ReleaseLease(relCtx)
+			relCancel()
+			autoAcquired = false
 		}
 		if sessionID == "" || epoch == 0 {
 			var (
@@ -351,6 +379,7 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 				return fatalToolResult("", fmt.Errorf("mcpserver: auto-acquire write lease failed: %w", err)), ProposeActionOutput{}, nil
 			}
 			autoAcquired = lease.Acquired && !lease.Preexisting
+			autoLeaseGen = lease.LeaseGen
 			if !lease.Acquired || strings.TrimSpace(lease.SessionID) == "" || lease.Epoch == 0 {
 				releaseAutoLease()
 				return fatalToolResult("IPC_ERROR", errors.New("mcpserver: auto-acquire write lease did not grant an active session and epoch")), ProposeActionOutput{}, nil

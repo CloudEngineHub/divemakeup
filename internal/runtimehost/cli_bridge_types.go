@@ -60,18 +60,17 @@ func (e *CLIBridgeError) Unwrap() error {
 	return e.cause
 }
 
-// sanitizeBridgeRawText validates UTF-8, runs FULL-TEXT credential redaction without truncation,
-// and collapses control characters/whitespace. Callers MUST invoke this before truncating so a
-// Bearer token or API key crossing a truncation boundary can never evade redaction (AGENTS.md §3.10).
+// sanitizeBridgeRawText validates UTF-8, collapses control characters/whitespace FIRST (so a
+// secret split by NUL/ESC/control bytes cannot evade regex matching), and THEN runs FULL-TEXT
+// credential redaction before callers truncate (AGENTS.md §3.10).
 func sanitizeBridgeRawText(raw string) string {
 	valid := strings.ToValidUTF8(strings.TrimSpace(raw), "")
 	if valid == "" {
 		return ""
 	}
-	redacted := telemetry.RedactPatterns(valid)
 	var b strings.Builder
-	b.Grow(len(redacted))
-	for _, r := range redacted {
+	b.Grow(len(valid))
+	for _, r := range valid {
 		if r == '\r' || r == '\n' || r == '\t' {
 			b.WriteByte(' ')
 			continue
@@ -81,7 +80,11 @@ func sanitizeBridgeRawText(raw string) string {
 		}
 		b.WriteRune(r)
 	}
-	return strings.Join(strings.Fields(b.String()), " ")
+	normalized := strings.Join(strings.Fields(b.String()), " ")
+	if normalized == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(telemetry.RedactPatterns(normalized)), " ")
 }
 
 func truncateBridgeRunes(s string, maxRunes int) string {

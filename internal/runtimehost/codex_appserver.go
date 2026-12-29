@@ -305,9 +305,6 @@ func (b *CodexAppServerBridge) probeCLIWithKey(ctx context.Context) (codexProbeC
 		return codexProbeCaps{}, key, keyOK, helpErr
 	}
 	if helpErr != nil || strings.TrimSpace(helpText) == "" {
-		if b.probeCache != nil && keyOK {
-			b.probeCache.setCaps(ctx, key, nil, ErrCLIToolLockUnsupported)
-		}
 		return codexProbeCaps{}, key, keyOK, ErrCLIToolLockUnsupported
 	}
 	low := strings.ToLower(helpText)

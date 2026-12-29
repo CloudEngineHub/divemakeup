@@ -198,6 +198,11 @@ func (c *cliProbeCache) now() time.Time {
 	return time.Now()
 }
 
+const (
+	defaultProbeCachePositiveTTL = 15 * time.Minute
+	defaultProbeCacheNegativeTTL = 30 * time.Second
+)
+
 func (c *cliProbeCache) getCaps(key binaryProbeKey) (any, error, bool) {
 	if c == nil {
 		return nil, nil, false
@@ -206,6 +211,14 @@ func (c *cliProbeCache) getCaps(key binaryProbeKey) (any, error, bool) {
 	defer c.mu.Unlock()
 	entry, ok := c.caps[key]
 	if !ok {
+		return nil, nil, false
+	}
+	ttl := defaultProbeCachePositiveTTL
+	if entry.err != nil {
+		ttl = defaultProbeCacheNegativeTTL
+	}
+	if !c.now().Before(entry.storedAt.Add(ttl)) {
+		delete(c.caps, key)
 		return nil, nil, false
 	}
 	return entry.caps, entry.err, true

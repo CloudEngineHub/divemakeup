@@ -302,12 +302,13 @@ type SafetyBroker struct {
 	yieldEpoch         atomic.Uint64
 	yieldDispatchSeq   atomic.Uint64
 
-	lifecycleCtx       context.Context
-	lifecycleCancel    context.CancelFunc
-	ledgerRetryMu      sync.Mutex
-	ledgerRetryKeys    map[string]uint64
-	ledgerRetryButtons map[string]uint64
-	ledgerRetryBackoff []time.Duration
+	lifecycleCtx                 context.Context
+	lifecycleCancel              context.CancelFunc
+	ledgerRetryMu                sync.Mutex
+	ledgerRetryKeys              map[string]uint64
+	ledgerRetryButtons           map[string]uint64
+	ledgerRetryBackoff           []time.Duration
+	ledgerSustainedRetryInterval time.Duration
 
 	// Lock ordering: dispatchMu -> cancelMu (leaf) / mu (leaf) / ledgerRetryMu (leaf).
 	// Never acquire dispatchMu while holding mu, cancelMu, or ledgerRetryMu.

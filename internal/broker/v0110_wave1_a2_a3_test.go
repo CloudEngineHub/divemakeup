@@ -887,3 +887,352 @@ func TestV0111Wave1AutoScopedLeaseReleasedOnTakeover(t *testing.T) {
 			b.PendingChallengeCount(), b.SnapshotWriteOwner())
 	}
 }
+
+func TestWave5Batch1AutoScopedDirectDispatchAndIPCRelease(t *testing.T) {
+	now := time.Now()
+	nowFn := func() time.Time { return now }
+
+	// (a) Auto-scoped acquire + low-risk direct ProposeVerified auto-releases without revoking epoch.
+	b, err := NewSafetyBroker(Config{
+		SessionID:       "sess-w5-auto",
+		RelaxedApproval: true,
+		Executor:        &fakeExecutor{},
+		Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+			return makeWave1TestObs(p.SessionID, p.Epoch, p.ObservationID, nowFn()), nil
+		},
+		ApprovalSink: func(ApprovalPrompt) {},
+		NowFn:        nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewSafetyBroker: %v", err)
+	}
+	b.SetTakeoverMonitorHealthy(true)
+	defer b.StopLedgerRetry()
+
+	mcp1 := ipc.VerifiedPrincipal{PrincipalID: "mcp-w5-1", Role: domain.RoleMCP, InstanceGen: 1}
+	mcp2 := ipc.VerifiedPrincipal{PrincipalID: "mcp-w5-2", Role: domain.RoleMCP, InstanceGen: 2}
+	epoch0 := b.CurrentEpoch()
+
+	if _, err := b.AcquireWriteLeaseForPrincipalAutoScoped(mcp1, true); err != nil {
+		t.Fatalf("auto acquire mcp1: %v", err)
+	}
+	obs1, err := b.Observe(context.Background(), mcp1, ipc.BrokerObserveRequest{})
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	res, err := b.ProposeVerified(context.Background(), mcp1, domain.ActionProposal{
+		SessionID:     "sess-w5-auto",
+		Epoch:         epoch0,
+		ObservationID: obs1.ObservationID,
+		ActionID:      "w5-direct-move-1",
+		Action:        domain.Action{Kind: domain.ActionMove, TargetPoint: domain.Point{X: 100, Y: 100}},
+	})
+	if err != nil || res.ApprovalRequired || res.Outcome != domain.OutcomeVerified {
+		t.Fatalf("expected direct verified move, res=%+v err=%v", res, err)
+	}
+	if b.CurrentEpoch() != epoch0 {
+		t.Fatalf("auto-scoped direct release must not bump epoch: got %d want %d", b.CurrentEpoch(), epoch0)
+	}
+	if owner := b.SnapshotWriteOwner(); owner != "" {
+		t.Fatalf("expected auto-scoped lease released after direct dispatch, still held by %q", owner)
+	}
+	if _, err := b.AcquireWriteLeaseForPrincipalAutoScoped(mcp2, true); err != nil {
+		t.Fatalf("expected mcp2 to acquire immediately after direct dispatch, got %v", err)
+	}
+	b.ReleaseAutoScopedLeaseForPrincipal(mcp2, 0)
+	if owner := b.SnapshotWriteOwner(); owner != "" {
+		t.Fatalf("expected ReleaseAutoScopedLeaseForPrincipal(0) to release lease, got %q", owner)
+	}
+
+	// (a2) Early rejection right after lease check (duplicate ActionID) releases auto-scoped lease.
+	if _, err := b.AcquireWriteLeaseForPrincipalAutoScoped(mcp1, true); err != nil {
+		t.Fatalf("re-acquire mcp1: %v", err)
+	}
+	if _, err := b.ProposeVerified(context.Background(), mcp1, domain.ActionProposal{
+		SessionID:     "sess-w5-auto",
+		Epoch:         epoch0,
+		ObservationID: obs1.ObservationID,
+		ActionID:      "w5-direct-move-1", // duplicate
+		Action:        domain.Action{Kind: domain.ActionMove, TargetPoint: domain.Point{X: 100, Y: 100}},
+	}); !errors.Is(err, ErrDuplicateActionID) {
+		t.Fatalf("expected ErrDuplicateActionID, got %v", err)
+	}
+	if owner := b.SnapshotWriteOwner(); owner != "" {
+		t.Fatalf("expected auto-scoped lease released on duplicate ActionID rejection, got %q", owner)
+	}
+
+	// (b) Explicit lease stays held after direct dispatch.
+	if _, err := b.AcquireWriteLeaseForPrincipalAutoScoped(mcp1, false); err != nil {
+		t.Fatalf("explicit acquire mcp1: %v", err)
+	}
+	obs2, err := b.Observe(context.Background(), mcp1, ipc.BrokerObserveRequest{})
+	if err != nil {
+		t.Fatalf("Observe 2: %v", err)
+	}
+	res2, err := b.ProposeVerified(context.Background(), mcp1, domain.ActionProposal{
+		SessionID:     "sess-w5-auto",
+		Epoch:         epoch0,
+		ObservationID: obs2.ObservationID,
+		ActionID:      "w5-explicit-move-1",
+		Action:        domain.Action{Kind: domain.ActionMove, TargetPoint: domain.Point{X: 120, Y: 120}},
+	})
+	if err != nil || res2.Outcome != domain.OutcomeVerified {
+		t.Fatalf("expected explicit direct move verified, res=%+v err=%v", res2, err)
+	}
+	if owner := b.SnapshotWriteOwner(); owner != mcp1.PrincipalID {
+		t.Fatalf("explicit lease MUST stay held after direct dispatch, got %q", owner)
+	}
+
+	// (c) IPC MsgLeaseRelease{AutoScoped: true} releases auto-scoped lease without bumping epoch
+	// and keeps post-action observation epoch valid.
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "w5.sock")
+	if len(sockPath) > 90 {
+		shortDir, mkErr := os.MkdirTemp("", "dv5-")
+		if mkErr != nil {
+			t.Fatalf("MkdirTemp: %v", mkErr)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+		sockPath = filepath.Join(shortDir, "w5.sock")
+	}
+	peer := ipc.PeerIdentity{PID: 9991, BinaryPath: "/usr/local/bin/dive-mcp"}
+	daemon, err := NewDaemon(DaemonConfig{
+		SocketPath:    sockPath,
+		PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		ApprovalSink:  func(ApprovalPrompt) {},
+		BrokerConfig: Config{
+			SessionID:       "sess-w5-ipc",
+			RelaxedApproval: true,
+			Executor:        &fakeExecutor{},
+			NowFn:           nowFn,
+			Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+				return makeWave1TestObs(p.SessionID, p.Epoch, p.ObservationID, nowFn()), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	defer func() { _ = daemon.Close() }()
+	daemon.Broker().SetTakeoverMonitorHealthy(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sec1, err := daemon.Authenticator().RegisterPrincipal("w5-mcp-1", domain.RoleMCP, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli1, err := ipc.Dial(ctx, sockPath, "w5-mcp-1", sec1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cli1.Close() }()
+
+	ipcEpoch0 := daemon.Broker().CurrentEpoch()
+	var acq ipc.LeaseResponse
+	if err := cli1.Call(ctx, ipc.MsgLeaseAcquire, ipc.LeaseRequest{AutoScoped: true}, &acq); err != nil {
+		t.Fatalf("MsgLeaseAcquire auto: %v", err)
+	}
+	var rel ipc.LeaseResponse
+	if err := cli1.Call(ctx, ipc.MsgLeaseRelease, ipc.LeaseReleaseRequest{AutoScoped: true, LeaseGen: acq.LeaseGen}, &rel); err != nil {
+		t.Fatalf("MsgLeaseRelease auto: %v", err)
+	}
+	if rel.Acquired || rel.Epoch != ipcEpoch0 || daemon.Broker().CurrentEpoch() != ipcEpoch0 {
+		t.Fatalf("auto MsgLeaseRelease must release without bumping epoch (got resp=%+v epoch=%d want=%d)",
+			rel, daemon.Broker().CurrentEpoch(), ipcEpoch0)
+	}
+	var postObs ipc.BrokerObserveResponse
+	if err := cli1.Call(ctx, ipc.MsgBrokerObserve, ipc.BrokerObserveRequest{}, &postObs); err != nil {
+		t.Fatalf("post-release observe: %v", err)
+	}
+	if postObs.Epoch != ipcEpoch0 {
+		t.Fatalf("expected post-release observation epoch %d, got %d", ipcEpoch0, postObs.Epoch)
+	}
+	// Explicit lease stays held if caller sends AutoScoped: true release.
+	if err := cli1.Call(ctx, ipc.MsgLeaseAcquire, ipc.LeaseRequest{AutoScoped: false}, &acq); err != nil {
+		t.Fatalf("MsgLeaseAcquire explicit: %v", err)
+	}
+	if err := cli1.Call(ctx, ipc.MsgLeaseRelease, ipc.LeaseReleaseRequest{AutoScoped: true}, &rel); err != nil {
+		t.Fatalf("MsgLeaseRelease auto over explicit: %v", err)
+	}
+	if !rel.Acquired || rel.Epoch != ipcEpoch0 {
+		t.Fatalf("auto MsgLeaseRelease must NOT release explicit lease, got %+v", rel)
+	}
+	// Empty / null payload performs full explicit release and bumps epoch.
+	if err := cli1.Call(ctx, ipc.MsgLeaseRelease, nil, &rel); err != nil {
+		t.Fatalf("MsgLeaseRelease explicit nil: %v", err)
+	}
+	if rel.Acquired || daemon.Broker().CurrentEpoch() <= ipcEpoch0 {
+		t.Fatalf("explicit MsgLeaseRelease must release and bump epoch, got %+v epoch=%d", rel, daemon.Broker().CurrentEpoch())
+	}
+}
+
+func TestWave5Batch1LedgerPersistOnEmptySustainedAndConcurrentRetry(t *testing.T) {
+	now := time.Now()
+	nowFn := func() time.Time { return now }
+
+	// (a) OS release succeeds, first persistLocked() fails -> next retry rewrites clean snapshot before clearing ledgerDegraded.
+	dir := t.TempDir()
+	snapDir := filepath.Join(dir, "snapdir")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snapPath := filepath.Join(snapDir, "ledger.json")
+	ledger := NewInputLedger("sess-w5-persist", 1, snapPath)
+	if err := ledger.MarkKeyDown(1, "ShiftLeft"); err != nil {
+		t.Fatalf("MarkKeyDown: %v", err)
+	}
+	// Direct ReleaseTargetsIfGeneration with empty targets must persist epoch & snapshot.
+	if err := ledger.ReleaseTargetsIfGeneration(2, nil, nil, nil, nil); err != nil {
+		t.Fatalf("ReleaseTargetsIfGeneration empty: %v", err)
+	}
+	snapEpoch, err := ReadSnapshot(snapPath)
+	if err != nil || snapEpoch.Epoch != 2 || len(snapEpoch.OwnedKeys) != 1 {
+		t.Fatalf("expected persisted epoch=2 snapshot on empty targets, got snap=%+v err=%v", snapEpoch, err)
+	}
+	// Block persistLocked by replacing snapshotPath with a directory.
+	if err := os.Remove(snapPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(snapPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bPersist, err := NewSafetyBroker(Config{
+		SessionID:       "sess-w5-persist",
+		Ledger:          ledger,
+		RelaxedApproval: true,
+		Executor:        &fakeExecutor{},
+		Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+			return makeWave1TestObs(p.SessionID, p.Epoch, p.ObservationID, nowFn()), nil
+		},
+		NowFn: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bPersist.ledgerRetryBackoff = []time.Duration{20 * time.Millisecond}
+	bPersist.ledgerSustainedRetryInterval = 25 * time.Millisecond
+	bPersist.SetTakeoverMonitorHealthy(true)
+	defer bPersist.StopLedgerRetry()
+
+	timing := bPersist.HandleTakeover(domain.RevokeHumanTakeover, "persist fail after os release")
+	if timing.CleanupErr == nil {
+		t.Fatal("expected CleanupErr when persistLocked fails")
+	}
+	if ledger.HasOwned() {
+		t.Fatal("expected OS release to have succeeded and removed in-memory hold")
+	}
+	if !bPersist.ledgerDegraded.Load() {
+		t.Fatal("expected ledgerDegraded=true while persist is failing")
+	}
+	// Wait past fast backoff; must remain degraded while snapshotPath is still a directory.
+	time.Sleep(80 * time.Millisecond)
+	if !bPersist.ledgerDegraded.Load() {
+		t.Fatal("ledgerDegraded must remain true while persistLocked continues failing")
+	}
+	// Restore snapshotPath to allow atomic file rewrite; sustained retry must rewrite clean snapshot and clear degraded.
+	if err := os.Remove(snapPath); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && bPersist.ledgerDegraded.Load() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if bPersist.ledgerDegraded.Load() {
+		t.Fatal("expected sustained retry to rewrite clean snapshot and clear ledgerDegraded")
+	}
+	cleanSnap, err := ReadSnapshot(snapPath)
+	if err != nil || len(cleanSnap.OwnedKeys) != 0 || len(cleanSnap.OwnedButtons) != 0 {
+		t.Fatalf("expected clean persisted empty snapshot, got snap=%+v err=%v", cleanSnap, err)
+	}
+
+	// (b) Sustained retry recovers after fast backoffs are exhausted.
+	errRel := errors.New("persistent os release error")
+	var failCalls atomic.Int32
+	failCalls.Store(3) // initial + 2 fast backoffs fail; sustained retry succeeds!
+	susLedger := NewInputLedger("sess-w5-sus", 1, "")
+	if err := susLedger.MarkKeyDown(1, "ControlLeft"); err != nil {
+		t.Fatal(err)
+	}
+	bSus, err := NewSafetyBroker(Config{
+		SessionID:       "sess-w5-sus",
+		Ledger:          susLedger,
+		RelaxedApproval: true,
+		Executor: &fakeExecutor{
+			releaseKeyFn: func(string) error {
+				if failCalls.Add(-1) >= 0 {
+					return errRel
+				}
+				return nil
+			},
+		},
+		Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+			return makeWave1TestObs(p.SessionID, p.Epoch, p.ObservationID, nowFn()), nil
+		},
+		NowFn: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bSus.ledgerRetryBackoff = []time.Duration{15 * time.Millisecond, 15 * time.Millisecond}
+	bSus.ledgerSustainedRetryInterval = 20 * time.Millisecond
+	bSus.SetTakeoverMonitorHealthy(true)
+	defer bSus.StopLedgerRetry()
+
+	_ = bSus.HandleTakeover(domain.RevokeHumanTakeover, "exhaust fast backoffs")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && bSus.ledgerDegraded.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if bSus.ledgerDegraded.Load() || susLedger.HasOwned() {
+		t.Fatalf("expected sustained retry to recover after fast backoffs exhausted (degraded=%v owned=%v)",
+			bSus.ledgerDegraded.Load(), susLedger.HasOwned())
+	}
+
+	// (c) Concurrent markLedgerDegraded() right as previous retry clears still recovers.
+	var retrigger atomic.Bool
+	retrigger.Store(true)
+	concLedger := NewInputLedger("sess-w5-conc", 1, "")
+	if err := concLedger.MarkKeyDown(1, "MetaLeft"); err != nil {
+		t.Fatal(err)
+	}
+	bConc, err := NewSafetyBroker(Config{
+		SessionID:       "sess-w5-conc",
+		Ledger:          concLedger,
+		RelaxedApproval: true,
+		Executor: &fakeExecutor{
+			releaseKeyFn: func(string) error {
+				if retrigger.CompareAndSwap(true, false) {
+					return errRel
+				}
+				return nil
+			},
+		},
+		Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+			return makeWave1TestObs(p.SessionID, p.Epoch, p.ObservationID, nowFn()), nil
+		},
+		NowFn: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bConc.ledgerRetryBackoff = []time.Duration{10 * time.Millisecond}
+	bConc.ledgerSustainedRetryInterval = 15 * time.Millisecond
+	bConc.SetTakeoverMonitorHealthy(true)
+	defer bConc.StopLedgerRetry()
+
+	bConc.markLedgerDegraded()
+	// Simulate concurrent markLedgerDegraded right around clear/exit.
+	go func() {
+		time.Sleep(12 * time.Millisecond)
+		bConc.markLedgerDegraded()
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (bConc.ledgerDegraded.Load() || concLedger.HasOwned()) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if bConc.ledgerDegraded.Load() || concLedger.HasOwned() {
+		t.Fatalf("expected concurrent markLedgerDegraded to recover (degraded=%v owned=%v)",
+			bConc.ledgerDegraded.Load(), concLedger.HasOwned())
+	}
+}

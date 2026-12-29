@@ -54,6 +54,8 @@ func TestV0111IntentCorpus8Locales(t *testing.T) {
 		{"en", "neg_same_clause_conflict", "don't send the draft and send the final", false, false, false},
 		{"en", "neg_multi_clause_conflict", "send the report, don't send the draft", false, false, false},
 		{"en", "neg_post_verb", "send the email not now", false, false, false},
+		{"en", "neg_quoted_do_not_delete", `please "do not" delete files`, false, false, false},
+		{"en", "neg_quoted_never_run", `"never" run command`, false, false, false},
 		// Interrogative / Hypothetical
 		{"en", "question_submit", "what happens if I click submit?", false, false, false},
 		{"en", "question_send", "should I send this email?", false, false, false},
@@ -86,6 +88,8 @@ func TestV0111IntentCorpus8Locales(t *testing.T) {
 		{"zh-CN", "neg_send_later", "先别发", false, false, false},
 		{"zh-CN", "neg_send_later_full", "先别发送这条消息", false, false, false},
 		{"zh-CN", "neg_delete", "别删除这个文件夹", false, false, false},
+		{"zh-CN", "neg_quoted_buyao_delete", "请“不要”删除文件", false, false, false},
+		{"zh-CN", "neg_quoted_bie_send", "“别”发送消息", false, false, false},
 		{"zh-CN", "neg_terminal", "千万不要打开终端运行命令", false, false, false},
 		{"zh-CN", "question_hypothetical_delete", "如果点删除会怎样？", false, false, false},
 		{"zh-CN", "question_delete_ma", "删除吗？", false, false, false},

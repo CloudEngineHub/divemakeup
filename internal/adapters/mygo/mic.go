@@ -1012,6 +1012,7 @@ func (m *MicCapturer) Start(epoch uint64) error {
 					sysStarted = true
 				} else {
 					m.sysOnly.Store(false)
+					m.sysDegraded.Store(true)
 					m.activeEpoch.Store(0)
 					m.cancelCaptureContext()
 					return fmt.Errorf("%w (system audio fallback failed: %v)", err, sysErr)
@@ -1028,6 +1029,7 @@ func (m *MicCapturer) Start(epoch uint64) error {
 	if m.sysRec != nil && m.includeSystemAudio.Load() && !sysStarted {
 		if err := m.sysRec.Start(); err != nil {
 			if m.sysOnly.Load() {
+				m.sysDegraded.Store(true)
 				m.activeEpoch.Store(0)
 				m.cancelCaptureContext()
 				return err

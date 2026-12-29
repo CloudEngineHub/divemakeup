@@ -232,3 +232,81 @@ func TestEchoGateBypassesCorrelatedFilterWhenStretched(t *testing.T) {
 		t.Fatalf("expected EchoFilterActive=true once back at 1.0x, got %+v", dNormal)
 	}
 }
+
+func TestEchoGateSuppressesBargeInWhenStretchedWithoutExperimentalFilter(t *testing.T) {
+	loudPCM := float32ToPCM16(synthBroadband(320, 0x13579bdf, 0.90))
+	loudRMS := PCM16RMSLevel(loudPCM)
+	if loudRMS < DefaultEchoGateConfig().BargeInRMSThreshold {
+		t.Fatalf("test setup error: loudRMS=%.3f below barge-in threshold", loudRMS)
+	}
+
+	for _, rate := range []float64{0.85, 1.5} {
+		now := time.Now()
+		clk := NewPlaybackClock(1, 40*time.Millisecond, 180*time.Millisecond, func() time.Time { return now })
+		cfg := DefaultEchoGateConfig()
+		cfg.Route = AudioRouteSpeaker
+		cfg.EnableExperimentalEchoFilter = false
+		cfg.BargeInMinFrames = 3
+		cfg.VAD.StartMinFrames = 3
+		gate := NewEchoGate(1, clk, cfg)
+		if gate.expFilter != nil {
+			t.Fatalf("rate %.2f: expected expFilter == nil under default config", rate)
+		}
+
+		clk.OnAudioQueuedWithRate(1, 9600, 24000, rate)
+		if !clk.IsStretched() || !clk.IsEchoSuppressed() {
+			t.Fatalf("rate %.2f: expected stretched echo window active", rate)
+		}
+
+		// ProcessFrame must suppress sustained loud frames without BargeInOverride.
+		for i := 0; i < 6; i++ {
+			d := gate.ProcessFrame(1, loudPCM)
+			if !d.Suppressed || !d.EchoWindowOpen || d.BargeInOverride || d.EchoFilterActive {
+				t.Fatalf("rate %.2f ProcessFrame[%d]: expected suppressed without barge-in, got %+v", rate, i, d)
+			}
+		}
+
+		// ProcessRMS must also suppress sustained loud frames without BargeInOverride.
+		for i := 0; i < 6; i++ {
+			d := gate.ProcessRMS(1, loudRMS)
+			if !d.Suppressed || !d.EchoWindowOpen || d.BargeInOverride {
+				t.Fatalf("rate %.2f ProcessRMS[%d]: expected suppressed without barge-in, got %+v", rate, i, d)
+			}
+		}
+
+		// Headphones route remains unaffected (full-duplex during stretched playback).
+		gate.SetRoute(AudioRouteHeadphones, 2)
+		clk.OnStop(2, 0)
+		clk.OnAudioQueuedWithRate(2, 9600, 24000, rate)
+		var sawFrameSpeech bool
+		for i := 0; i < 4; i++ {
+			d := gate.ProcessFrame(2, loudPCM)
+			if d.Suppressed {
+				t.Fatalf("rate %.2f headphones ProcessFrame[%d]: must not suppress, got %+v", rate, i, d)
+			}
+			if d.VAD.Active {
+				sawFrameSpeech = true
+			}
+		}
+		if !sawFrameSpeech {
+			t.Fatalf("rate %.2f headphones ProcessFrame: expected VAD active", rate)
+		}
+
+		gate.SetRoute(AudioRouteHeadphones, 3)
+		clk.OnStop(3, 0)
+		clk.OnAudioQueuedWithRate(3, 9600, 24000, rate)
+		var sawRMSSpeech bool
+		for i := 0; i < 4; i++ {
+			d := gate.ProcessRMS(3, loudRMS)
+			if d.Suppressed {
+				t.Fatalf("rate %.2f headphones ProcessRMS[%d]: must not suppress, got %+v", rate, i, d)
+			}
+			if d.VAD.Active {
+				sawRMSSpeech = true
+			}
+		}
+		if !sawRMSSpeech {
+			t.Fatalf("rate %.2f headphones ProcessRMS: expected VAD active", rate)
+		}
+	}
+}

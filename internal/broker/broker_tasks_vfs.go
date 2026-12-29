@@ -691,6 +691,8 @@ func classifyBrokerReason(reason string) string {
 		strings.Contains(lower, "epoch revoked"),
 		strings.Contains(lower, "broker takeover revoked"):
 		return domain.ErrCodeObservationStale
+	case strings.Contains(lower, "ledger persistence failed"):
+		return domain.ErrCodeLedgerDegraded
 	default:
 		return ""
 	}

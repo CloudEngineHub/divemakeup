@@ -157,6 +157,26 @@ func (b *SafetyBroker) acquireWriteLeaseInternal(principalID string, role domain
 	return LeaseAcquireResult{Preexisting: false, LeaseGen: b.leaseGen}, nil
 }
 
+// ReleaseAutoScopedLeaseForPrincipal releases an idle auto-scoped write lease owned by vp
+// without invoking HandleTakeover or bumping the execution epoch.
+func (b *SafetyBroker) ReleaseAutoScopedLeaseForPrincipal(vp ipc.VerifiedPrincipal, leaseGen uint64) bool {
+	if b == nil || vp.PrincipalID == "" || vp.InstanceGen == 0 || !validWriterRole(vp.Role) {
+		return false
+	}
+	if leaseGen == 0 {
+		b.mu.Lock()
+		if b.writeOwnerAutoScoped && !b.writeOwnerDisconnecting &&
+			b.writeOwnerID == vp.PrincipalID && b.writeOwnerRole == vp.Role && b.writeOwnerInstGen == vp.InstanceGen {
+			leaseGen = b.leaseGen
+		}
+		b.mu.Unlock()
+		if leaseGen == 0 {
+			return false
+		}
+	}
+	return b.ReleaseAutoScopedLeaseIfIdle(vp.PrincipalID, vp.InstanceGen, leaseGen)
+}
+
 // ReleaseAutoScopedLeaseIfIdle releases an auto-scoped write lease strictly when no pending
 // challenge, pending/dispatching action, or in-flight dispatch remains bound to leaseGen.
 // It never calls HandleTakeover and never bumps the execution epoch.

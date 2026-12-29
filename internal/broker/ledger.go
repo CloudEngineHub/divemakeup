@@ -421,12 +421,13 @@ func (l *InputLedger) ReleaseTargetsIfGeneration(
 		l.ownedKeys[name] = entry
 		keys = append(keys, target{name: name, gen: wantGen})
 	}
-	if len(buttons) == 0 && len(keys) == 0 {
-		l.mu.Unlock()
-		return nil
-	}
 	if epoch > l.epoch {
 		l.epoch = epoch
+	}
+	if len(buttons) == 0 && len(keys) == 0 {
+		persistErr := l.persistLocked()
+		l.mu.Unlock()
+		return persistErr
 	}
 	sort.Slice(buttons, func(i, j int) bool { return buttons[i].name < buttons[j].name })
 	sort.Slice(keys, func(i, j int) bool { return keys[i].name < keys[j].name })

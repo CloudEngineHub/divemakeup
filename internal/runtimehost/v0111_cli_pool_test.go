@@ -75,6 +75,7 @@ func main() {
 	stateDir := filepath.Dir(exePath)
 	helpCountFile := filepath.Join(stateDir, base+".helpcount")
 	hangFlagFile := filepath.Join(stateDir, base+".hang")
+	failHelpFlagFile := filepath.Join(stateDir, base+".failhelp")
 	visionFlagFile := filepath.Join(stateDir, base+".novision")
 	turnLogFile := filepath.Join(stateDir, base+".turns.jsonl")
 	childPidFile := filepath.Join(stateDir, base+".childpid")
@@ -90,6 +91,10 @@ func main() {
 			if _, err := os.Stat(hangFlagFile); err == nil {
 				time.Sleep(5 * time.Second)
 				return
+			}
+			if _, err := os.Stat(failHelpFlagFile); err == nil {
+				fmt.Fprintln(os.Stderr, "transient pi help failure")
+				os.Exit(1)
 			}
 			fmt.Println("usage: pi --mode rpc --no-tools --no-extensions --no-mcp --no-session --model <m>")
 			return
@@ -157,6 +162,54 @@ func main() {
 				writeJSON(map[string]any{"type": "agent_end", "id": msg.ID})
 				continue
 			}
+			if strings.Contains(msg.Message, "PI_DISPOSITION_HANDLED") {
+				rec, _ := json.Marshal(map[string]any{"pid": pid, "id": msg.ID, "wd": wd, "msg": msg.Message, "histLen": len(history)})
+				appendLine(turnLogFile, string(rec))
+				writeJSON(map[string]any{"type": "response", "id": msg.ID, "success": true, "data": map[string]any{"disposition": "handled"}})
+				continue
+			}
+			if strings.Contains(msg.Message, "PI_RETRY_SEQUENCE") {
+				history = append(history, msg.Message)
+				rec, _ := json.Marshal(map[string]any{"pid": pid, "id": msg.ID, "wd": wd, "msg": msg.Message, "histLen": len(history)})
+				appendLine(turnLogFile, string(rec))
+				writeJSON(map[string]any{"type": "response", "id": msg.ID, "success": true})
+				writeJSON(map[string]any{"type": "turn_start"})
+				writeJSON(map[string]any{"type": "turn_end", "message": map[string]any{"role": "assistant", "content": []any{}}})
+				writeJSON(map[string]any{"type": "agent_end", "willRetry": true})
+				reply := fmt.Sprintf("retried pid=%d id=%s", pid, msg.ID)
+				writeJSON(map[string]any{"type": "turn_start"})
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": reply}})
+				writeJSON(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "content": []map[string]any{{"type": "text", "text": reply}}}})
+				writeJSON(map[string]any{"type": "turn_end", "message": map[string]any{"role": "assistant", "content": []map[string]any{{"type": "text", "text": reply}}}})
+				writeJSON(map[string]any{"type": "agent_end", "willRetry": false})
+				writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+				continue
+			}
+			if strings.Contains(msg.Message, "PI_AGENT_SETTLED_ABORTED") {
+				rec, _ := json.Marshal(map[string]any{"pid": pid, "id": msg.ID, "wd": wd, "msg": msg.Message, "histLen": len(history)})
+				appendLine(turnLogFile, string(rec))
+				writeJSON(map[string]any{"type": "response", "id": msg.ID, "success": true})
+				writeJSON(map[string]any{"type": "turn_start"})
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "partial-before-abort"}})
+				writeJSON(map[string]any{"type": "turn_end", "status": "completed"})
+				writeJSON(map[string]any{"type": "agent_end", "willRetry": false})
+				writeJSON(map[string]any{"type": "agent_settled", "aborted": true})
+				continue
+			}
+			if strings.Contains(msg.Message, "REAL_PI_IDLESS") {
+				history = append(history, msg.Message)
+				rec, _ := json.Marshal(map[string]any{"pid": pid, "id": msg.ID, "wd": wd, "msg": msg.Message, "histLen": len(history)})
+				appendLine(turnLogFile, string(rec))
+				writeJSON(map[string]any{"type": "response", "id": msg.ID, "success": true})
+				reply := fmt.Sprintf("idless pid=%d id=%s hist=%s", pid, msg.ID, strings.Join(history, "|"))
+				writeJSON(map[string]any{"type": "turn_start"})
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": reply}})
+				writeJSON(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "content": []map[string]any{{"type": "text", "text": reply}}}})
+				writeJSON(map[string]any{"type": "turn_end", "message": map[string]any{"role": "assistant", "content": []map[string]any{{"type": "text", "text": reply}}}})
+				writeJSON(map[string]any{"type": "agent_end", "willRetry": false})
+				writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+				continue
+			}
 			history = append(history, msg.Message)
 			rec, _ := json.Marshal(map[string]any{
 				"pid": pid, "id": msg.ID, "wd": wd, "msg": msg.Message, "histLen": len(history), "args": args,
@@ -178,6 +231,10 @@ func main() {
 		}
 		if isHelp {
 			appendLine(helpCountFile, "1")
+			if _, err := os.Stat(failHelpFlagFile); err == nil {
+				fmt.Fprintln(os.Stderr, "transient codex help failure")
+				os.Exit(1)
+			}
 			fmt.Println("usage: codex app-server --stdio -c <k=v>")
 			return
 		}
@@ -1014,5 +1071,209 @@ func TestPiConcurrentCloseTaskDuringActiveTurnNoRace(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("iteration %d: CloseTask hung", i)
 		}
+	}
+}
+
+func TestPiRPCOfficialTerminationProtocolAndIDLessEvents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signal 0 liveness check is POSIX-only")
+	}
+	dir := t.TempDir()
+	bin := buildPoolMockBinary(t, dir, "pi-pool")
+	turnLogFile := filepath.Join(dir, "pi-pool.turns.jsonl")
+
+	mgr := NewBridgeManager()
+	defer mgr.Close()
+	mgr.BinaryOverrides = map[string]string{"pi": bin}
+	mgr.Timeout = 10 * time.Second
+
+	type piTurnRec struct {
+		PID     int    `json:"pid"`
+		ID      string `json:"id"`
+		HistLen int    `json:"histLen"`
+		Msg     string `json:"msg"`
+	}
+
+	// (a) 3 consecutive pooled turns using ID-less Pi 1.10.0 sequence reuse exact same PID with zero cross-talk.
+	ctx := WithCLIBridgeTaskID(context.Background(), "task-idless")
+	var replies []string
+	for i := 1; i <= 3; i++ {
+		resp := mgr.Handle(ctx, ipc.CLIBridgeRequest{
+			Action:  "turn",
+			AgentID: "pi",
+			ModelID: "m1",
+			Prompt:  fmt.Sprintf("REAL_PI_IDLESS-%d", i),
+		})
+		if resp.ErrorText != "" {
+			t.Fatalf("idless turn %d failed: %+v", i, resp)
+		}
+		replies = append(replies, resp.ReplyText)
+	}
+	recs := readJSONLines[piTurnRec](t, turnLogFile)
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 turn records, got %d: %+v", len(recs), recs)
+	}
+	pid := recs[0].PID
+	for i, wantID := range []string{"1", "2", "3"} {
+		if recs[i].PID != pid || recs[i].ID != wantID || recs[i].HistLen != i+1 {
+			t.Fatalf("turn %d mismatch: rec=%+v wantPID=%d wantID=%s", i+1, recs[i], pid, wantID)
+		}
+	}
+	if !strings.Contains(replies[2], "hist=REAL_PI_IDLESS-1|REAL_PI_IDLESS-2|REAL_PI_IDLESS-3") {
+		t.Fatalf("unexpected idless reply: %q", replies[2])
+	}
+
+	// (b) agent_end(willRetry:true) followed by retry turn -> agent_end(willRetry:false) -> agent_settled(aborted:false).
+	retryResp := mgr.Handle(ctx, ipc.CLIBridgeRequest{
+		Action:  "turn",
+		AgentID: "pi",
+		ModelID: "m1",
+		Prompt:  "PI_RETRY_SEQUENCE",
+	})
+	if retryResp.ErrorText != "" || !strings.HasPrefix(retryResp.ReplyText, fmt.Sprintf("retried pid=%d id=4", pid)) {
+		t.Fatalf("expected retry turn to succeed on same pid %d id=4, got %+v", pid, retryResp)
+	}
+
+	// (c) response with data.disposition == "handled" returns immediately without waiting for agent_settled.
+	start := time.Now()
+	handledResp := mgr.Handle(ctx, ipc.CLIBridgeRequest{
+		Action:  "turn",
+		AgentID: "pi",
+		ModelID: "m1",
+		Prompt:  "PI_DISPOSITION_HANDLED",
+	})
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("disposition=handled took too long (%v); should return immediately", elapsed)
+	}
+	if handledResp.ErrorText != "" {
+		t.Fatalf("disposition=handled failed: %+v", handledResp)
+	}
+	if !processAlive(pid) {
+		t.Fatalf("expected session pid %d to remain reusable after disposition=handled", pid)
+	}
+
+	// (d) agent_settled(aborted:true) returns error and discards the session.
+	abortResp := mgr.Handle(ctx, ipc.CLIBridgeRequest{
+		Action:  "turn",
+		AgentID: "pi",
+		ModelID: "m1",
+		Prompt:  "PI_AGENT_SETTLED_ABORTED",
+	})
+	if abortResp.ErrorText == "" || !strings.Contains(strings.ToLower(abortResp.ErrorText), "aborted") {
+		t.Fatalf("expected aborted error on agent_settled(aborted:true), got %+v", abortResp)
+	}
+	waitForProcessGone(t, pid, 3*time.Second)
+
+	// Next turn spawns a brand-new PID with id=1.
+	afterAbort := mgr.Handle(ctx, ipc.CLIBridgeRequest{
+		Action:  "turn",
+		AgentID: "pi",
+		ModelID: "m1",
+		Prompt:  "REAL_PI_IDLESS-after",
+	})
+	if afterAbort.ErrorText != "" {
+		t.Fatalf("turn after aborted session failed: %+v", afterAbort)
+	}
+	recs = readJSONLines[piTurnRec](t, turnLogFile)
+	last := recs[len(recs)-1]
+	if last.PID == pid || last.ID != "1" {
+		t.Fatalf("expected fresh PID and id=1 after aborted session, got %+v (old pid=%d)", last, pid)
+	}
+
+	// Verify idle benign agent_settled guard strictly rejects error/tool/aborted frames.
+	if !isBenignIdlePiAgentSettled([]byte(`{"type":"agent_settled"}`)) {
+		t.Fatal("expected bare agent_settled to be benign")
+	}
+	if !isBenignIdlePiAgentSettled([]byte(`{"type":"agent_settled","aborted":false}`)) {
+		t.Fatal("expected agent_settled(aborted:false) to be benign")
+	}
+	for _, bad := range []string{
+		`{"type":"agent_settled","aborted":true}`,
+		`{"type":"agent_settled","aborted":false,"error":"boom"}`,
+		`{"type":"agent_settled","aborted":false,"toolName":"bash"}`,
+		`{"type":"agent_end"}`,
+		`{"type":"message_update"}`,
+	} {
+		if isBenignIdlePiAgentSettled([]byte(bad)) {
+			t.Fatalf("expected %s to NOT be treated as benign idle agent_settled", bad)
+		}
+	}
+}
+
+func TestProbeCachePositiveNegativeTTLAndUncachedTransientHelpErr(t *testing.T) {
+	dir := t.TempDir()
+	piBin := buildPoolMockBinary(t, dir, "pi-pool")
+	codexBin := buildPoolMockBinary(t, dir, "codex-pool")
+	piHelpCount := filepath.Join(dir, "pi-pool.helpcount")
+	piFailHelp := filepath.Join(dir, "pi-pool.failhelp")
+	codexHelpCount := filepath.Join(dir, "codex-pool.helpcount")
+	codexFailHelp := filepath.Join(dir, "codex-pool.failhelp")
+
+	cache := newCLIProbeCache()
+	now := time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC)
+	cache.nowFunc = func() time.Time { return now }
+
+	// 1. Positive TTL = 15m, negative TTL = 30s.
+	posKey := binaryProbeKey{agentID: "pi", realPath: "/tmp/pos", mtimeUnixNano: 1, sizeBytes: 10}
+	negKey := binaryProbeKey{agentID: "pi", realPath: "/tmp/neg", mtimeUnixNano: 2, sizeBytes: 20}
+	cache.setCaps(context.Background(), posKey, piProbeCaps{ResolvedPath: "/tmp/pos"}, nil)
+	cache.setCaps(context.Background(), negKey, nil, ErrCLIToolLockUnsupported)
+
+	now = now.Add(29 * time.Second)
+	if _, _, hit := cache.getCaps(negKey); !hit {
+		t.Fatal("expected negative probe cache hit before 30s TTL")
+	}
+	now = now.Add(1 * time.Second)
+	if _, _, hit := cache.getCaps(negKey); hit {
+		t.Fatal("expected negative probe cache expired at 30s TTL")
+	}
+	if _, _, hit := cache.getCaps(posKey); !hit {
+		t.Fatal("expected positive probe cache still valid at 30s")
+	}
+	now = now.Add(14*time.Minute + 29*time.Second)
+	if _, _, hit := cache.getCaps(posKey); !hit {
+		t.Fatal("expected positive probe cache hit at 14m59s")
+	}
+	now = now.Add(1 * time.Second)
+	if _, _, hit := cache.getCaps(posKey); hit {
+		t.Fatal("expected positive probe cache expired at 15m TTL")
+	}
+
+	// 2. Transient helpErr on pi MUST NOT be cached.
+	if err := os.WriteFile(piFailHelp, []byte("1"), 0o600); err != nil {
+		t.Fatalf("write pi failhelp: %v", err)
+	}
+	pi := &PiRPCBridge{BinaryPath: piBin, Timeout: 5 * time.Second, probeCache: cache}
+	if _, err := pi.probeCLI(context.Background()); !errors.Is(err, ErrCLIToolLockUnsupported) {
+		t.Fatalf("expected ErrCLIToolLockUnsupported on transient pi help failure, got %v", err)
+	}
+	if got := countLines(t, piHelpCount); got != 1 {
+		t.Fatalf("expected 1 pi help call, got %d", got)
+	}
+	_ = os.Remove(piFailHelp)
+	if _, err := pi.probeCLI(context.Background()); err != nil {
+		t.Fatalf("expected pi probe to retry and succeed after transient helpErr, got %v", err)
+	}
+	if got := countLines(t, piHelpCount); got != 2 {
+		t.Fatalf("expected transient pi helpErr not cached (2 help calls), got %d", got)
+	}
+
+	// 3. Transient helpErr on codex MUST NOT be cached.
+	if err := os.WriteFile(codexFailHelp, []byte("1"), 0o600); err != nil {
+		t.Fatalf("write codex failhelp: %v", err)
+	}
+	codex := &CodexAppServerBridge{BinaryPath: codexBin, Timeout: 5 * time.Second, probeCache: cache}
+	if _, err := codex.probeCLI(context.Background()); !errors.Is(err, ErrCLIToolLockUnsupported) {
+		t.Fatalf("expected ErrCLIToolLockUnsupported on transient codex help failure, got %v", err)
+	}
+	if got := countLines(t, codexHelpCount); got != 1 {
+		t.Fatalf("expected 1 codex help call, got %d", got)
+	}
+	_ = os.Remove(codexFailHelp)
+	if _, err := codex.probeCLI(context.Background()); err != nil {
+		t.Fatalf("expected codex probe to retry and succeed after transient helpErr, got %v", err)
+	}
+	if got := countLines(t, codexHelpCount); got != 2 {
+		t.Fatalf("expected transient codex helpErr not cached (2 help calls), got %d", got)
 	}
 }

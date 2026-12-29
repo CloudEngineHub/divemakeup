@@ -193,6 +193,18 @@ func TestV0111MCPErrorsOption3ABlackBox(t *testing.T) {
 		"y":              120,
 	})
 	assertOption3ARecoverable(t, "(a) TAKEOVER_QUIET_PERIOD", quietRes, domain.ErrCodeTakeoverQuietPeriod, true, true)
+
+	// (e) Redacted divemakeup_observe returns outcome="rejected" and non-empty zero-PII reason.
+	sensitive.Store(true)
+	redObsRes := mcp1.callTool(t, "divemakeup_observe", map[string]any{})
+	redObsSC := assertOption3ARecoverable(t, "(e) SENSITIVE_SURFACE_REDACTED observe", redObsRes, domain.ErrCodeSensitiveSurfaceRedacted, false, false)
+	if redObsSC["outcome"] != "rejected" {
+		t.Fatalf("(e) expected outcome=rejected on redacted observe, got %+v", redObsSC)
+	}
+	if reason, _ := redObsSC["reason"].(string); reason != "observation redacted (sensitive_window)" {
+		t.Fatalf("(e) expected fixed zero-PII reason on redacted observe, got %+v", redObsSC)
+	}
+	sensitive.Store(false)
 }
 
 func assertOption3ARecoverable(t *testing.T, label string, callRes map[string]any, wantCode string, wantRetryable, wantPositiveRetryMs bool) map[string]any {

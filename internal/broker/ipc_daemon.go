@@ -428,6 +428,24 @@ func (d *Daemon) handleIPCInner(ctx context.Context, vp ipc.VerifiedPrincipal, m
 		}, nil
 
 	case ipc.MsgLeaseRelease:
+		var req ipc.LeaseReleaseRequest
+		trimmed := bytes.TrimSpace(payload)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := decodeStrictPayload(trimmed, &req); err != nil {
+				return nil, fmt.Errorf("broker: decode lease release request: %w", err)
+			}
+		}
+		if req.AutoScoped {
+			d.broker.ReleaseAutoScopedLeaseForPrincipal(vp, req.LeaseGen)
+			stillOwned := d.broker.SnapshotWriteOwner() == vp.PrincipalID
+			return ipc.LeaseResponse{
+				SessionID:   d.broker.sessionID,
+				Acquired:    stillOwned,
+				Epoch:       d.broker.epochs.Current(),
+				Preexisting: stillOwned,
+				LeaseGen:    d.broker.CurrentLeaseGen(),
+			}, nil
+		}
 		d.broker.OnPrincipalInstanceDisconnect(vp.PrincipalID, vp.InstanceGen)
 		return ipc.LeaseResponse{
 			SessionID:   d.broker.sessionID,

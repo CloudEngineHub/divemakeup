@@ -422,21 +422,18 @@ func (g *EchoGate) ProcessFrame(epoch uint64, pcm16 []byte) EchoGateDecision {
 	filterActive := false
 	suppDB := 0.0
 
-	stretchedBypass := false
-	if echoSuppressed && g.route != AudioRouteHeadphones && g.expFilter != nil && g.ref != nil {
-		if g.clock != nil && g.clock.IsStretched() {
-			// Under WSOLA pitch-preserving time stretch, pre-WSOLA PlaybackReference cannot
-			// cancel speaker echo. Suppress barge-in override for the stretched window so
-			// loud speaker playback never self-interrupts the active reply.
-			stretchedBypass = true
-		} else {
-			fRes := g.expFilter.Process(pcm16, g.ref)
-			if fRes.Active && !fRes.Bypassed {
-				effectivePCM = fRes.FilteredPCM16
-				rms = fRes.ResidualRMS
-				filterActive = true
-				suppDB = fRes.SuppressionDB
-			}
+	// Under WSOLA pitch-preserving time stretch, pre-WSOLA PlaybackReference cannot
+	// cancel speaker echo. Suppress barge-in override for the stretched window even
+	// when the experimental correlated filter is disabled so loud speaker playback
+	// never self-interrupts the active reply.
+	stretchedBypass := echoSuppressed && g.route != AudioRouteHeadphones && g.clock != nil && g.clock.IsStretched()
+	if echoSuppressed && !stretchedBypass && g.route != AudioRouteHeadphones && g.expFilter != nil && g.ref != nil {
+		fRes := g.expFilter.Process(pcm16, g.ref)
+		if fRes.Active && !fRes.Bypassed {
+			effectivePCM = fRes.FilteredPCM16
+			rms = fRes.ResidualRMS
+			filterActive = true
+			suppDB = fRes.SuppressionDB
 		}
 	}
 
@@ -455,7 +452,9 @@ func (g *EchoGate) ProcessRMS(epoch uint64, rms float64) EchoGateDecision {
 	if epoch == 0 || epoch != g.epoch {
 		return EchoGateDecision{Suppressed: true, Route: g.route}
 	}
-	return g.processRMSLocked(epoch, rms, g.clock.IsEchoSuppressed(), false)
+	echoSuppressed := g.clock.IsEchoSuppressed()
+	stretchedBypass := echoSuppressed && g.route != AudioRouteHeadphones && g.clock != nil && g.clock.IsStretched()
+	return g.processRMSLocked(epoch, rms, echoSuppressed, stretchedBypass)
 }
 
 func (g *EchoGate) processRMSLocked(epoch uint64, rms float64, echoSuppressed bool, disableBargeIn bool) EchoGateDecision {

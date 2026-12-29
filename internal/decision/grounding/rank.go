@@ -206,11 +206,11 @@ func RankCandidates(cands []GroundedCandidate, opts RankOptions) ([]RankedCandid
 		}
 
 		candRev := c.effectiveTargetRevision()
-		if activeRev > 0 && candRev > 0 && candRev != activeRev {
+		if activeRev > 0 && candRev != activeRev {
 			continue
 		}
 		candWin := c.effectiveWindowID()
-		if activeWin != "" && candWin != "" && candWin != activeWin {
+		if activeWin != "" && candWin != activeWin {
 			continue
 		}
 
@@ -288,7 +288,13 @@ func RankCandidates(cands []GroundedCandidate, opts RankOptions) ([]RankedCandid
 	spanX := maxX - minX
 	spanY := maxY - minY
 
-	out := make([]RankedCandidate, 0, len(entries))
+	// Pair each surviving RankedCandidate directly with its candidateEntry so skipping a
+	// non-finite score can never shift subsequent metadata indices.
+	type sortRow struct {
+		ranked RankedCandidate
+		entry  candidateEntry
+	}
+	rows := make([]sortRow, 0, len(entries))
 	for _, e := range entries {
 		score := rankSourceBlendWeight*e.sourceWt + rankConfidenceBlendWeight*e.conf + e.match.bonus()
 		webBoost := false
@@ -337,22 +343,14 @@ func RankCandidates(cands []GroundedCandidate, opts RankOptions) ([]RankedCandid
 			reasonParts = append(reasonParts, fmt.Sprintf("spatial=%s", hint))
 		}
 
-		out = append(out, RankedCandidate{
-			Candidate: e.cand,
-			Score:     score,
-			Reason:    strings.Join(reasonParts, " "),
+		rows = append(rows, sortRow{
+			ranked: RankedCandidate{
+				Candidate: e.cand,
+				Score:     score,
+				Reason:    strings.Join(reasonParts, " "),
+			},
+			entry: e,
 		})
-	}
-
-	// Build a lookup from candidate slice index via parallel metadata slice for deterministic sorting.
-	// Since RankedCandidate does not embed area/priority directly, sort indices and materialize in order.
-	type sortRow struct {
-		ranked RankedCandidate
-		entry  candidateEntry
-	}
-	rows := make([]sortRow, len(out))
-	for i := range out {
-		rows[i] = sortRow{ranked: out[i], entry: entries[i]}
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
@@ -392,6 +390,7 @@ func RankCandidates(cands []GroundedCandidate, opts RankOptions) ([]RankedCandid
 		return a.entry.cand.Bounds.X < b.entry.cand.Bounds.X
 	})
 
+	out := make([]RankedCandidate, len(rows))
 	for i := range rows {
 		out[i] = rows[i].ranked
 	}

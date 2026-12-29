@@ -171,3 +171,23 @@ func TestV0111D4_LiveBarDualAudioBadgeRenderingAndStoreIsolation(t *testing.T) {
 		t.Fatalf("exec bar badge %q out of bounds: ok=%v rect=%+v canvas=%dx%d", execLbl, ok, r, ew, eh)
 	}
 }
+
+func TestV0111D4_NonCompactDesiredHeightNotInflatedByAudioBadgeWidth(t *testing.T) {
+	lb := NewCompactLiveBarState(LangEN, 1)
+	lb.CompactIsland.Set(false)
+	lb.AudioBadgeMode.Set(AudioBadgeModeSysDegraded)
+
+	baseExtra := lb.extraLayersHeight()
+	if gotH := lb.DesiredHeight(); gotH != liveBarCompactH+baseExtra {
+		t.Fatalf("non-compact height without extra layers = %d, want %d (badgeExtra=%d)", gotH, liveBarCompactH+baseExtra, lb.audioBadgeExtraWidth())
+	}
+
+	lb.TranscriptText.Set("Active subtitle line")
+	withExtra := lb.extraLayersHeight()
+	if withExtra <= baseExtra {
+		t.Fatalf("expected extraLayersHeight() > %d with transcript layer, got %d", baseExtra, withExtra)
+	}
+	if gotH := lb.DesiredHeight(); gotH != liveBarCompactH+withExtra {
+		t.Fatalf("non-compact height with extra layer = %d, want %d (badgeExtra=%d)", gotH, liveBarCompactH+withExtra, lb.audioBadgeExtraWidth())
+	}
+}

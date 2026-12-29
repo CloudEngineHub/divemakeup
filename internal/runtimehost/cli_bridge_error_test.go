@@ -261,3 +261,22 @@ func TestBridgeManagerHandleTypedErrorKindAndRedaction(t *testing.T) {
 		t.Fatalf("expected unavailable ErrorKind on probe response & agent, got %+v", probeResp)
 	}
 }
+
+func TestSanitizeBridgeRawTextStripsControlCharsBeforeRedaction(t *testing.T) {
+	splitKey := "sk-\x00ABCDEFGH1234567890"
+	splitBearer := "Authorization: Bearer \x01eyJhbGciOiJIUzI1NiJ9.payload.sig"
+	splitEsc := "key=sk-\x1bXYZ123456789012345"
+
+	gotKey := sanitizeBridgeRawText(splitKey)
+	if strings.Contains(gotKey, "ABCDEFGH1234567890") {
+		t.Fatalf("control-char split sk- key bypassed redaction: %q", gotKey)
+	}
+	gotBearer := sanitizeBridgeRawText(splitBearer)
+	if strings.Contains(gotBearer, "eyJhbGciOiJIUzI1NiJ9") {
+		t.Fatalf("control-char split Bearer token bypassed redaction: %q", gotBearer)
+	}
+	gotEsc := sanitizeBridgeRawText(splitEsc)
+	if strings.Contains(gotEsc, "XYZ123456789012345") {
+		t.Fatalf("ESC split sk- key bypassed redaction: %q", gotEsc)
+	}
+}

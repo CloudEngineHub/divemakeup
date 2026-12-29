@@ -975,9 +975,9 @@ func (st *LiveBarState) DesiredSize() (int, int) {
 		}
 		return w, liveBarCompactHeight
 	}
-	if extra := st.audioBadgeExtraWidth(); extra > 0 {
+	if badgeExtra := st.audioBadgeExtraWidth(); badgeExtra > 0 {
 		winW := liveBarWindowWidth
-		if w := liveBarCompactWidth + extra; w > winW {
+		if w := liveBarCompactWidth + badgeExtra; w > winW {
 			winW = w
 		}
 		return winW, liveBarCompactH + extra

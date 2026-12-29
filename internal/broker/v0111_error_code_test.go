@@ -336,3 +336,99 @@ func TestWave3BrokerErrorCodeConsistency(t *testing.T) {
 		t.Fatalf("expected ErrNoWriteLease + READ_ONLY_MODE for invalid caller in read-only mode, got res=%+v err=%v", roInvalidRes, roInvalidErr)
 	}
 }
+
+func TestWave5Batch1FirstLedgerDegradedReturnsErrorCode(t *testing.T) {
+	if got := classifyBrokerReason("ledger persistence failed: permission denied"); got != domain.ErrCodeLedgerDegraded {
+		t.Fatalf("classifyBrokerReason('ledger persistence failed: ...') = %q, want %q", got, domain.ErrCodeLedgerDegraded)
+	}
+
+	now := time.Now()
+	nowFn := func() time.Time { return now }
+
+	// 1. First ActionRelease failure returns LEDGER_DEGRADED and wraps ErrLedgerDegraded + release err.
+	errRelFail := errors.New("os release boom")
+	relLedger := NewInputLedger("sess-w5-err-rel", 1, "")
+	if err := relLedger.MarkKeyDown(1, "ShiftLeft"); err != nil {
+		t.Fatal(err)
+	}
+	bRel, err := NewSafetyBroker(Config{
+		SessionID:       "sess-w5-err-rel",
+		Ledger:          relLedger,
+		RelaxedApproval: true,
+		Executor: &fakeExecutor{
+			releaseKeyFn: func(string) error { return errRelFail },
+		},
+		Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+			return makeWave1TestObs(p.SessionID, p.Epoch, p.ObservationID, nowFn()), nil
+		},
+		NowFn: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bRel.ledgerSustainedRetryInterval = time.Second
+	bRel.SetTakeoverMonitorHealthy(true)
+	defer bRel.StopLedgerRetry()
+
+	if err := bRel.AcquireWriteLease("rt-1", domain.RoleRuntime); err != nil {
+		t.Fatal(err)
+	}
+	relRes, relErr := bRel.Propose(context.Background(), domain.ActionProposal{
+		SessionID:     "sess-w5-err-rel",
+		Epoch:         bRel.CurrentEpoch(),
+		PrincipalID:   "rt-1",
+		PrincipalRole: domain.RoleRuntime,
+		ActionID:      "act-first-rel-fail",
+		ObservationID: "obs-rel",
+		Action:        domain.Action{Kind: domain.ActionRelease},
+	})
+	if !errors.Is(relErr, ErrLedgerDegraded) || !errors.Is(relErr, errRelFail) {
+		t.Fatalf("expected wrapped ErrLedgerDegraded + errRelFail, got %v", relErr)
+	}
+	if relRes.ErrorCode != domain.ErrCodeLedgerDegraded {
+		t.Fatalf("expected first ActionRelease failure ErrorCode=%s, got %+v", domain.ErrCodeLedgerDegraded, relRes)
+	}
+
+	// 2. First BeginKeyHold persistence failure returns LEDGER_DEGRADED.
+	dir := t.TempDir()
+	blockedPath := filepath.Join(dir, "ledger.json")
+	if err := os.Mkdir(blockedPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holdLedger := NewInputLedger("sess-w5-err-hold", 1, blockedPath)
+	bHold, err := NewSafetyBroker(Config{
+		SessionID:       "sess-w5-err-hold",
+		Ledger:          holdLedger,
+		RelaxedApproval: true,
+		Executor:        v0111NoopExecutor{},
+		Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+			return makeWave1TestObs(p.SessionID, p.Epoch, p.ObservationID, nowFn()), nil
+		},
+		NowFn: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bHold.ledgerSustainedRetryInterval = time.Second
+	bHold.SetTakeoverMonitorHealthy(true)
+	defer bHold.StopLedgerRetry()
+
+	if err := bHold.AcquireWriteLease("rt-2", domain.RoleRuntime); err != nil {
+		t.Fatal(err)
+	}
+	holdRes, holdErr := bHold.Propose(context.Background(), domain.ActionProposal{
+		SessionID:     "sess-w5-err-hold",
+		Epoch:         bHold.CurrentEpoch(),
+		PrincipalID:   "rt-2",
+		PrincipalRole: domain.RoleRuntime,
+		ActionID:      "act-first-hold-fail",
+		ObservationID: "obs-hold",
+		Action:        domain.Action{Kind: domain.ActionPress, Keys: []string{"shift"}, Hold: true},
+	})
+	if !errors.Is(holdErr, ErrLedgerDegraded) {
+		t.Fatalf("expected wrapped ErrLedgerDegraded on first BeginKeyHold failure, got %v", holdErr)
+	}
+	if holdRes.ErrorCode != domain.ErrCodeLedgerDegraded {
+		t.Fatalf("expected first BeginKeyHold failure ErrorCode=%s, got %+v", domain.ErrCodeLedgerDegraded, holdRes)
+	}
+}

@@ -297,6 +297,51 @@ func TestV0111SettingsTxConfigSaveFailureRestoresOldHostKeyAndZeroesBackup(t *te
 	}
 }
 
+func TestV0111SettingsTxConfigSaveAndRollbackRestoreFailureJoined(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod read-only dir test is POSIX-only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses POSIX directory write permissions")
+	}
+	cfg := config.DefaultConfig()
+	cfg.Provider.Active = config.ProviderCustom
+	cfg.Provider.CustomBaseURL = "https://old-custom.example/v1"
+	cfg.Provider.CustomModel = "m1"
+
+	secrets := newRecordingSecretStore()
+	_ = secrets.inner.Set(config.SecretKeyCustomAPIKey, []byte("sk-old-host-key"))
+	restoreErr := errors.New("keychain locked during rollback")
+	secrets.failSet[config.SecretKeyCustomAPIKey] = restoreErr
+
+	core, _, cfgPath := newTestSettingsTxCore(t, cfg, secrets)
+	dir := filepath.Dir(cfgPath)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod ro: %v", err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+
+	nextCfg := cfg.Clone()
+	nextCfg.Provider.CustomBaseURL = "https://new-custom.example/v1"
+	res := core.CommitSettingsTransaction(SettingsCommitRequest{
+		Config:     nextCfg,
+		StaleHosts: map[config.SecretKey]string{config.SecretKeyCustomAPIKey: "https://new-custom.example"},
+	})
+	if res.Err == nil || res.ConfigCommitted {
+		t.Fatalf("expected save+rollback error without commit, got %+v", res)
+	}
+	if !errors.Is(res.Err, restoreErr) {
+		t.Fatalf("expected res.Err to wrap rollback restore error %v, got %v", restoreErr, res.Err)
+	}
+	if !bytes.Contains([]byte(res.Err.Error()), []byte("rollback secret restore failed")) {
+		t.Fatalf("expected res.Err to mention rollback secret restore failed, got %v", res.Err)
+	}
+	if !bytes.Contains([]byte(res.Err.Error()), []byte("permission denied")) {
+		t.Fatalf("expected res.Err to retain cfgStore.Save failure, got %v", res.Err)
+	}
+	secrets.assertAllGetBufsZeroed(t)
+}
+
 func TestV0111SettingsTxNewKeySetFailureKeepsCommittedConfigAndNeverRestoresOldKey(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Provider.Active = config.ProviderCustom

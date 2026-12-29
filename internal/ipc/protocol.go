@@ -133,6 +133,13 @@ type LeaseRequest struct {
 	AutoScoped bool   `json:"auto_scoped,omitempty"`
 }
 
+// LeaseReleaseRequest optionally restricts release to an auto-scoped lease generation
+// so SafetyBroker releases the lease cleanly without revoking the execution epoch.
+type LeaseReleaseRequest struct {
+	AutoScoped bool   `json:"auto_scoped,omitempty"`
+	LeaseGen   uint64 `json:"lease_gen,omitempty"`
+}
+
 // LeaseResponse reports whether the write lease transition succeeded.
 type LeaseResponse struct {
 	SessionID   string `json:"session_id"`

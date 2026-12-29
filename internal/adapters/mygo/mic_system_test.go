@@ -1222,4 +1222,31 @@ func TestMicStatsDualAudioTransitions(t *testing.T) {
 	if st := rmc.Stats(); st.SysActive || !st.SysDegraded || st.SysOnly {
 		t.Fatalf("runtime degraded stats got active=%v degraded=%v only=%v, want active=false degraded=true only=false", st.SysActive, st.SysDegraded, st.SysOnly)
 	}
+
+	// 6. Both mic and system audio fail on Start -> ActiveEpoch=0, SysActive=false, SysDegraded=true, SysOnly=false.
+	bothFailBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				return nil, errors.New("tap start failed")
+			}
+			return nil, errors.New("mic start failed")
+		},
+	)
+	bmc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            bothFailBackend,
+	})
+	if err != nil {
+		t.Fatalf("both-fail NewMicCapturer: %v", err)
+	}
+	defer bmc.Close()
+	if err := bmc.Start(4); err == nil {
+		t.Fatal("expected Start(4) error when both mic and system audio fail")
+	}
+	if st := bmc.Stats(); st.ActiveEpoch != 0 || st.SysActive || !st.SysDegraded || st.SysOnly {
+		t.Fatalf("both-fail stats got epoch=%d active=%v degraded=%v only=%v, want epoch=0 active=false degraded=true only=false", st.ActiveEpoch, st.SysActive, st.SysDegraded, st.SysOnly)
+	}
 }

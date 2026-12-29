@@ -29,19 +29,20 @@ type RunMetadata struct {
 // TaskTelemetry holds strictly per-task Dive Makeup telemetry (never process-
 // cumulative CostTracker counters).
 type TaskTelemetry struct {
-	TaskID                   string  `json:"task_id"`
-	TaskCode                 string  `json:"task_code,omitempty"`
-	CacheReadInputTokens     int64   `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int64   `json:"cache_creation_input_tokens"`
-	UncachedInputTokens      int64   `json:"uncached_input_tokens"`
-	CacheUsageKnown          bool    `json:"cache_usage_known"`
-	StepLatencyP50MS         float64 `json:"step_latency_p50_ms"`
-	StepLatencyP95MS         float64 `json:"step_latency_p95_ms"`
-	StepsRun                 int     `json:"steps_run"`
-	ReflectorCalls           int     `json:"reflector_calls"`
-	ReflectorDoneRejections  int     `json:"reflector_done_rejections"`
-	PrefixCompactions        int     `json:"prefix_compactions"`
-	Notes                    string  `json:"notes,omitempty"`
+	TaskID                   string                     `json:"task_id"`
+	TaskCode                 string                     `json:"task_code,omitempty"`
+	CacheReadInputTokens     int64                      `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64                      `json:"cache_creation_input_tokens"`
+	UncachedInputTokens      int64                      `json:"uncached_input_tokens"`
+	CacheUsageKnown          bool                       `json:"cache_usage_known"`
+	StepLatencyP50MS         float64                    `json:"step_latency_p50_ms"`
+	StepLatencyP95MS         float64                    `json:"step_latency_p95_ms"`
+	StepsRun                 int                        `json:"steps_run"`
+	ReflectorCalls           int                        `json:"reflector_calls"`
+	ReflectorDoneRejections  int                        `json:"reflector_done_rejections"`
+	PrefixCompactions        int                        `json:"prefix_compactions"`
+	Notes                    string                     `json:"notes,omitempty"`
+	ActionStageStats         *stagetel.ActionStageStats `json:"action_stage_stats,omitempty"`
 }
 
 // TaskResult combines capability metadata, multi-sample aggregated Arena score,
@@ -618,7 +619,102 @@ func validateTelemetry(t *TaskTelemetry) error {
 		return errors.New("step_latency_p95_ms must be finite and non-negative")
 	}
 	t.Notes = RedactSecrets(strings.TrimSpace(t.Notes))
+	if t.ActionStageStats != nil {
+		if err := stagetel.ValidateActionStageStats(*t.ActionStageStats); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+type stampedStageMetric struct {
+	m  stagetel.StageMetricSummary
+	ts int64
+}
+
+func mergeStageMetricSummary(items []stampedStageMetric) stagetel.StageMetricSummary {
+	var totalCount int64
+	var p50Weighted, p95Weighted float64
+	var maxMs, lastMs float64
+	var lastTS int64
+	hasLast := false
+	for _, it := range items {
+		m := it.m
+		if m.Count <= 0 {
+			continue
+		}
+		if math.IsNaN(m.P50Ms) || math.IsInf(m.P50Ms, 0) ||
+			math.IsNaN(m.P95Ms) || math.IsInf(m.P95Ms, 0) ||
+			math.IsNaN(m.MaxMs) || math.IsInf(m.MaxMs, 0) ||
+			math.IsNaN(m.LastMs) || math.IsInf(m.LastMs, 0) {
+			continue
+		}
+		totalCount += m.Count
+		w := float64(m.Count)
+		p50Weighted += m.P50Ms * w
+		p95Weighted += m.P95Ms * w
+		if m.MaxMs > maxMs {
+			maxMs = m.MaxMs
+		}
+		if !hasLast || it.ts >= lastTS {
+			lastTS = it.ts
+			lastMs = m.LastMs
+			hasLast = true
+		}
+	}
+	if totalCount <= 0 {
+		return stagetel.StageMetricSummary{}
+	}
+	round3 := func(v float64) float64 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0
+		}
+		return math.Round(v*1000) / 1000
+	}
+	return stagetel.StageMetricSummary{
+		Count:  totalCount,
+		LastMs: round3(lastMs),
+		P50Ms:  round3(p50Weighted / float64(totalCount)),
+		P95Ms:  round3(p95Weighted / float64(totalCount)),
+		MaxMs:  round3(maxMs),
+	}
+}
+
+func mergeActionStageStats(snapshots []*stagetel.ActionStageStats) *stagetel.ActionStageStats {
+	var buckets [6][]stampedStageMetric
+	var maxTS int64
+	anySamples := false
+	for _, s := range snapshots {
+		if s == nil || !s.HasSamples() {
+			continue
+		}
+		anySamples = true
+		if s.UpdatedAtUnixMs > maxTS {
+			maxTS = s.UpdatedAtUnixMs
+		}
+		buckets[0] = append(buckets[0], stampedStageMetric{m: s.ObserveMs, ts: s.UpdatedAtUnixMs})
+		buckets[1] = append(buckets[1], stampedStageMetric{m: s.ModelRTTMs, ts: s.UpdatedAtUnixMs})
+		buckets[2] = append(buckets[2], stampedStageMetric{m: s.GroundingMs, ts: s.UpdatedAtUnixMs})
+		buckets[3] = append(buckets[3], stampedStageMetric{m: s.ApprovalWaitMs, ts: s.UpdatedAtUnixMs})
+		buckets[4] = append(buckets[4], stampedStageMetric{m: s.ActExecMs, ts: s.UpdatedAtUnixMs})
+		buckets[5] = append(buckets[5], stampedStageMetric{m: s.PostVerifyMs, ts: s.UpdatedAtUnixMs})
+	}
+	if !anySamples {
+		return nil
+	}
+	out := stagetel.ActionStageStats{
+		ObserveMs:       mergeStageMetricSummary(buckets[0]),
+		ModelRTTMs:      mergeStageMetricSummary(buckets[1]),
+		GroundingMs:     mergeStageMetricSummary(buckets[2]),
+		ApprovalWaitMs:  mergeStageMetricSummary(buckets[3]),
+		ActExecMs:       mergeStageMetricSummary(buckets[4]),
+		PostVerifyMs:    mergeStageMetricSummary(buckets[5]),
+		UpdatedAtUnixMs: maxTS,
+	}
+	if !out.HasSamples() {
+		return nil
+	}
+	return &out
 }
 
 // ValidateReport strictly validates an AggregatedReport schema, task IDs,
@@ -783,6 +879,7 @@ func MergeTaskTelemetry(records []*TaskTelemetry) (*TaskTelemetry, error) {
 	var latencyWeight int
 	var notes []string
 	seenNotes := make(map[string]struct{})
+	var stageSnapshots []*stagetel.ActionStageStats
 
 	for _, raw := range records {
 		if raw == nil {
@@ -821,6 +918,10 @@ func MergeTaskTelemetry(records []*TaskTelemetry) (*TaskTelemetry, error) {
 				notes = append(notes, cp.Notes)
 			}
 		}
+		if cp.ActionStageStats != nil {
+			st := *cp.ActionStageStats
+			stageSnapshots = append(stageSnapshots, &st)
+		}
 	}
 	if first {
 		return nil, errors.New("all telemetry records were nil")
@@ -838,6 +939,7 @@ func MergeTaskTelemetry(records []*TaskTelemetry) (*TaskTelemetry, error) {
 	if len(notes) > 0 {
 		merged.Notes = strings.Join(notes, "; ")
 	}
+	merged.ActionStageStats = mergeActionStageStats(stageSnapshots)
 	return &merged, nil
 }
 
@@ -991,6 +1093,7 @@ func Aggregate(exports []*ParsedExport, telemetry map[string]*TaskTelemetry, met
 	var cacheSum CacheTelemetrySummary
 	var p50Sum, p95Sum float64
 	latencyCount := 0
+	var taskStageSnapshots []*stagetel.ActionStageStats
 
 	for _, spec := range canonicalTasks {
 		cb := catBuckets[spec.Category]
@@ -1147,6 +1250,10 @@ func Aggregate(exports []*ParsedExport, telemetry map[string]*TaskTelemetry, met
 					p95Sum += tel.StepLatencyP95MS
 					latencyCount++
 				}
+				if tel.ActionStageStats != nil {
+					st := *tel.ActionStageStats
+					taskStageSnapshots = append(taskStageSnapshots, &st)
+				}
 			}
 		}
 
@@ -1185,9 +1292,12 @@ func Aggregate(exports []*ParsedExport, telemetry map[string]*TaskTelemetry, met
 		cacheSum.StepLatencyP95MS = &p95
 	}
 
-	var stageStats *stagetel.ActionStageStats
-	if snap := stagetel.DefaultActionStageRecorder().Snapshot(); snap.HasSamples() {
-		stageStats = &snap
+	stageStats := mergeActionStageStats(taskStageSnapshots)
+	if stageStats == nil && len(exports) == 0 && len(telemetry) == 0 {
+		// Only fall back to the process-global recorder for pure in-process calls with no offline inputs.
+		if snap := stagetel.DefaultActionStageRecorder().Snapshot(); snap.HasSamples() {
+			stageStats = &snap
+		}
 	}
 
 	return &AggregatedReport{

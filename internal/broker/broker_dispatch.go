@@ -530,21 +530,37 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	}
 	policyRev := b.policyRevision.Load()
 	if proposal.PolicyRevision != 0 && proposal.PolicyRevision != policyRev {
+		cand := b.autoLeaseReleaseCandidateLocked(b.writeOwnerID, b.writeOwnerInstGen, b.leaseGen)
 		b.mu.Unlock()
+		if cand.needed {
+			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		}
 		return b.rejectedWithError(proposal, ErrInvalidApproval.Error(), ErrInvalidApproval), ErrInvalidApproval
 	}
 	if _, exists := b.actions[proposal.ActionID]; exists {
+		cand := b.autoLeaseReleaseCandidateLocked(b.writeOwnerID, b.writeOwnerInstGen, b.leaseGen)
 		b.mu.Unlock()
+		if cand.needed {
+			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		}
 		return b.rejected(proposal, ErrDuplicateActionID.Error()), ErrDuplicateActionID
 	}
 	if b.retryGuard != nil {
 		if err := b.retryGuard.CheckRetryAllowed(proposal.ActionID); err != nil {
+			cand := b.autoLeaseReleaseCandidateLocked(b.writeOwnerID, b.writeOwnerInstGen, b.leaseGen)
 			b.mu.Unlock()
+			if cand.needed {
+				b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+			}
 			return b.rejected(proposal, err.Error()), err
 		}
 	}
 	if !b.ensureActionCapacityLocked() {
+		cand := b.autoLeaseReleaseCandidateLocked(b.writeOwnerID, b.writeOwnerInstGen, b.leaseGen)
 		b.mu.Unlock()
+		if cand.needed {
+			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		}
 		return b.rejected(proposal, ErrActionCapacity.Error()), ErrActionCapacity
 	}
 	leaseGen := b.leaseGen
@@ -569,6 +585,7 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 		b.mu.Lock()
 		b.finishPendingActionWithCodeLocked(proposal.ActionID, domain.OutcomeRejected, reason, code, retryMs)
 		b.mu.Unlock()
+		b.ReleaseAutoScopedLeaseIfIdle(proposal.PrincipalID, recInstGen, leaseGen)
 		return b.rejectedWithCode(proposal, reason, code, retryMs), retErr
 	}
 
@@ -851,6 +868,7 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	if errors.As(err, &esc) {
 		return b.escalateRepeatClickChallenge(ctx, proposal, esc.obs, beforeFrame, policyRev, leaseGen, irreversible, failReserved)
 	}
+	b.ReleaseAutoScopedLeaseIfIdle(proposal.PrincipalID, recInstGen, leaseGen)
 	return res, err
 }
 
@@ -1545,18 +1563,19 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		completedAt := b.nowFn().UTC()
 		if relErr != nil {
 			b.markLedgerDegraded()
-			code, retryMs := b.classifyError(relErr)
-			finishActionWithCode(domain.OutcomeFailed, relErr.Error(), code, retryMs)
+			wrappedErr := fmt.Errorf("%w: %w", ErrLedgerDegraded, relErr)
+			code, retryMs := b.classifyError(wrappedErr)
+			finishActionWithCode(domain.OutcomeFailed, wrappedErr.Error(), code, retryMs)
 			return domain.ActionResult{
 				ActionID:     proposal.ActionID,
 				Epoch:        proposal.Epoch,
 				Outcome:      domain.OutcomeFailed,
-				Reason:       relErr.Error(),
+				Reason:       wrappedErr.Error(),
 				ErrorCode:    code,
 				RetryAfterMs: retryMs,
 				SubmittedAt:  submittedAt,
 				CompletedAt:  completedAt,
-			}, relErr
+			}, wrappedErr
 		}
 		b.clearLedgerDegradedIfClean()
 		finishActionWithCode(domain.OutcomeVerified, "", "", 0)
@@ -1598,9 +1617,10 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				rollbackPendingHolds()
 				b.markLedgerDegraded()
 				denyVisualIfPending()
+				wrappedErr := fmt.Errorf("%w: %w", ErrLedgerDegraded, err)
 				reason := fmt.Sprintf("ledger persistence failed: %v", err)
-				finishAction(domain.OutcomeFailed, reason, err)
-				return b.rejectedWithError(proposal, reason, err), err
+				finishAction(domain.OutcomeFailed, reason, wrappedErr)
+				return b.rejectedWithError(proposal, reason, wrappedErr), wrappedErr
 			}
 			keyHolds = append(keyHolds, pendingHold{name: k, gen: gen})
 		}
@@ -1612,9 +1632,10 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				rollbackPendingHolds()
 				b.markLedgerDegraded()
 				denyVisualIfPending()
+				wrappedErr := fmt.Errorf("%w: %w", ErrLedgerDegraded, err)
 				reason := fmt.Sprintf("ledger persistence failed: %v", err)
-				finishAction(domain.OutcomeFailed, reason, err)
-				return b.rejectedWithError(proposal, reason, err), err
+				finishAction(domain.OutcomeFailed, reason, wrappedErr)
+				return b.rejectedWithError(proposal, reason, wrappedErr), wrappedErr
 			}
 			btnHold = &pendingHold{name: holdBtn, gen: gen}
 		}
@@ -1905,6 +1926,93 @@ func (b *SafetyBroker) scheduleLedgerRetry() {
 	go b.runLedgerRetry()
 }
 
+func reconcileRetryTargets(prev, current map[string]uint64) map[string]uint64 {
+	if len(prev) == 0 {
+		return nil
+	}
+	var next map[string]uint64
+	for name, prevGen := range prev {
+		if _, stillPending := current[name]; !stillPending {
+			continue
+		}
+		if next == nil {
+			next = make(map[string]uint64, len(prev))
+		}
+		// Keep fenced prevGen even if current generation bumped while degraded
+		// so a stale retry never releases a newly pressed input.
+		next[name] = prevGen
+	}
+	return next
+}
+
+func (b *SafetyBroker) sleepLedgerRetry(delay time.Duration) bool {
+	if b.draining.Load() || b.lifecycleCtx.Err() != nil || !b.ledgerDegraded.Load() {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-b.lifecycleCtx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (b *SafetyBroker) attemptLedgerRetry() (cleared bool, aborted bool) {
+	b.dispatchMu.Lock()
+	defer b.dispatchMu.Unlock()
+	if b.draining.Load() || b.lifecycleCtx.Err() != nil || !b.ledgerDegraded.Load() {
+		return false, true
+	}
+	genBefore := b.ledgerDegradedGen.Load()
+	b.ledgerRetryMu.Lock()
+	snapKeys := cloneTargetGenMap(b.ledgerRetryKeys)
+	snapButtons := cloneTargetGenMap(b.ledgerRetryButtons)
+	b.ledgerRetryMu.Unlock()
+
+	var retryErr error
+	if len(snapKeys) == 0 && len(snapButtons) == 0 {
+		retryErr = b.ledger.Persist()
+	} else {
+		retryErr = b.ledger.ReleaseTargetsIfGeneration(
+			b.epochs.Current(),
+			snapKeys,
+			snapButtons,
+			b.executor.ReleaseKey,
+			b.executor.ReleaseButton,
+		)
+	}
+	if retryErr == nil && !b.ledger.HasOwned() {
+		b.ledgerRetryMu.Lock()
+		if b.ledgerDegradedGen.Load() == genBefore {
+			b.ledgerRetryKeys = nil
+			b.ledgerRetryButtons = nil
+			b.ledgerDegraded.Store(false)
+			cleared = true
+		}
+		b.ledgerRetryMu.Unlock()
+		return cleared, false
+	}
+	if retryErr != nil || b.ledger.HasOwned() {
+		curKeys, curButtons := b.ledger.PendingTargets()
+		b.ledgerRetryMu.Lock()
+		if b.ledgerDegradedGen.Load() == genBefore {
+			b.ledgerRetryKeys = reconcileRetryTargets(b.ledgerRetryKeys, curKeys)
+			b.ledgerRetryButtons = reconcileRetryTargets(b.ledgerRetryButtons, curButtons)
+		}
+		b.ledgerRetryMu.Unlock()
+	}
+	return false, false
+}
+
 func (b *SafetyBroker) runLedgerRetry() {
 	for {
 		genAtStart := b.ledgerDegradedGen.Load()
@@ -1920,71 +2028,48 @@ func (b *SafetyBroker) runLedgerRetry() {
 		cleared := false
 		aborted := false
 		for _, delay := range backoffs {
-			if b.draining.Load() || b.lifecycleCtx.Err() != nil || !b.ledgerDegraded.Load() {
+			if !b.sleepLedgerRetry(delay) {
 				aborted = true
 				break
 			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-b.lifecycleCtx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				aborted = true
-			case <-timer.C:
-			}
-			if aborted {
+			cleared, aborted = b.attemptLedgerRetry()
+			if cleared || aborted {
 				break
 			}
+		}
 
-			b.dispatchMu.Lock()
-			if b.draining.Load() || b.lifecycleCtx.Err() != nil || !b.ledgerDegraded.Load() {
-				b.dispatchMu.Unlock()
-				aborted = true
-				break
+		restarted := false
+		if !cleared && !aborted {
+			sustainedInterval := b.ledgerSustainedRetryInterval
+			if sustainedInterval <= 0 {
+				sustainedInterval = 5 * time.Second
 			}
-			genBefore := b.ledgerDegradedGen.Load()
-			b.ledgerRetryMu.Lock()
-			snapKeys := cloneTargetGenMap(b.ledgerRetryKeys)
-			snapButtons := cloneTargetGenMap(b.ledgerRetryButtons)
-			b.ledgerRetryMu.Unlock()
-
-			var retryErr error
-			if len(snapKeys) == 0 && len(snapButtons) == 0 {
-				retryErr = b.ledger.Persist()
-			} else {
-				retryErr = b.ledger.ReleaseTargetsIfGeneration(
-					b.epochs.Current(),
-					snapKeys,
-					snapButtons,
-					b.executor.ReleaseKey,
-					b.executor.ReleaseButton,
-				)
-			}
-			if retryErr == nil && !b.ledger.HasOwned() {
-				b.ledgerRetryMu.Lock()
-				if b.ledgerDegradedGen.Load() == genBefore {
-					b.ledgerRetryKeys = nil
-					b.ledgerRetryButtons = nil
-					b.ledgerDegraded.Store(false)
-					cleared = true
+			for !b.draining.Load() && b.lifecycleCtx.Err() == nil &&
+				(b.ledgerDegraded.Load() || (b.ledger != nil && b.ledger.HasOwned())) {
+				if b.ledgerDegradedGen.Load() != genAtStart {
+					restarted = true
+					break
 				}
-				b.ledgerRetryMu.Unlock()
-				if cleared {
-					b.dispatchMu.Unlock()
+				if !b.sleepLedgerRetry(sustainedInterval) {
+					break
+				}
+				if b.ledgerDegradedGen.Load() != genAtStart {
+					restarted = true
+					break
+				}
+				cleared, aborted = b.attemptLedgerRetry()
+				if cleared || aborted {
 					break
 				}
 			}
-			b.dispatchMu.Unlock()
+		}
+		if restarted {
+			continue
 		}
 
 		b.ledgerRetryRunning.Store(false)
-		if !cleared && !aborted &&
-			!b.draining.Load() && b.lifecycleCtx.Err() == nil &&
-			b.ledgerDegraded.Load() && b.ledgerDegradedGen.Load() != genAtStart &&
+		if !b.draining.Load() && b.lifecycleCtx.Err() == nil &&
+			b.ledgerDegraded.Load() &&
 			b.ledgerRetryRunning.CompareAndSwap(false, true) {
 			continue
 		}

@@ -2557,9 +2557,11 @@ func (a *DesktopApp) syncLiveBarAudioBadgeFromCurrent() {
 	if a == nil {
 		return
 	}
-	listening := a.currentActiveMicEpoch() != 0
-	if !listening && a.micAdapter != nil && a.micAdapter.Stats().ActiveEpoch != 0 {
-		listening = true
+	listening := false
+	if a.micAdapter != nil {
+		listening = a.micAdapter.Stats().ActiveEpoch != 0
+	} else {
+		listening = a.currentActiveMicEpoch() != 0
 	}
 	a.postLiveBarAudioBadge(listening)
 }

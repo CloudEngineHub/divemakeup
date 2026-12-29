@@ -44,8 +44,16 @@ func TestRankCandidatesFiltersStaleAndCrossWindow(t *testing.T) {
 	otherWinEmbedded.Element.WindowID = "win-3"
 	otherWinEmbedded.Element.TargetRevision = 5
 
+	missingRev := testCand("missing-rev", "Submit", SourceAX, 0.99, b)
+	missingRev.WindowID = "win-1"
+	missingRev.TargetRevision = 0
+
+	missingWin := testCand("missing-win", "Submit", SourceAX, 0.99, b)
+	missingWin.WindowID = ""
+	missingWin.TargetRevision = 5
+
 	ranked, err := RankCandidates(
-		[]GroundedCandidate{staleTop, staleEmbedded, otherWinTop, otherWinEmbedded, fresh},
+		[]GroundedCandidate{staleTop, staleEmbedded, otherWinTop, otherWinEmbedded, missingRev, missingWin, fresh},
 		RankOptions{
 			ActiveWindowID:       "win-1",
 			ActiveTargetRevision: 5,
