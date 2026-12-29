@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -73,6 +74,11 @@ const (
 	darwinPasteSettleDelay                = 85 * time.Millisecond
 	darwinPasteCancelRestoreDelay         = 40 * time.Millisecond
 	kVKANSIV                      uint16  = 0x09
+
+	darwinLayoutCacheTTL            = 250 * time.Millisecond
+	darwinMainLayoutDispatchTimeout = 150 * time.Millisecond
+	darwinMainQueueRetryBackoff     = 5 * time.Second
+	darwinMaxLayoutDataBytes        = 1 << 20
 )
 
 type cgPoint struct {
@@ -125,6 +131,7 @@ type darwinExecSyms struct {
 	cfBooleanGetValue            func(b uintptr) bool
 	cfDataGetBytePtr             func(data uintptr) uintptr
 	cfDataGetLength              func(data uintptr) int64
+	cfDataGetTypeID              func() uintptr
 	cfStringCreateWithCString    func(alloc uintptr, cStr *byte, enc uint32) uintptr
 	cfStringGetCString           func(str uintptr, buf *byte, maxLen int64, enc uint32) bool
 	cfStringGetTypeID            func() uintptr
@@ -171,6 +178,21 @@ type darwinExecSyms struct {
 	objcMsgSendI64        func(recv, sel uintptr) int64
 	objcMsgSendCStr       func(recv, sel uintptr) *byte
 
+	// Main-thread & GCD dispatch helpers for HIToolbox TIS main-queue enforcement (Issue #55).
+	pthreadMainNP         func() int32
+	dispatchAsyncF        func(queue uintptr, ctx uintptr, work uintptr)
+	dispatchMainQ         uintptr
+	darwinMainThunk       uintptr
+	nsAppGlobalPtr        uintptr
+	mainQueueAlive        atomic.Bool
+	mainQueueBackoffUntil atomic.Int64
+
+	layoutMu          sync.Mutex
+	layoutCachedTable [128]rune
+	layoutCachedAt    time.Time
+	layoutCachedOK    bool
+	layoutEverCached  bool
+
 	clsRunningApp        uintptr
 	clsWorkspace         uintptr
 	clsPasteboard        uintptr
@@ -211,9 +233,13 @@ func (d *darwinExecSyms) init() error {
 			d.initErr = fmt.Errorf("darwin executor: dlopen Foundation: %w", err)
 			return
 		}
-		if _, err := purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err != nil {
+		appKit, err := purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
 			d.initErr = fmt.Errorf("darwin executor: dlopen AppKit: %w", err)
 			return
+		}
+		if sym, sErr := purego.Dlsym(appKit, "NSApp"); sErr == nil && sym != 0 {
+			d.nsAppGlobalPtr = sym
 		}
 		objc, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -272,6 +298,23 @@ func (d *darwinExecSyms) init() error {
 		if sym, sErr := purego.Dlsym(cf, "CFDataGetLength"); sErr == nil && sym != 0 {
 			purego.RegisterFunc(&d.cfDataGetLength, sym)
 		}
+		if sym, sErr := purego.Dlsym(cf, "CFDataGetTypeID"); sErr == nil && sym != 0 {
+			purego.RegisterFunc(&d.cfDataGetTypeID, sym)
+		}
+		if libSys, lErr := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL); lErr == nil && libSys != 0 {
+			if sym, sErr := purego.Dlsym(libSys, "pthread_main_np"); sErr == nil && sym != 0 {
+				purego.RegisterFunc(&d.pthreadMainNP, sym)
+			}
+			if sym, sErr := purego.Dlsym(libSys, "dispatch_async_f"); sErr == nil && sym != 0 {
+				purego.RegisterFunc(&d.dispatchAsyncF, sym)
+			}
+			// _dispatch_main_q is `extern struct dispatch_queue_s _dispatch_main_q`; its symbol
+			// address IS dispatch_get_main_queue() — MUST NOT be dereferenced.
+			if sym, sErr := purego.Dlsym(libSys, "_dispatch_main_q"); sErr == nil && sym != 0 {
+				d.dispatchMainQ = sym
+			}
+		}
+		d.darwinMainThunk = purego.NewCallback(darwinLayoutMainQueueThunk)
 		for _, item := range []struct {
 			dst  any
 			name string
@@ -489,45 +532,131 @@ func (d *darwinExecSyms) permissions() DarwinInputPermissions {
 	return p
 }
 
+type darwinLayoutResult struct {
+	table [128]rune
+	ok    bool
+}
+
+var (
+	darwinLayoutReqSeq    atomic.Uintptr
+	darwinLayoutPendingMu sync.Mutex
+	darwinLayoutPending   = make(map[uintptr]chan darwinLayoutResult)
+)
+
+func darwinLayoutMainQueueThunk(reqID uintptr) {
+	if globalDarwinExec.pthreadMainNP != nil && globalDarwinExec.pthreadMainNP() == 1 {
+		globalDarwinExec.mainQueueAlive.Store(true)
+		globalDarwinExec.mainQueueBackoffUntil.Store(0)
+	}
+	table, ok := globalDarwinExec.translateCurrentLayoutOnMainThread()
+	if ok {
+		globalDarwinExec.storeCachedLayout(table)
+	}
+	darwinLayoutPendingMu.Lock()
+	ch := darwinLayoutPending[reqID]
+	delete(darwinLayoutPending, reqID)
+	darwinLayoutPendingMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- darwinLayoutResult{table: table, ok: ok}:
+		default:
+		}
+	}
+}
+
 func (d *darwinExecSyms) hasLayoutTranslator() bool {
 	return d.tisCopyCurrentKeyboardLayout != nil &&
 		d.tisGetInputSourceProperty != nil &&
 		d.propUnicodeKeyLayoutData != 0 &&
 		d.ucKeyTranslate != nil &&
 		d.cfDataGetBytePtr != nil &&
-		d.cfDataGetLength != nil
+		d.cfDataGetLength != nil &&
+		d.cfRelease != nil
 }
 
-func (d *darwinExecSyms) layoutDataFromSource(src uintptr) uintptr {
-	if src == 0 {
-		return 0
+// hasNSAppGlobal performs a pure atomic load on AppKit's NSApp global pointer without sending
+// any Objective-C message from a background thread (preventing AppKit main-thread assertions).
+func (d *darwinExecSyms) hasNSAppGlobal() bool {
+	if d.nsAppGlobalPtr == 0 {
+		return false
+	}
+	return atomic.LoadUintptr((*uintptr)(unsafe.Pointer(d.nsAppGlobalPtr))) != 0
+}
+
+func (d *darwinExecSyms) storeCachedLayout(table [128]rune) {
+	d.layoutMu.Lock()
+	d.layoutCachedTable = table
+	d.layoutCachedAt = time.Now()
+	d.layoutCachedOK = true
+	d.layoutEverCached = true
+	d.layoutMu.Unlock()
+}
+
+func (d *darwinExecSyms) prewarmLayoutIfOnMainThread() {
+	if !d.hasLayoutTranslator() || d.pthreadMainNP == nil || d.pthreadMainNP() != 1 {
+		return
+	}
+	if table, ok := d.translateCurrentLayoutOnMainThread(); ok {
+		d.storeCachedLayout(table)
+	}
+}
+
+// copyLayoutBytesFromSource copies the uchr layout bytes out of the TISInputSourceRef CFData
+// BEFORE the caller releases the source reference (eliminating CFDataGetBytePtr use-after-free).
+// Must only be called on macOS's main thread (pthread_main_np() == 1).
+func (d *darwinExecSyms) copyLayoutBytesFromSource(src uintptr) []byte {
+	if src == 0 || d.pthreadMainNP == nil || d.pthreadMainNP() != 1 {
+		return nil
 	}
 	data := d.tisGetInputSourceProperty(src, d.propUnicodeKeyLayoutData)
-	if data == 0 || d.cfDataGetLength(data) <= 0 {
-		return 0
+	if data == 0 {
+		return nil
 	}
-	return d.cfDataGetBytePtr(data)
+	if d.cfGetTypeID != nil && d.cfDataGetTypeID != nil && d.cfGetTypeID(data) != d.cfDataGetTypeID() {
+		return nil
+	}
+	n := d.cfDataGetLength(data)
+	if n <= 0 || n > darwinMaxLayoutDataBytes {
+		return nil
+	}
+	ptr := d.cfDataGetBytePtr(data)
+	if ptr == 0 {
+		return nil
+	}
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
+	cp := make([]byte, int(n))
+	copy(cp, raw)
+	return cp
 }
 
-func (d *darwinExecSyms) currentLayoutTable() ([128]rune, bool) {
+// translateCurrentLayoutOnMainThread queries Carbon HIToolbox TIS keyboard-layout APIs strictly
+// on macOS's main thread (preventing _dispatch_assert_queue_fail SIGTRAP/SIGILL on macOS 26/27).
+func (d *darwinExecSyms) translateCurrentLayoutOnMainThread() ([128]rune, bool) {
 	var table [128]rune
-	if !d.hasLayoutTranslator() {
+	if !d.hasLayoutTranslator() || d.pthreadMainNP == nil || d.pthreadMainNP() != 1 {
 		return table, false
 	}
 
-	var layoutPtr uintptr
+	if d.objcAutoreleasePush != nil && d.objcAutoreleasePop != nil {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		pool := d.objcAutoreleasePush()
+		defer d.objcAutoreleasePop(pool)
+	}
+
+	var layoutBytes []byte
 	if curSrc := d.tisCopyCurrentKeyboardLayout(); curSrc != 0 {
-		layoutPtr = d.layoutDataFromSource(curSrc)
+		layoutBytes = d.copyLayoutBytesFromSource(curSrc)
 		d.cfRelease(curSrc)
 	}
 	// When CJK/input-method sources yield nil unicode layout data, fall back to the active ASCII-capable layout.
-	if layoutPtr == 0 && d.tisCopyCurrentASCIICapableKeybdLayout != nil {
+	if len(layoutBytes) == 0 && d.tisCopyCurrentASCIICapableKeybdLayout != nil {
 		if asciiSrc := d.tisCopyCurrentASCIICapableKeybdLayout(); asciiSrc != 0 {
-			layoutPtr = d.layoutDataFromSource(asciiSrc)
+			layoutBytes = d.copyLayoutBytesFromSource(asciiSrc)
 			d.cfRelease(asciiSrc)
 		}
 	}
-	if layoutPtr == 0 {
+	if len(layoutBytes) == 0 {
 		return table, false
 	}
 
@@ -536,6 +665,7 @@ func (d *darwinExecSyms) currentLayoutTable() ([128]rune, bool) {
 		kbdType = uint32(d.lmGetKbdType())
 	}
 
+	layoutPtr := uintptr(unsafe.Pointer(&layoutBytes[0]))
 	populated := false
 	var uniBuf [4]uint16
 	for vk := uint16(0); vk < 128; vk++ {
@@ -565,7 +695,75 @@ func (d *darwinExecSyms) currentLayoutTable() ([128]rune, bool) {
 			populated = true
 		}
 	}
+	runtime.KeepAlive(layoutBytes)
 	return table, populated
+}
+
+func (d *darwinExecSyms) currentLayoutTable() ([128]rune, bool) {
+	d.layoutMu.Lock()
+	if d.layoutCachedOK && time.Since(d.layoutCachedAt) < darwinLayoutCacheTTL {
+		cached := d.layoutCachedTable
+		d.layoutMu.Unlock()
+		return cached, true
+	}
+	everCached := d.layoutEverCached
+	staleTable := d.layoutCachedTable
+	d.layoutMu.Unlock()
+
+	if !d.hasLayoutTranslator() {
+		if everCached {
+			return staleTable, true
+		}
+		return [128]rune{}, false
+	}
+
+	// Path A: already executing on macOS's main thread. Never reuse an expired stale table here.
+	if d.pthreadMainNP != nil && d.pthreadMainNP() == 1 {
+		if table, ok := d.translateCurrentLayoutOnMainThread(); ok {
+			d.storeCachedLayout(table)
+			return table, true
+		}
+		return [128]rune{}, false
+	}
+
+	// Path B: background goroutine when NSApp global is non-nil (or main queue already proved alive).
+	// Zero off-main-thread objc_msgSend calls; marshal strictly via dispatch_async_f with bounded
+	// timeout and retry backoff, and never return an expired stale table on failure or timeout.
+	if (d.hasNSAppGlobal() || d.mainQueueAlive.Load()) && d.dispatchAsyncF != nil && d.dispatchMainQ != 0 && d.darwinMainThunk != 0 {
+		backoffUntil := d.mainQueueBackoffUntil.Load()
+		if backoffUntil == 0 || time.Now().UnixNano() >= backoffUntil {
+			reqID := darwinLayoutReqSeq.Add(1)
+			ch := make(chan darwinLayoutResult, 1)
+			darwinLayoutPendingMu.Lock()
+			darwinLayoutPending[reqID] = ch
+			darwinLayoutPendingMu.Unlock()
+
+			d.dispatchAsyncF(d.dispatchMainQ, reqID, d.darwinMainThunk)
+			timer := time.NewTimer(darwinMainLayoutDispatchTimeout)
+			select {
+			case res := <-ch:
+				timer.Stop()
+				if res.ok {
+					return res.table, true
+				}
+			case <-timer.C:
+				darwinLayoutPendingMu.Lock()
+				delete(darwinLayoutPending, reqID)
+				darwinLayoutPendingMu.Unlock()
+				d.mainQueueBackoffUntil.Store(time.Now().Add(darwinMainQueueRetryBackoff).UnixNano())
+			}
+		}
+		return [128]rune{}, false
+	}
+
+	// Path C: headless background goroutine (NSApp == nil and no running main queue).
+	// Never call TIS* off-main-thread and never block on _dispatch_main_q. Reuse the startup
+	// m0 pre-warmed snapshot if present (headless layout switches require process restart);
+	// otherwise fall back to static US ANSI keycodes.
+	if everCached {
+		return staleTable, true
+	}
+	return [128]rune{}, false
 }
 
 // darwinKeycodeForCurrentLayout maps printable key tokens using the active macOS keyboard layout
@@ -587,6 +785,9 @@ type darwinExecutor struct {
 }
 
 func newNativeExecutor(opts Options) broker.Executor {
+	if globalDarwinExec.init() == nil {
+		globalDarwinExec.prewarmLayoutIfOnMainThread()
+	}
 	return &darwinExecutor{opts: opts}
 }
 

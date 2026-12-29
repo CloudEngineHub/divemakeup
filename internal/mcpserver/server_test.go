@@ -22,8 +22,8 @@ import (
 )
 
 func TestMCPServerVersionAndOpenURLAppField(t *testing.T) {
-	if mcpserver.ServerVersion != "0.11.1" {
-		t.Fatalf("expected ServerVersion 0.11.1, got %q", mcpserver.ServerVersion)
+	if mcpserver.ServerVersion != "0.11.2" {
+		t.Fatalf("expected ServerVersion 0.11.2, got %q", mcpserver.ServerVersion)
 	}
 
 	var mu sync.Mutex
@@ -1624,5 +1624,175 @@ func TestWave3ObserveReasonAndFreshActionIDGuidance(t *testing.T) {
 		if _, exists := sc[key]; !exists {
 			t.Fatalf("fatalToolResult missing key %q in %+v", key, sc)
 		}
+	}
+}
+
+func TestIssue54ProposeActionAutoObserveRetriesOnceOnObservationStale(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu         sync.Mutex
+		leaseCount int
+		obsCount   int
+		props      []domain.ActionProposal
+		propFn     func(p domain.ActionProposal) (domain.ActionResult, error)
+	)
+	backend := &recordingMCPBackend{
+		onAcquireLease: func(string) (ipc.LeaseResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			leaseCount++
+			return ipc.LeaseResponse{Acquired: true, SessionID: "sess-wl-54", Epoch: 5, LeaseGen: uint64(leaseCount)}, nil
+		},
+		onObserve: func(ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			obsCount++
+			return ipc.BrokerObserveResponse{ObservationID: "obs-auto-" + string(rune('0'+obsCount))}, nil
+		},
+		onPropose: func(p domain.ActionProposal) (domain.ActionResult, error) {
+			mu.Lock()
+			props = append(props, p)
+			fn := propFn
+			mu.Unlock()
+			return fn(p)
+		},
+	}
+
+	srv, err := mcpserver.NewServer(backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	cTrans, sTrans := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Run(ctx, sTrans) }()
+	defer func() {
+		cancel()
+		<-srvDone
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, cTrans, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer session.Close()
+
+	// 1. Narrow Wayland display topology revision change retries once with fresh action_id & observation_id.
+	propFn = func(p domain.ActionProposal) (domain.ActionResult, error) {
+		if p.ObservationID == "obs-auto-1" {
+			return domain.ActionResult{}, &ipc.RemoteError{
+				Code:    domain.ErrCodeObservationStale,
+				Message: "broker: observation token is stale for current screen state: Wayland display topology revision changed",
+			}
+		}
+		return domain.ActionResult{ActionID: p.ActionID, Epoch: p.Epoch, Outcome: domain.OutcomeSubmitted}, nil
+	}
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 2560, "y": 500},
+	})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("expected 1-call Wayland topology stale retry to succeed, got res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	if leaseCount != 2 || obsCount != 2 || len(props) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 leases (re-acquired after broker failReserved release), 2 observes and 2 proposals, got leases=%d obs=%d props=%d", leaseCount, obsCount, len(props))
+	}
+	if props[0].ActionID == props[1].ActionID || props[1].ObservationID != "obs-auto-2" {
+		mu.Unlock()
+		t.Fatalf("retry must use fresh action_id and observation_id: %+v", props)
+	}
+
+	// 2. Generic OBSERVATION_STALE (window switch / revoked epoch) MUST NOT auto-retry.
+	obsCount = 0
+	props = nil
+	propFn = func(domain.ActionProposal) (domain.ActionResult, error) {
+		return domain.ActionResult{}, &ipc.RemoteError{Code: domain.ErrCodeObservationStale, Message: "broker: observation token is stale for current screen state"}
+	}
+	mu.Unlock()
+	resGeneric, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 100, "y": 100},
+	})
+	if err != nil || resGeneric == nil || resGeneric.IsError {
+		t.Fatalf("expected structured rejection for generic OBSERVATION_STALE, got res=%+v err=%v", resGeneric, err)
+	}
+	mu.Lock()
+	if obsCount != 1 || len(props) != 1 {
+		mu.Unlock()
+		t.Fatalf("generic OBSERVATION_STALE must NOT retry: obs=%d props=%d", obsCount, len(props))
+	}
+
+	// 3. Explicit observation_id MUST NOT auto-retry even on Wayland topology revision change.
+	obsCount = 0
+	props = nil
+	propFn = func(domain.ActionProposal) (domain.ActionResult, error) {
+		return domain.ActionResult{}, &ipc.RemoteError{
+			Code:    domain.ErrCodeObservationStale,
+			Message: "broker: observation token is stale: Wayland display topology revision changed",
+		}
+	}
+	mu.Unlock()
+	resExp, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "divemakeup_propose_action",
+		Arguments: map[string]any{
+			"observation_id": "obs-explicit",
+			"kind":           "click",
+			"x":              2560,
+			"y":              500,
+		},
+	})
+	if err != nil || resExp == nil || resExp.IsError {
+		t.Fatalf("expected structured stale rejection for explicit observation_id, got res=%+v err=%v", resExp, err)
+	}
+	mu.Lock()
+	if obsCount != 0 || len(props) != 1 {
+		mu.Unlock()
+		t.Fatalf("explicit observation_id must not auto-observe or retry: obs=%d props=%d", obsCount, len(props))
+	}
+
+	// 4. Persistent Wayland topology stale stops after exactly 1 retry (2 total proposals).
+	obsCount = 0
+	props = nil
+	mu.Unlock()
+	resLoop, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "scroll", "x": 2560, "y": 500, "delta_y": -120},
+	})
+	if err != nil || resLoop == nil || resLoop.IsError {
+		t.Fatalf("expected bounded structured stale rejection, got res=%+v err=%v", resLoop, err)
+	}
+	mu.Lock()
+	if obsCount != 2 || len(props) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected bounded single retry (2 obs, 2 props), got obs=%d props=%d", obsCount, len(props))
+	}
+
+	// 5. Epoch change during re-acquire aborts retry immediately without re-observing.
+	obsCount = 0
+	props = nil
+	var epochSeq int
+	backend.onAcquireLease = func(string) (ipc.LeaseResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		epochSeq++
+		leaseCount++
+		return ipc.LeaseResponse{Acquired: true, SessionID: "sess-wl-54", Epoch: uint64(5 + epochSeq), LeaseGen: uint64(leaseCount)}, nil
+	}
+	mu.Unlock()
+	resEpoch, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 2560, "y": 500},
+	})
+	if err != nil || resEpoch == nil || resEpoch.IsError {
+		t.Fatalf("expected structured rejection when epoch changes on retry, got res=%+v err=%v", resEpoch, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if obsCount != 1 || len(props) != 1 {
+		t.Fatalf("epoch change on re-acquire must abort retry: obs=%d props=%d", obsCount, len(props))
 	}
 }

@@ -807,6 +807,7 @@ func (p Policy) BuildMetadataLayout(
 		tiles = append(tiles, domain.DisplayTransform{
 			DisplayID:          disp.ID,
 			Authorized:         true,
+			IsPrimaryActive:    (req.ShareMode == domain.ShareFollowActive && i == 0) || (req.ShareMode != domain.ShareFollowActive && disp.IsPrimary),
 			UnrotatedPanelSize: domain.Size{Width: panelW, Height: panelH},
 			PhysicalBounds:     disp.PhysicalBounds,
 			LogicalBounds:      disp.LogicalBounds,
@@ -943,6 +944,7 @@ func composeCanvasAndLayout(
 		tiles = append(tiles, domain.DisplayTransform{
 			DisplayID:          disp.ID,
 			Authorized:         true,
+			IsPrimaryActive:    pt.frame.IsActiveDisplay,
 			UnrotatedPanelSize: domain.Size{Width: panelW, Height: panelH},
 			PhysicalBounds:     disp.PhysicalBounds,
 			LogicalBounds:      disp.LogicalBounds,

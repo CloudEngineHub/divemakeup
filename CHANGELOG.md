@@ -2,6 +2,11 @@
 
 All notable changes to **Dive Makeup** are documented here. Release binaries and `SHA256SUMS.txt` are published exclusively on [GitHub Releases](https://github.com/web-casa/divemakeup/releases).
 
+## [v0.11.2] — macOS Main-Thread TIS Crash Fix (`#55`) & Linux Wayland Multi-Monitor Fix (`#54`)
+See [docs/releases/v0.11.2.md](docs/releases/v0.11.2.md) for full release notes.
+- **macOS Carbon TIS Main-Thread Enforcement & `CFData` UAF Fix (`#55`)**: Eliminates `SIGTRAP` (`arm64`) / `SIGILL` (`amd64` Rosetta) crashes in `layoutDataFromSource` by hard-guarding `TIS*` calls to `pthread_main_np() == 1`, deep-copying `uchr` bytes after `CFDataGetTypeID` check before `CFRelease`, marshaling GUI background requests onto `_dispatch_main_q` via `dispatch_async_f` (`150ms` timeout, `5s` timeout backoff, `250ms` cache, zero off-main-thread `objc_msgSend`, no stale GUI fallback), and falling back cleanly in headless mode without instantiating `NSApp` or deadlocking. Thanks to `@xunlinkx`!
+- **Linux Wayland Multi-Monitor Metadata & Narrow MCP Retry (`#54`)**: Expands unrestricted `ShareFollowActive` (`AuthorizedDisplayIDs == nil`) on `wayland-desktop` across `Observer.CaptureMetadata`, `Observer.Capture`, and `TutorEngine.validateObservationDisplays` (while keeping dead-space gaps and explicit pin/subset/empty-slice/non-Wayland restrictions fail-closed), and adds a single bounded re-acquire/re-observe retry strictly for `Wayland display topology revision changed` on 1-call MCP `divemakeup_propose_action` (never retrying window changes or revoked epochs). Thanks to `@ogarcia91`!
+
 ## [v0.11.1] — Voice & WSOLA Tempo Controls, Loopback Echo Gating, CLI Warm Pool, Stage Telemetry & Cross-Review Hardening
 See [docs/releases/v0.11.1.md](docs/releases/v0.11.1.md) for full release notes.
 - **Reply Voice & Pitch-Preserving WSOLA Tempo Controls (`#52`)**: 8-locale Control Center → Voice reply voice chips and `0.85x`–`1.75x` speed control (provider-accurate Gemini `Puck` placeholder with zero `"alloy"` leak, auto-hidden speed row on MOSS TTS, cross-provider voice sanitization); MyGo WSOLA pitch-preserving tempo stretching (`ProviderCustom` forced `1.0x`) with dual-axis clock and `EchoGate` barge-in suppression even without experimental echo filtering; live `SessionPolicy` `TTSSpeed` hot-reload without disconnecting Realtime sessions. Thanks to `@nicopro`!

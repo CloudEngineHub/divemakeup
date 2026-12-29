@@ -971,6 +971,18 @@ func TestTutorEngineShareFollowActiveBudgetReservationSessionExpiryAndAnisotropy
 		t.Fatalf("expected ErrUnauthorizedDisplay for 2 tiles under nil ShareFollowActive allowlist, got %v", err)
 	}
 
+	// Issue #54 parity: synthetic wayland-desktop pseudo-window permits 2+ tiles under nil ShareFollowActive allowlist.
+	wlTwoTileObs := twoTileObs
+	wlTwoTileObs.ObservationID = "obs-wl-two-tiles"
+	wlTwoTileObs.ActiveWindow = domain.WindowIdentity{WindowID: "wayland-desktop", AppID: "wayland-compositor"}
+	if _, err := engFollow.SubmitTurn(context.Background(), TurnRequest{
+		Text:              "two tiles on wayland-desktop",
+		Observation:       &wlTwoTileObs,
+		ObservationSource: SourceOfflineSandbox,
+	}); err != nil {
+		t.Fatalf("expected wayland-desktop 2-tile ShareFollowActive(nil) observation allowed, got %v", err)
+	}
+
 	// 2. P2-05: Anisotropic 640x720 -> 1280x720 transform rejects circle projection with anisotropic_scale notice.
 	polAniso := testPolicy(t, domain.SharePinnedDisplay, SandboxFlyerDisplayID, false)
 	ovAniso := newFakeOverlaySink(1, 1, 1, OverlayGeometry{

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/web-casa/divemakeup/internal/domain"
+	"github.com/web-casa/divemakeup/internal/ipc"
 )
 
 func waylandDesktopPseudoWin() domain.WindowIdentity {
@@ -550,5 +551,103 @@ func TestBrokerWaylandDesktopDualMonitorMetadataOnly(t *testing.T) {
 	}
 	if pt, ok := resolveWaylandDesktopScrollCenter(unionBounds, "", nil, false); !ok || pt != (domain.Point{X: 1792, Y: 576}) {
 		t.Fatalf("expected empty-tiles fallback to union center (1792,576), got %+v ok=%v", pt, ok)
+	}
+}
+
+func TestIssue54WaylandRoleMCPImageFreeObserveThenScrollSecondMonitor(t *testing.T) {
+	ctx := context.Background()
+	unionBounds := domain.Rect{X: 0, Y: 0, Width: 3584, Height: 1152}
+	tiles := []domain.DisplayTransform{
+		{
+			DisplayID:      "DP-1",
+			Authorized:     true,
+			TileRect:       domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			CropRect:       domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			PhysicalBounds: domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			LogicalBounds:  domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			ScaleFactor:    1,
+		},
+		{
+			DisplayID:      "DP-2",
+			Authorized:     true,
+			TileRect:       domain.Rect{X: 1536, Y: 0, Width: 2048, Height: 1152},
+			CropRect:       domain.Rect{X: 0, Y: 0, Width: 2048, Height: 1152},
+			PhysicalBounds: domain.Rect{X: 1536, Y: 0, Width: 2048, Height: 1152},
+			LogicalBounds:  domain.Rect{X: 1536, Y: 0, Width: 2048, Height: 1152},
+			ScaleFactor:    1,
+		},
+	}
+	var b *SafetyBroker
+	makeObs := func() domain.ObservationSnapshot {
+		w := waylandDesktopPseudoWin()
+		w.Bounds = unionBounds
+		ep := uint64(1)
+		if b != nil {
+			ep = b.CurrentEpoch()
+		}
+		obs := desktopObs(ep, 1, 1, w, nil)
+		obs.Layout = domain.CompositionLayout{
+			TopologyRevision: 1,
+			EncodedSize:      domain.Size{Width: 3584, Height: 1152},
+			Tiles:            tiles,
+		}
+		return obs
+	}
+
+	var exec *fakeExecutor
+	b, exec, _ = newWaylandTestBroker(t, ApprovalTierRelaxedSafe, makeObs)
+	b.physicalCoords = false
+	b.observerFn = func(_ context.Context, includeImage bool, _ int) (domain.ObservationSnapshot, error) {
+		if includeImage {
+			t.Fatal("test must not request image observation")
+		}
+		return makeObs(), nil
+	}
+	b.OnPrincipalDisconnect("rt-1")
+	caller := ipc.VerifiedPrincipal{PrincipalID: "mcp-54", Role: domain.RoleMCP}
+	if err := b.AcquireWriteLease(caller.PrincipalID, caller.Role); err != nil {
+		t.Fatalf("AcquireWriteLease: %v", err)
+	}
+
+	// 1. Image-free Observe mints token covering both tiles -> scroll on Monitor 2 (2560,500) succeeds.
+	obsResp, err := b.Observe(ctx, caller, ipc.BrokerObserveRequest{IncludeImage: false})
+	if err != nil || obsResp.Redacted || obsResp.ObservationID == "" {
+		t.Fatalf("Observe(image=false) failed: resp=%+v err=%v", obsResp, err)
+	}
+	res, err := b.Propose(ctx, domain.ActionProposal{
+		SessionID:       "s-desktop",
+		Epoch:           b.CurrentEpoch(),
+		PrincipalID:     caller.PrincipalID,
+		PrincipalRole:   caller.Role,
+		ActionID:        "wl-54-mcp-scroll-m2",
+		ObservationID:   obsResp.ObservationID,
+		DisplayRevision: 1,
+		TargetRevision:  1,
+		Action:          domain.Action{Kind: domain.ActionScroll, TargetPoint: domain.Point{X: 2560, Y: 500}, DeltaY: -120},
+	})
+	if err != nil || (res.Outcome != domain.OutcomeSubmitted && res.Outcome != domain.OutcomeVerified) {
+		t.Fatalf("MCP scroll at (2560,500) after image-free Observe failed: outcome=%v err=%v reason=%q", res.Outcome, err, res.Reason)
+	}
+	if len(exec.executed) != 1 {
+		t.Fatalf("expected 1 executed scroll, got %d", len(exec.executed))
+	}
+
+	// 2. Dead-space gap (500,1000) still fails closed even after image-free dual-tile Observe.
+	obsResp2, err := b.Observe(ctx, caller, ipc.BrokerObserveRequest{IncludeImage: false})
+	if err != nil || obsResp2.Redacted || obsResp2.ObservationID == "" {
+		t.Fatalf("second Observe(image=false) failed: resp=%+v err=%v", obsResp2, err)
+	}
+	if _, err := b.Propose(ctx, domain.ActionProposal{
+		SessionID:       "s-desktop",
+		Epoch:           b.CurrentEpoch(),
+		PrincipalID:     caller.PrincipalID,
+		PrincipalRole:   caller.Role,
+		ActionID:        "wl-54-mcp-scroll-gap",
+		ObservationID:   obsResp2.ObservationID,
+		DisplayRevision: 1,
+		TargetRevision:  1,
+		Action:          domain.Action{Kind: domain.ActionScroll, TargetPoint: domain.Point{X: 500, Y: 1000}, DeltaY: -120},
+	}); !errors.Is(err, ErrTargetVerification) || !strings.Contains(err.Error(), "outside active Wayland displays") {
+		t.Fatalf("expected dead-space gap rejection, got %v", err)
 	}
 }

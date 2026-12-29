@@ -219,7 +219,6 @@ func (s *ObserveTokenStore) ConsumeWithWindow(obsID, principalID string, role do
 		rec.role != role ||
 		rec.sessionID != sessionID ||
 		rec.epoch != epoch ||
-		rec.displayRev != displayRev ||
 		targetRev < rec.targetRev {
 		rec.consumed = true
 		return ErrObserveTokenStale
@@ -227,6 +226,18 @@ func (s *ObserveTokenStore) ConsumeWithWindow(obsID, principalID string, role do
 	if rec.unusableRedacted {
 		rec.consumed = true
 		return ErrObserveTokenRedacted
+	}
+	if rec.displayRev != displayRev {
+		rec.consumed = true
+		if rec.windowID == "wayland-desktop" &&
+			strings.EqualFold(rec.windowAppID, "wayland-compositor") &&
+			strings.TrimSpace(win.WindowID) == "wayland-desktop" &&
+			strings.EqualFold(strings.TrimSpace(win.AppID), "wayland-compositor") &&
+			win.PID == rec.windowPID &&
+			targetRev == rec.targetRev {
+			return fmt.Errorf("%w: Wayland display topology revision changed", ErrObserveTokenStale)
+		}
+		return ErrObserveTokenStale
 	}
 	if rec.hasWindow && !isWindowIndependentObserveAction(kind) {
 		if strings.TrimSpace(win.WindowID) != rec.windowID ||

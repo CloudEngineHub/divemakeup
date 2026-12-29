@@ -19,7 +19,7 @@ import (
 
 const (
 	ServerName    = "divemakeup-mcp"
-	ServerVersion = "0.11.1"
+	ServerVersion = "0.11.2"
 )
 
 // Backend abstracts the authenticated local IPC channel to the single login-session SafetyBroker.
@@ -322,8 +322,9 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		if !isKnownActionKind(kind) {
 			return fatalToolResult("INVALID_ARGUMENT", fmt.Errorf("mcpserver: unknown action kind %q", kind)), ProposeActionOutput{}, nil
 		}
+		autoActionID := strings.TrimSpace(in.ActionID) == ""
 		actionID := strings.TrimSpace(in.ActionID)
-		if actionID == "" {
+		if autoActionID {
 			actionID = "mcp-act-" + randHex12()
 		}
 		sessionID := strings.TrimSpace(in.SessionID)
@@ -352,20 +353,21 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			relCancel()
 			autoAcquired = false
 		}
-		if sessionID == "" || epoch == 0 {
+		autoLeaseRequested := sessionID == "" || epoch == 0
+		acquireAutoLeaseOnce := func() (string, uint64, ipc.LeaseResponse, *ProposeActionOutput, *mcp.CallToolResult) {
 			var (
 				lease ipc.LeaseResponse
 				err   error
 			)
 			if autoBackend, ok := backend.(AutoScopedLeaseBackend); ok {
-				lease, err = autoBackend.AcquireLeaseAutoScoped(ctx, sessionID, true)
+				lease, err = autoBackend.AcquireLeaseAutoScoped(ctx, strings.TrimSpace(in.SessionID), true)
 			} else {
-				lease, err = backend.AcquireLease(ctx, sessionID)
+				lease, err = backend.AcquireLease(ctx, strings.TrimSpace(in.SessionID))
 			}
 			if err != nil {
 				if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
 					retryable, suggested := errorMetadataForCode(code, retryMs)
-					return nil, ProposeActionOutput{
+					out := ProposeActionOutput{
 						ActionID:        actionID,
 						Epoch:           epoch,
 						Outcome:         "rejected",
@@ -374,27 +376,37 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 						Retryable:       retryable,
 						RetryAfterMs:    retryMs,
 						SuggestedAction: suggested,
-					}, nil
+					}
+					return "", 0, ipc.LeaseResponse{}, &out, nil
 				}
-				return fatalToolResult("", fmt.Errorf("mcpserver: auto-acquire write lease failed: %w", err)), ProposeActionOutput{}, nil
+				return "", 0, ipc.LeaseResponse{}, nil, fatalToolResult("", fmt.Errorf("mcpserver: auto-acquire write lease failed: %w", err))
 			}
 			autoAcquired = lease.Acquired && !lease.Preexisting
 			autoLeaseGen = lease.LeaseGen
 			if !lease.Acquired || strings.TrimSpace(lease.SessionID) == "" || lease.Epoch == 0 {
 				releaseAutoLease()
-				return fatalToolResult("IPC_ERROR", errors.New("mcpserver: auto-acquire write lease did not grant an active session and epoch")), ProposeActionOutput{}, nil
+				return "", 0, ipc.LeaseResponse{}, nil, fatalToolResult("IPC_ERROR", errors.New("mcpserver: auto-acquire write lease did not grant an active session and epoch"))
 			}
-			sessionID = strings.TrimSpace(lease.SessionID)
-			epoch = lease.Epoch
+			return strings.TrimSpace(lease.SessionID), lease.Epoch, lease, nil, nil
 		}
-		observationID := strings.TrimSpace(in.ObservationID)
-		if observationID == "" {
+		if autoLeaseRequested {
+			leaseSess, leaseEpoch, _, redOut, fatalRes := acquireAutoLeaseOnce()
+			if fatalRes != nil {
+				return fatalRes, ProposeActionOutput{}, nil
+			}
+			if redOut != nil {
+				return nil, *redOut, nil
+			}
+			sessionID = leaseSess
+			epoch = leaseEpoch
+		}
+		initialEpoch := epoch
+		autoObserveOnce := func() (string, *ProposeActionOutput, *mcp.CallToolResult) {
 			obs, err := backend.Observe(ctx, ipc.BrokerObserveRequest{IncludeImage: false})
 			if err != nil {
-				releaseAutoLease()
 				if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
 					retryable, suggested := errorMetadataForCode(code, retryMs)
-					return nil, ProposeActionOutput{
+					out := ProposeActionOutput{
 						ActionID:        actionID,
 						Epoch:           epoch,
 						Outcome:         "rejected",
@@ -403,18 +415,18 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 						Retryable:       retryable,
 						RetryAfterMs:    retryMs,
 						SuggestedAction: suggested,
-					}, nil
+					}
+					return "", &out, nil
 				}
-				return fatalToolResult("", fmt.Errorf("mcpserver: auto-observe failed: %w", err)), ProposeActionOutput{}, nil
+				return "", nil, fatalToolResult("", fmt.Errorf("mcpserver: auto-observe failed: %w", err))
 			}
 			if obs.Redacted {
-				releaseAutoLease()
 				code := obs.ErrorCode
 				if !isRecoverableErrorCode(code) {
 					code = observeRedactionErrorCode(obs.RedactionReason)
 				}
 				retryable, suggested := errorMetadataForCode(code, obs.RetryAfterMs)
-				return nil, ProposeActionOutput{
+				out := ProposeActionOutput{
 					ActionID:        actionID,
 					Epoch:           epoch,
 					Outcome:         "rejected",
@@ -423,13 +435,27 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 					Retryable:       retryable,
 					RetryAfterMs:    obs.RetryAfterMs,
 					SuggestedAction: suggested,
-				}, nil
+				}
+				return "", &out, nil
 			}
 			if strings.TrimSpace(obs.ObservationID) == "" {
-				releaseAutoLease()
-				return fatalToolResult("IPC_ERROR", errors.New("mcpserver: auto-observe returned empty observation_id (fail-closed)")), ProposeActionOutput{}, nil
+				return "", nil, fatalToolResult("IPC_ERROR", errors.New("mcpserver: auto-observe returned empty observation_id (fail-closed)"))
 			}
-			observationID = strings.TrimSpace(obs.ObservationID)
+			return strings.TrimSpace(obs.ObservationID), nil, nil
+		}
+		autoObserved := strings.TrimSpace(in.ObservationID) == ""
+		observationID := strings.TrimSpace(in.ObservationID)
+		if autoObserved {
+			reObsID, redOut, fatalRes := autoObserveOnce()
+			if fatalRes != nil {
+				releaseAutoLease()
+				return fatalRes, ProposeActionOutput{}, nil
+			}
+			if redOut != nil {
+				releaseAutoLease()
+				return nil, *redOut, nil
+			}
+			observationID = reObsID
 		}
 		prop := domain.ActionProposal{
 			ActionID:      actionID,
@@ -451,7 +477,66 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 				Summary:        strings.TrimSpace(in.Summary),
 			},
 		}
-		res, err := backend.ProposeAction(ctx, prop)
+		var (
+			res domain.ActionResult
+			err error
+		)
+		for attempt := 0; attempt < 2; attempt++ {
+			res, err = backend.ProposeAction(ctx, prop)
+			staleCode := ""
+			staleReason := ""
+			if err != nil {
+				staleReason = err.Error()
+				if code, _, ok := recoverableErrorCodeOf(err); ok {
+					staleCode = code
+				}
+			} else if res.Outcome == domain.OutcomeRejected {
+				staleCode = res.ErrorCode
+				staleReason = res.Reason
+			}
+			// Retry ONLY the narrow Wayland display-topology transition (same principal, session,
+			// epoch, and wayland-desktop identity), never foreground window switches or revoked epochs.
+			if attempt == 0 && autoObserved && autoActionID &&
+				staleCode == domain.ErrCodeObservationStale &&
+				strings.Contains(strings.ToLower(staleReason), "wayland display topology revision changed") {
+				if autoLeaseRequested {
+					prevOwned := autoAcquired
+					prevOwnedGen := autoLeaseGen
+					leaseSess, leaseEpoch, leaseResp, redOut, fatalRes := acquireAutoLeaseOnce()
+					if fatalRes != nil {
+						return fatalRes, ProposeActionOutput{}, nil
+					}
+					if redOut != nil {
+						return nil, *redOut, nil
+					}
+					if leaseResp.Preexisting && prevOwned && (prevOwnedGen == 0 || leaseResp.LeaseGen == prevOwnedGen) {
+						autoAcquired = true
+						autoLeaseGen = prevOwnedGen
+					}
+					if leaseEpoch != initialEpoch {
+						break
+					}
+					sessionID = leaseSess
+					epoch = leaseEpoch
+					prop.SessionID = sessionID
+					prop.Epoch = epoch
+				}
+				reObsID, redOut, fatalRes := autoObserveOnce()
+				if fatalRes != nil {
+					releaseAutoLease()
+					return fatalRes, ProposeActionOutput{}, nil
+				}
+				if redOut != nil {
+					releaseAutoLease()
+					return nil, *redOut, nil
+				}
+				actionID = "mcp-act-" + randHex12()
+				prop.ActionID = actionID
+				prop.ObservationID = reObsID
+				continue
+			}
+			break
+		}
 		if err != nil {
 			releaseAutoLease()
 			if code, retryMs, ok := recoverableErrorCodeOf(err); ok {

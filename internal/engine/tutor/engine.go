@@ -2007,7 +2007,7 @@ func (e *TutorEngine) validateAndPrepareObservation(
 	}
 
 	// Enforce frozen display-sharing scope accurately across all ShareModes (Codex P0-04 A).
-	if err := e.validateObservationDisplays(in.Layout.Tiles); err != nil {
+	if err := e.validateObservationDisplays(in.ActiveWindow, in.Layout.Tiles); err != nil {
 		return domain.ObservationSnapshot{}, err
 	}
 
@@ -2033,7 +2033,7 @@ func (e *TutorEngine) validateAndPrepareObservation(
 	return cloneObservation(in), nil
 }
 
-func (e *TutorEngine) validateObservationDisplays(tiles []domain.DisplayTransform) error {
+func (e *TutorEngine) validateObservationDisplays(win domain.WindowIdentity, tiles []domain.DisplayTransform) error {
 	if len(tiles) == 0 {
 		return ErrUnauthorizedDisplay
 	}
@@ -2060,6 +2060,11 @@ func (e *TutorEngine) validateObservationDisplays(tiles []domain.DisplayTransfor
 			return ErrUnauthorizedDisplay
 		}
 		if len(tiles) == 1 {
+			return nil
+		}
+		// Match Observer's Issue #54 contract: on the synthetic wayland-desktop pseudo-window,
+		// unrestricted ShareFollowActive (authIDs == nil) spans all active outputs/streams.
+		if authIDs == nil && win.WindowID == "wayland-desktop" && win.AppID == "wayland-compositor" {
 			return nil
 		}
 		// Secondary tile under ShareFollowActive requires BOTH IncludeSecondaryTile AND explicit display allowlist (matching privacy/pipeline.go).

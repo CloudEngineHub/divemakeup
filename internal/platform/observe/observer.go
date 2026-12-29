@@ -182,6 +182,34 @@ func isLockscreenWindow(win domain.WindowIdentity) bool {
 	return domain.IsOSLockscreenWindow(win)
 }
 
+func isWaylandDesktopWindow(win domain.WindowIdentity) bool {
+	return win.WindowID == "wayland-desktop" && win.AppID == "wayland-compositor"
+}
+
+// effectiveCaptureRequestForWindow treats a nil allowlist under ShareFollowActive as authorizing
+// all active Wayland outputs/streams for the synthetic wayland-desktop pseudo-window (Issue #54,
+// matching TutorEngine.validateObservationDisplays because Wayland exposes no focused-window
+// display mapping), while leaving explicit SharePinnedDisplay, ShareExplicitDisplays, empty
+// []string{} revocations, subset allowlists, and non-Wayland windows strictly untouched.
+func effectiveCaptureRequestForWindow(req ports.CaptureRequest, displays []domain.DisplayInfo, win domain.WindowIdentity) ports.CaptureRequest {
+	if isWaylandDesktopWindow(win) &&
+		req.ShareMode == domain.ShareFollowActive &&
+		req.AuthorizedDisplayIDs == nil &&
+		len(displays) > 1 {
+		ids := make([]string, 0, len(displays))
+		for _, d := range displays {
+			if id := strings.TrimSpace(d.ID); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 1 {
+			req.AuthorizedDisplayIDs = ids
+			req.IncludeSecondaryTile = true
+		}
+	}
+	return req
+}
+
 var _ ports.Observer = (*Observer)(nil)
 
 // New creates the host-platform read-only Observer with conservative privacy defaults.
@@ -473,11 +501,12 @@ func (o *Observer) CaptureMetadata(ctx context.Context, req ports.CaptureRequest
 	}
 
 	activeDispID := o.backend.ActiveDisplayID(capCtx, displays, win)
-	targetDisplays, err := privacy.SelectAuthorizedDisplays(req, displays, activeDispID)
+	effReq := effectiveCaptureRequestForWindow(req, displays, win)
+	targetDisplays, err := privacy.SelectAuthorizedDisplays(effReq, displays, activeDispID)
 	if err != nil {
 		return domain.ObservationSnapshot{}, err
 	}
-	layout, err := pol.BuildMetadataLayout(req, dispRev, targetDisplays)
+	layout, err := pol.BuildMetadataLayout(effReq, dispRev, targetDisplays)
 	if err != nil {
 		return domain.ObservationSnapshot{}, err
 	}
@@ -832,7 +861,8 @@ func (o *Observer) captureAttemptWithTimeout(ctx context.Context, req ports.Capt
 	}
 
 	activeDispID := o.backend.ActiveDisplayID(capCtx, displaysBefore, winBefore)
-	targetDisplays, err := privacy.SelectAuthorizedDisplays(req, displaysBefore, activeDispID)
+	effReq := effectiveCaptureRequestForWindow(req, displaysBefore, winBefore)
+	targetDisplays, err := privacy.SelectAuthorizedDisplays(effReq, displaysBefore, activeDispID)
 	if err != nil {
 		return domain.ObservationSnapshot{}, privacy.SelfPollutionResult{}, privacy.ExclusionUnknown, timings, false, err
 	}
@@ -938,7 +968,7 @@ func (o *Observer) captureAttemptWithTimeout(ctx context.Context, req ports.Capt
 
 	tPriv := time.Now()
 	snap, scan, err := pol.FilterAndCompose(
-		req,
+		effReq,
 		dispRevBefore,
 		targetRevBefore,
 		composeWin,
