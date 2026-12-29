@@ -323,8 +323,8 @@ func (f *fakeUILiveStream) Close() error {
 
 func TestV0110_Shard2_UIFixes(t *testing.T) {
 	// [P2-5] Version badge matches AppVersion.
-	if defaultQuickSettingsVer != "v0.11.0" {
-		t.Fatalf("defaultQuickSettingsVer = %q, want v0.11.0", defaultQuickSettingsVer)
+	if defaultQuickSettingsVer != "v0.11.1" {
+		t.Fatalf("defaultQuickSettingsVer = %q, want v0.11.1", defaultQuickSettingsVer)
 	}
 
 	// [P2-6] CloudConsentActive / summary derives from RequiredThirdPartyAIProviders(cfg),

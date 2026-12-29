@@ -60,8 +60,12 @@ func (b *IPCBackend) Observe(ctx context.Context, req ipc.BrokerObserveRequest) 
 }
 
 func (b *IPCBackend) AcquireLease(ctx context.Context, sessionID string) (ipc.LeaseResponse, error) {
+	return b.AcquireLeaseAutoScoped(ctx, sessionID, false)
+}
+
+func (b *IPCBackend) AcquireLeaseAutoScoped(ctx context.Context, sessionID string, autoScoped bool) (ipc.LeaseResponse, error) {
 	var out ipc.LeaseResponse
-	if err := b.client.Call(ctx, ipc.MsgLeaseAcquire, ipc.LeaseRequest{SessionID: sessionID}, &out); err != nil {
+	if err := b.client.Call(ctx, ipc.MsgLeaseAcquire, ipc.LeaseRequest{SessionID: sessionID, AutoScoped: autoScoped}, &out); err != nil {
 		return ipc.LeaseResponse{}, err
 	}
 	return out, nil

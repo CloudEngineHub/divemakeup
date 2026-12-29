@@ -123,6 +123,7 @@ type codexSession struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	reader  *bufio.Reader
+	stderr  *lockedStderrBuffer
 	cleanup func()
 	nextID  int
 	cancel  context.CancelFunc
@@ -156,8 +157,8 @@ func (b *CodexAppServerBridge) startSession(ctx context.Context, caps codexProbe
 		cleanupWorkdir()
 		return nil, err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, max: 16 * 1024}
+	stderr := &lockedStderrBuffer{max: 16 * 1024}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
 		cleanupWorkdir()
@@ -167,9 +168,17 @@ func (b *CodexAppServerBridge) startSession(ctx context.Context, caps codexProbe
 		cmd:     cmd,
 		stdin:   stdin,
 		reader:  bufio.NewReaderSize(stdout, 16*1024),
+		stderr:  stderr,
 		cleanup: cleanupWorkdir,
 		cancel:  cancel,
 	}, nil
+}
+
+func (s *codexSession) stderrText() string {
+	if s == nil || s.stderr == nil {
+		return ""
+	}
+	return s.stderr.String()
 }
 
 func (s *codexSession) close() {
@@ -232,7 +241,8 @@ func (s *codexSession) call(method string, params any) (json.RawMessage, error) 
 		}
 		if rawIDMatches(env.ID, reqID) {
 			if env.Error != nil {
-				return nil, fmt.Errorf("cli-bridge codex %s error (%d): %s", method, env.Error.Code, env.Error.Message)
+				headline := fmt.Sprintf("cli-bridge codex %s error (%d): %s", method, env.Error.Code, env.Error.Message)
+				return nil, formatCLIBridgeErrorWithStderr("codex", headline, s.stderrText(), nil)
 			}
 			return env.Result, nil
 		}
@@ -243,7 +253,7 @@ func (s *codexSession) initialize() error {
 	if _, err := s.call("initialize", map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "dive-makeup",
-			"version": "0.11.0",
+			"version": "0.11.1",
 		},
 	}); err != nil {
 		return err
@@ -382,6 +392,9 @@ func (s *codexSession) runTurn(modelID, prompt string, imagePNG []byte) (string,
 		line, err := readBoundedLine(s.reader, maxCLIOutputBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if errText := s.stderrText(); strings.TrimSpace(errText) != "" {
+					return "", formatCLIBridgeErrorWithStderr("codex", ErrCLITruncatedTurn.Error(), errText, ErrCLITruncatedTurn)
+				}
 				return "", ErrCLITruncatedTurn
 			}
 			return "", err
@@ -453,7 +466,7 @@ func (s *codexSession) runTurn(modelID, prompt string, imagePNG []byte) (string,
 				return "", ErrCLITruncatedTurn
 			}
 			if p.Turn.Error != nil && p.Turn.Error.Message != "" {
-				return "", fmt.Errorf("cli-bridge codex turn failed: %s", p.Turn.Error.Message)
+				return "", formatCLIBridgeErrorWithStderr("codex", fmt.Sprintf("cli-bridge codex turn failed: %s", p.Turn.Error.Message), s.stderrText(), nil)
 			}
 			status := strings.ToLower(strings.TrimSpace(p.Turn.Status))
 			if status == "" {
@@ -491,7 +504,7 @@ func (b *CodexAppServerBridge) Probe(ctx context.Context) ipc.CLIBridgeAgentStat
 	caps, err := b.probeCLI(ctx)
 	if err != nil {
 		st.Installed = !errors.Is(err, ErrCLIBinaryNotFound)
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	st.Installed = true
@@ -499,18 +512,18 @@ func (b *CodexAppServerBridge) Probe(ctx context.Context) ipc.CLIBridgeAgentStat
 
 	sess, err := b.startSession(ctx, caps)
 	if err != nil {
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	defer sess.close()
 
 	if err := sess.initialize(); err != nil {
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	modelRes, err := sess.call("model/list", map[string]any{})
 	if err != nil {
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	models := parseCodexModelList(modelRes)
@@ -521,11 +534,11 @@ func (b *CodexAppServerBridge) Probe(ctx context.Context) ipc.CLIBridgeAgentStat
 	}
 	reply, err := sess.runTurn(probeModel, "Reply OK", nil)
 	if err != nil {
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	if strings.TrimSpace(reply) == "" {
-		st.ErrorText = "cli-bridge codex: probe turn returned empty reply"
+		applyBridgeErrorToStatus(&st, newCLIBridgeError(CLIBridgeErrorProtocol, "codex", 0, false, "cli-bridge codex: probe turn returned empty reply", nil))
 		return st
 	}
 	st.ReadOnlyVerified = true

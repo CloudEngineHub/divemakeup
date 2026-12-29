@@ -287,6 +287,7 @@ type SettingsState struct {
 	OnTestRoleEndpointCtx             func(ctx context.Context, slot config.SecretKey, protocol config.CustomProtocol, baseURL string, draftSlot config.SecretKey, draftKey []byte, excludeDedicated bool) (time.Duration, error)
 	OnTestRoleEndpointWithPolicyCtx   func(ctx context.Context, slot config.SecretKey, protocol config.CustomProtocol, baseURL string, draftSlot config.SecretKey, draftKey []byte, excludeDedicated bool, allowLAN bool) (time.Duration, error)
 	OnSaveConfig                      func(cfg config.Config) error
+	OnCommitSettings                  func(req SettingsCommitRequest) SettingsCommitResult
 	OnOpenScreenSetting               func()
 	OnOpenMicSetting                  func()
 	OnRecheckPerms                    func()
@@ -2517,7 +2518,7 @@ func RenderSettings(state *SettingsState) {
 							return
 						}
 						staleHosts := state.changedHostOrigins(cfg)
-						if state.OnSaveConfig != nil {
+						if state.OnCommitSettings != nil || state.OnSaveConfig != nil {
 							if state.Saving != nil {
 								state.Saving.Set(true)
 							}
@@ -2525,43 +2526,60 @@ func RenderSettings(state *SettingsState) {
 							mySyncGen := state.syncGen.Load()
 							go func(nextCfg config.Config, stale map[config.SecretKey]string, keys []stagedKeyEntry, advMsg string, sGen, yGen uint64) {
 								defer zeroStagedKeys(keys)
-								clearedHosts := make(map[config.SecretKey]string, len(stale))
+								var clearedHosts map[config.SecretKey]string
+								var savedKeys []savedKeyCommit
+								var cfgCommitted bool
+								var failedSlot config.SecretKey
 								var saveErr error
-								if state.OnClearKey != nil {
-									for _, sk := range hostBoundSecretSlotOrder {
-										newOrigin, ok := stale[sk]
-										if !ok {
-											continue
-										}
-										if err := state.OnClearKey(sk); err != nil {
-											saveErr = err
-											break
-										}
-										clearedHosts[sk] = newOrigin
-									}
+								if state.OnCommitSettings != nil {
+									res := state.OnCommitSettings(SettingsCommitRequest{
+										Config:     nextCfg,
+										StaleHosts: stale,
+										StagedKeys: keys,
+									})
+									clearedHosts = res.ClearedHosts
+									savedKeys = res.SavedKeys
+									cfgCommitted = res.ConfigCommitted
+									failedSlot = res.FailedKeySlot
+									saveErr = res.Err
 								} else {
-									for sk, newOrigin := range stale {
-										clearedHosts[sk] = newOrigin
-									}
-								}
-								cfgCommitted := false
-								if saveErr == nil {
-									saveErr = state.OnSaveConfig(nextCfg)
-									cfgCommitted = saveErr == nil
-								}
-								savedKeys := make([]savedKeyCommit, 0, len(keys))
-								if saveErr == nil && state.OnSaveKey != nil {
-									for _, entry := range keys {
-										if err := state.OnSaveKey(entry.Key, entry.Raw); err != nil {
-											saveErr = err
-											break
+									clearedHosts = make(map[config.SecretKey]string, len(stale))
+									if state.OnClearKey != nil {
+										for _, sk := range hostBoundSecretSlotOrder {
+											newOrigin, ok := stale[sk]
+											if !ok {
+												continue
+											}
+											if err := state.OnClearKey(sk); err != nil {
+												saveErr = err
+												break
+											}
+											clearedHosts[sk] = newOrigin
 										}
-										savedKeys = append(savedKeys, savedKeyCommit{Key: entry.Key, Digest: entry.Digest})
+									} else {
+										for sk, newOrigin := range stale {
+											clearedHosts[sk] = newOrigin
+										}
+									}
+									if saveErr == nil {
+										saveErr = state.OnSaveConfig(nextCfg)
+										cfgCommitted = saveErr == nil
+									}
+									savedKeys = make([]savedKeyCommit, 0, len(keys))
+									if saveErr == nil && state.OnSaveKey != nil {
+										for _, entry := range keys {
+											if err := state.OnSaveKey(entry.Key, entry.Raw); err != nil {
+												saveErr = err
+												failedSlot = entry.Key
+												break
+											}
+											savedKeys = append(savedKeys, savedKeyCommit{Key: entry.Key, Digest: entry.Digest})
+										}
 									}
 								}
 								ctx.Post(func() {
 									genMatch := state.saveGen.Load() == sGen && state.syncGen.Load() == yGen
-									if state.V030 != nil && state.V030.lastHostBySlot != nil {
+									if genMatch && state.V030 != nil && state.V030.lastHostBySlot != nil {
 										for sk, orig := range clearedHosts {
 											state.V030.lastHostBySlot[sk] = orig
 										}
@@ -2605,7 +2623,11 @@ func RenderSettings(state *SettingsState) {
 										if state.V041 != nil && isHotkeyRelatedError(saveErr) {
 											state.V041.MarkShortcutConflict(saveErr.Error(), state.Lang.Get())
 										}
-										state.setFeedback(localizedSettingsError(state.Lang.Get(), saveErr), true)
+										msg := localizedSettingsError(state.Lang.Get(), saveErr)
+										if failedSlot != "" {
+											msg = fmt.Sprintf("%s (%s)", msg, failedSlot)
+										}
+										state.setFeedback(msg, true)
 										return
 									}
 									c := copyFor(state.Lang.Get())

@@ -42,7 +42,7 @@ import (
 )
 
 // Version is stamped at release build time via -ldflags "-X github.com/web-casa/divemakeup/internal/launcher.Version=...".
-var Version = "0.11.0"
+var Version = "0.11.1"
 
 const (
 	defaultControlHeartbeat = 5 * time.Second
@@ -359,6 +359,7 @@ type Orchestrator struct {
 	uiProc                   *managedProc
 	uiPID                    int
 	hostedBroker             *brokerhost.HostedBroker
+	lastHostedBroker         *brokerhost.HostedBroker
 	fallbackApprovalProc     *managedProc
 	fallbackApprovalCancel   context.CancelFunc
 	supervisorProc           *managedProc
@@ -1183,6 +1184,27 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 	}
 	ledgerPath := filepath.Join(o.stateDir, fmt.Sprintf("ledger-%s.json", sessionID))
 
+	// Wait for any prior HostedBroker shutdown to release its SQLite flock before reopening the DB.
+	o.mu.Lock()
+	prevHB := o.lastHostedBroker
+	o.mu.Unlock()
+	if prevHB != nil {
+		waitCtx, waitCancel := context.WithTimeout(ctx, gracefulExitTimeout)
+		select {
+		case <-prevHB.CloseDone():
+			waitCancel()
+			o.mu.Lock()
+			if o.lastHostedBroker == prevHB {
+				o.lastHostedBroker = nil
+			}
+			o.mu.Unlock()
+		case <-waitCtx.Done():
+			waitCancel()
+			o.setModeIfGen(myGen, "tutor", "", "")
+			return ExecutionStatus{Mode: "tutor"}, fmt.Errorf("launcher: previous brokerhost shutdown still in progress: %w", waitCtx.Err())
+		}
+	}
+
 	// Clean any stale broker socket or tickets before starting fresh broker.
 	_ = os.Remove(o.brokerSocket)
 	_ = os.RemoveAll(filepath.Join(o.runtimeDir, "t"))
@@ -1214,7 +1236,11 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 		}
 		if hb != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), gracefulExitTimeout)
-			_ = hb.Close(closeCtx)
+			if closeErr := hb.Close(closeCtx); closeErr != nil {
+				o.mu.Lock()
+				o.lastHostedBroker = hb
+				o.mu.Unlock()
+			}
 			closeCancel()
 		}
 		if supMP != nil {
@@ -1711,6 +1737,10 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 		mcps = append(mcps, mp)
 	}
 	hadExec := hb != nil || supMP != nil || o.fallbackApprovalProc != nil
+	if hb != nil {
+		o.lastHostedBroker = hb
+	}
+	prevHB := o.lastHostedBroker
 	o.hostedBroker = nil
 	o.supervisorProc = nil
 	o.mcpProcs = make(map[*managedProc]struct{})
@@ -1768,8 +1798,26 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 			errs = append(errs, fmt.Errorf("brokerhost close failed: %w", closeErr))
 		} else {
 			brokerCleaned = true
+			o.mu.Lock()
+			if o.lastHostedBroker == hb {
+				o.lastHostedBroker = nil
+			}
+			o.mu.Unlock()
 		}
 		closeCancel()
+	} else if prevHB != nil {
+		waitCtx, waitCancel := context.WithTimeout(ctx, gracefulExitTimeout)
+		select {
+		case <-prevHB.CloseDone():
+			o.mu.Lock()
+			if o.lastHostedBroker == prevHB {
+				o.lastHostedBroker = nil
+			}
+			o.mu.Unlock()
+		case <-waitCtx.Done():
+			errs = append(errs, fmt.Errorf("previous brokerhost shutdown still in progress: %w", waitCtx.Err()))
+		}
+		waitCancel()
 	}
 
 	// 5. Wait for crash-recovery watchdog to complete ledger inspection/release cleanly.

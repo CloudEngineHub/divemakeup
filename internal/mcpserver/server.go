@@ -18,7 +18,7 @@ import (
 
 const (
 	ServerName    = "divemakeup-mcp"
-	ServerVersion = "0.11.0"
+	ServerVersion = "0.11.1"
 )
 
 // Backend abstracts the authenticated local IPC channel to the single login-session SafetyBroker.
@@ -34,6 +34,13 @@ type Backend interface {
 	CreateTask(ctx context.Context, req ipc.TaskCreateRequest) (ipc.TaskSummary, error)
 	ReadVFS(ctx context.Context, path string) (ipc.VFSFileResponse, error)
 	PatchVFS(ctx context.Context, req ipc.VFSPatchRequest) (ipc.VFSFileResponse, error)
+}
+
+// AutoScopedLeaseBackend is optionally implemented by Backends that support marking
+// single-call auto-acquired leases so SafetyBroker never downgrades explicit caller-held
+// leases and releases auto-scoped leases once pending approval challenges terminate.
+type AutoScopedLeaseBackend interface {
+	AcquireLeaseAutoScoped(ctx context.Context, sessionID string, autoScoped bool) (ipc.LeaseResponse, error)
 }
 
 // ObserveInput requests a privacy-filtered desktop observation and single-use 5m token.
@@ -219,11 +226,19 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			_, _ = backend.ReleaseLease(relCtx)
 		}
 		if sessionID == "" || epoch == 0 {
-			lease, err := backend.AcquireLease(ctx, sessionID)
+			var (
+				lease ipc.LeaseResponse
+				err   error
+			)
+			if autoBackend, ok := backend.(AutoScopedLeaseBackend); ok {
+				lease, err = autoBackend.AcquireLeaseAutoScoped(ctx, sessionID, true)
+			} else {
+				lease, err = backend.AcquireLease(ctx, sessionID)
+			}
 			if err != nil {
 				return nil, ProposeActionOutput{}, fmt.Errorf("mcpserver: auto-acquire write lease failed: %w", err)
 			}
-			autoAcquired = lease.Acquired
+			autoAcquired = lease.Acquired && !lease.Preexisting
 			if !lease.Acquired || strings.TrimSpace(lease.SessionID) == "" || lease.Epoch == 0 {
 				releaseAutoLease()
 				return nil, ProposeActionOutput{}, errors.New("mcpserver: auto-acquire write lease did not grant an active session and epoch")

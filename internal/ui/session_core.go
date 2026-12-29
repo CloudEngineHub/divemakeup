@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"image"
@@ -1020,9 +1021,6 @@ func (c *SessionCore) SaveLanguage(lang string) error {
 	if cleanLang == "" {
 		cleanLang = "system"
 	}
-	if cleanLang != "system" {
-		c.effectiveLang.Store(Language(cleanLang))
-	}
 	c.opMu.Lock()
 	if c.closed {
 		c.opMu.Unlock()
@@ -1041,6 +1039,9 @@ func (c *SessionCore) SaveLanguage(lang string) error {
 		}
 	}
 	c.cfg = next
+	if cleanLang != "system" {
+		c.effectiveLang.Store(Language(cleanLang))
+	}
 	c.opMu.Unlock()
 	return nil
 }
@@ -2169,6 +2170,491 @@ func (c *SessionCore) InvalidateSecretCache() {
 	if inv, ok := c.secrets.(interface{ InvalidateCache() }); ok {
 		inv.InvalidateCache()
 	}
+}
+
+// StagedKeyEntry holds a validated, transiently staged credential byte slice for
+// atomic settings commits. Raw is wiped via config.ZeroBytes before CommitSettingsTransaction returns.
+type StagedKeyEntry struct {
+	Key    config.SecretKey
+	Raw    []byte
+	Digest [32]byte
+}
+
+// SavedKeyCommit records a credential slot and its SHA-256 digest after persisting
+// successfully to the OS secret store (zero raw secret material retained).
+type SavedKeyCommit struct {
+	Key    config.SecretKey
+	Digest [32]byte
+}
+
+// SettingsCommitRequest describes an atomic Settings transaction executed inside SessionCore.
+// Validate (if non-nil) must be pure (e.g. hotkey conflict check) and MUST NOT call back into SessionCore.
+// When KeyOnly is true, Config is not validated or saved; only ExpectedOrigins, DeleteKeys, and StagedKeys run.
+type SettingsCommitRequest struct {
+	Config          config.Config
+	StaleHosts      map[config.SecretKey]string
+	StagedKeys      []StagedKeyEntry
+	DeleteKeys      []config.SecretKey
+	ExpectedOrigins map[config.SecretKey]string
+	KeyOnly         bool
+	Validate        func(prevCfg, nextCfg config.Config) error
+}
+
+// SettingsCommitResult captures exact per-phase outcomes so the UI can safely advance
+// lastHostBySlot, clear only committed draft digests, and keep drafts intact on failure.
+type SettingsCommitResult struct {
+	ConfigCommitted bool
+	ClearedHosts    map[config.SecretKey]string
+	SavedKeys       []SavedKeyCommit
+	DeletedKeys     []config.SecretKey
+	FailedKeySlot   config.SecretKey
+	ReauthTriggered bool
+	Diffs           []string
+	Err             error
+}
+
+// CommitSettingsTransaction executes the transactional Settings commit inside SessionCore:
+//  1. Pure in-memory validation (config.Validate + req.Validate + key slot checks) with zero mutations.
+//  2. Transient backup + Delete for changed stale host-bound slots (restoring already-deleted slots on error).
+//  3. Persist config.json; on save failure (disk still points to old host), restore backed-up old-host keys
+//     and immediately zero all backup bytes.
+//  4. Once config.json commits, immediately zero all old-host backup bytes, update c.cfg, and write staged keys.
+//     If a new key write fails mid-way, keep committed config and digests of succeeded keys, report FailedKeySlot,
+//     and NEVER restore an old key onto the new host.
+func (c *SessionCore) CommitSettingsTransaction(req SettingsCommitRequest) SettingsCommitResult {
+	var res SettingsCommitResult
+	defer zeroStagedKeys(req.StagedKeys)
+	if c == nil {
+		res.Err = errors.New("session: core unavailable")
+		return res
+	}
+
+	c.opMu.Lock()
+	if c.closed {
+		c.opMu.Unlock()
+		res.Err = errors.New("session: core closed")
+		return res
+	}
+	if c.transitioning {
+		c.opMu.Unlock()
+		res.Err = ErrReauthInProgress
+		return res
+	}
+	c.transitioning = true
+	locked := true
+	holdingTransition := true
+	unlockOpMu := func() {
+		if !locked {
+			return
+		}
+		locked = false
+		c.opMu.Unlock()
+	}
+	finishTransition := func() {
+		if !holdingTransition {
+			return
+		}
+		if locked {
+			c.transitioning = false
+			holdingTransition = false
+			locked = false
+			c.opMu.Unlock()
+			return
+		}
+		c.opMu.Lock()
+		c.transitioning = false
+		holdingTransition = false
+		c.opMu.Unlock()
+	}
+	defer finishTransition()
+
+	prevCfg := c.cfg.Clone()
+	prevOrigins := hostOriginsForConfig(prevCfg)
+	var clean config.Config
+	if !req.KeyOnly {
+		clean = req.Config.Clone()
+		// Never let a stale Settings snapshot silently regress OnboardingCompleted back to false (Pi P2-9).
+		if prevCfg.UI.OnboardingCompleted {
+			clean.UI.OnboardingCompleted = true
+		}
+		// Step 1: Full in-memory validation before ANY secret-store or disk mutation.
+		if err := clean.Validate(); err != nil {
+			finishTransition()
+			c.emitIssue(control.ClassifyError(err))
+			res.Err = err
+			return res
+		}
+	}
+	if req.Validate != nil {
+		validateNext := clean
+		if req.KeyOnly {
+			validateNext = prevCfg.Clone()
+		}
+		if err := req.Validate(prevCfg.Clone(), validateNext); err != nil {
+			res.Err = err
+			return res
+		}
+	}
+	for sk, expectedOrig := range req.ExpectedOrigins {
+		if expectedOrig != "" && prevOrigins[sk] != "" && prevOrigins[sk] != expectedOrig {
+			res.Err = config.ErrInvalidConfig
+			return res
+		}
+	}
+	if len(req.StagedKeys) > 0 || len(req.DeleteKeys) > 0 {
+		if c.secrets == nil {
+			finishTransition()
+			c.emitIssue(control.NewIssue(control.IssueSecretStoreUnavailable))
+			res.Err = config.ErrSecretStoreUnsupported
+			return res
+		}
+	}
+	for _, entry := range req.StagedKeys {
+		if err := config.ValidateSecretKey(entry.Key); err != nil {
+			res.Err = fmt.Errorf("config: invalid secret update slot: %w", err)
+			return res
+		}
+		if len(entry.Raw) == 0 {
+			res.Err = fmt.Errorf("config: secret update slot %s: %w", entry.Key, config.ErrInvalidConfig)
+			return res
+		}
+		if len(entry.Raw) > config.MaxSecretSize {
+			res.Err = fmt.Errorf("config: secret update slot %s: %w", entry.Key, config.ErrSecretTooLarge)
+			return res
+		}
+	}
+	for _, sk := range req.DeleteKeys {
+		if err := config.ValidateSecretKey(sk); err != nil {
+			res.Err = fmt.Errorf("config: invalid secret delete slot: %w", err)
+			return res
+		}
+	}
+
+	// KeyOnly fast path (instant per-slot save/clear without touching config.json).
+	if req.KeyOnly {
+		var mutatedKeys []config.SecretKey
+		var keyErr error
+		for _, sk := range req.DeleteKeys {
+			if err := c.secrets.Delete(sk); err != nil && !config.IsSecretMissing(err) {
+				keyErr = err
+				res.FailedKeySlot = sk
+				break
+			}
+			res.DeletedKeys = append(res.DeletedKeys, sk)
+			mutatedKeys = append(mutatedKeys, sk)
+		}
+		savedKeys := make([]SavedKeyCommit, 0, len(req.StagedKeys))
+		if keyErr == nil {
+			for _, entry := range req.StagedKeys {
+				digest := entry.Digest
+				if digest == ([32]byte{}) {
+					digest = sha256.Sum256(entry.Raw)
+				}
+				rawCopy := bytes.Clone(entry.Raw)
+				err := c.secrets.Set(entry.Key, rawCopy)
+				config.ZeroBytes(rawCopy)
+				if err != nil {
+					keyErr = err
+					res.FailedKeySlot = entry.Key
+					break
+				}
+				savedKeys = append(savedKeys, SavedKeyCommit{Key: entry.Key, Digest: digest})
+				mutatedKeys = append(mutatedKeys, entry.Key)
+			}
+		}
+		res.SavedKeys = savedKeys
+		if len(mutatedKeys) > 0 {
+			c.InvalidateSecretCache()
+			c.rebuildDecisionRouterLocked()
+		}
+		var oldEngine *tutor.TutorEngine
+		var reauthTriggered bool
+		var diffs []string
+		var stopGen uint64
+		if c.activePolicy != nil {
+			for _, sk := range mutatedKeys {
+				if sk != "" && (sk == c.activeResolvedSecretSlot || policyDependsOnSecretKey(*c.activePolicy, sk) ||
+					(sk == config.SecretKeyCustomAPIKey &&
+						c.activePolicy.Provider() != config.ProviderCustom &&
+						c.activePolicy.Provider() != config.ProviderMock &&
+						config.VendorFallbackSecretKeyForURL(c.cfg.Provider.CustomBaseURL) == c.activePolicy.SecretKey())) {
+					reauthTriggered = true
+					diffs = append(diffs, "secret_updated:"+string(sk))
+					oldEngine = c.activeEngine
+					c.activeEngine = nil
+					c.activePolicy = nil
+					c.activeResolvedSecretSlot = ""
+					c.activeSandboxID = ""
+					stopGen = c.sharingStateGen.Add(1)
+					break
+				}
+			}
+		}
+		unlockOpMu()
+		res.ReauthTriggered = reauthTriggered
+		res.Diffs = diffs
+		if reauthTriggered {
+			c.applySharingOverlayIfLatest(stopGen, false, nil)
+			c.teardownEngineForReauth(oldEngine, "api key updated or cleared for active provider")
+			c.emitIssue(control.NewIssue(control.IssueReauthorizationRequired))
+		}
+		if keyErr != nil {
+			c.emitIssue(control.ClassifyError(keyErr))
+			res.Err = keyErr
+		}
+		return res
+	}
+
+	// Step 2: Backup + Delete stale host-bound slots (never deleting slots whose origin is unchanged
+	// or cloud-scoped slots switching to loopback). Abort & restore already-deleted slots on any error.
+	type staleBackup struct {
+		key     config.SecretKey
+		existed bool
+		value   []byte
+	}
+	var backups []staleBackup
+	zeroBackups := func() {
+		for i := range backups {
+			config.ZeroBytes(backups[i].value)
+			backups[i].value = nil
+		}
+	}
+	defer zeroBackups()
+
+	restoreBackups := func(deleted []staleBackup) {
+		for i := len(deleted) - 1; i >= 0; i-- {
+			b := deleted[i]
+			if !b.existed || len(b.value) == 0 {
+				continue
+			}
+			cp := bytes.Clone(b.value)
+			_ = c.secrets.Set(b.key, cp)
+			config.ZeroBytes(cp)
+		}
+	}
+
+	clearedHosts := make(map[config.SecretKey]string, len(req.StaleHosts))
+	if c.secrets != nil && len(req.StaleHosts) > 0 {
+		nextOrigins := hostOriginsForConfig(clean)
+		orderedStale := make([]config.SecretKey, 0, len(req.StaleHosts))
+		seenStale := make(map[config.SecretKey]struct{}, len(req.StaleHosts))
+		for _, sk := range hostBoundSecretSlotOrder {
+			if _, ok := req.StaleHosts[sk]; ok {
+				orderedStale = append(orderedStale, sk)
+				seenStale[sk] = struct{}{}
+			}
+		}
+		var extraStale []config.SecretKey
+		for sk := range req.StaleHosts {
+			if _, ok := seenStale[sk]; !ok {
+				extraStale = append(extraStale, sk)
+			}
+		}
+		slices.Sort(extraStale)
+		orderedStale = append(orderedStale, extraStale...)
+
+		var deleted []staleBackup
+		for _, sk := range orderedStale {
+			reqOrigin := req.StaleHosts[sk]
+			targetOrigin := reqOrigin
+			if targetOrigin == "" {
+				targetOrigin = nextOrigins[sk]
+			}
+			if sk != config.SecretKeyLocalOMLXAPIKey && sk != config.SecretKeyLocalLemonadeAPIKey && config.IsLoopbackEndpoint(targetOrigin) {
+				continue
+			}
+			if prevOrigins[sk] != "" && nextOrigins[sk] != "" && prevOrigins[sk] == nextOrigins[sk] {
+				continue
+			}
+			if reqOrigin != "" && prevOrigins[sk] != "" && reqOrigin == prevOrigins[sk] {
+				continue
+			}
+			if err := config.ValidateSecretKey(sk); err != nil {
+				restoreBackups(deleted)
+				zeroBackups()
+				res.Err = fmt.Errorf("config: invalid stale secret slot: %w", err)
+				return res
+			}
+			var snap staleBackup
+			snap.key = sk
+			raw, err := c.secrets.Get(sk)
+			if err == nil {
+				snap.existed = true
+				snap.value = bytes.Clone(raw)
+				config.ZeroBytes(raw)
+			} else if !config.IsSecretMissing(err) {
+				restoreBackups(deleted)
+				zeroBackups()
+				res.Err = fmt.Errorf("config: backup secret slot %s failed: %w", sk, err)
+				return res
+			}
+			backups = append(backups, snap)
+			if err := c.secrets.Delete(sk); err != nil && !config.IsSecretMissing(err) {
+				restoreBackups(deleted)
+				zeroBackups()
+				res.Err = err
+				return res
+			}
+			deleted = append(deleted, snap)
+			clearedHosts[sk] = reqOrigin
+		}
+	}
+
+	// Step 3: Persist config.json. If saving fails (disk STILL points to old host!),
+	// safely restore transient backups of cleared old-host slots and immediately zero all backup bytes.
+	if c.cfgStore != nil {
+		if err := c.cfgStore.Save(clean); err != nil {
+			if len(backups) > 0 && c.secrets != nil {
+				restoreBackups(backups)
+			}
+			zeroBackups()
+			finishTransition()
+			c.emitIssue(control.ClassifyError(err))
+			res.Err = err
+			return res
+		}
+	}
+
+	// Step 4: config.json is committed! Immediately zero all old-host backup bytes so old keys
+	// can NEVER be restored onto the new host, update c.cfg, then write each staged key.
+	zeroBackups()
+	res.ConfigCommitted = true
+	res.ClearedHosts = clearedHosts
+
+	oldRoute := c.cfg.Audio.OutputRoute
+	oldShare := c.cfg.Share
+	c.cfg = clean
+
+	savedKeys := make([]SavedKeyCommit, 0, len(req.StagedKeys))
+	var keyErr error
+	for _, entry := range req.StagedKeys {
+		digest := entry.Digest
+		if digest == ([32]byte{}) {
+			digest = sha256.Sum256(entry.Raw)
+		}
+		rawCopy := bytes.Clone(entry.Raw)
+		err := c.secrets.Set(entry.Key, rawCopy)
+		config.ZeroBytes(rawCopy)
+		if err != nil {
+			keyErr = err
+			res.FailedKeySlot = entry.Key
+			break
+		}
+		savedKeys = append(savedKeys, SavedKeyCommit{Key: entry.Key, Digest: digest})
+	}
+	res.SavedKeys = savedKeys
+	if len(clearedHosts) > 0 || len(savedKeys) > 0 {
+		c.InvalidateSecretCache()
+	}
+
+	c.rebuildDecisionRouterLocked()
+	if c.activeEngine != nil {
+		c.activeEngine.SetResponseStyle(config.ResponseStyleFor(clean.Audio.EffectiveTurnStyle(), clean.Decision.EffectiveVerifyMode()))
+	}
+
+	var reauthTriggered bool
+	var diffs []string
+	var oldEngine *tutor.TutorEngine
+	var staleSandboxEngine *tutor.TutorEngine
+	var stopGen uint64
+	if c.activePolicy != nil && c.activeSandboxID == "" {
+		pinned := ""
+		if len(clean.Share.AuthorizedDisplayIDs) == 1 {
+			pinned = clean.Share.AuthorizedDisplayIDs[0]
+		} else if len(c.activePolicy.AuthorizedDisplayIDs()) > 0 {
+			pinned = c.activePolicy.AuthorizedDisplayIDs()[0]
+		}
+		candPol, polErr := config.BuildSessionPolicy(config.SessionPolicyInput{
+			Config:          clean,
+			SessionID:       c.activePolicy.SessionID(),
+			Epoch:           c.activePolicy.Epoch(),
+			PinnedDisplayID: pinned,
+			MicAllowed:      c.activePolicy.MicAllowed(),
+		})
+		if polErr != nil {
+			reauthTriggered = true
+			diffs = []string{"policy_invalidated"}
+		} else {
+			reauthTriggered, diffs = c.activePolicy.RequiresReauthorization(candPol)
+		}
+		if !reauthTriggered {
+			for sk := range clearedHosts {
+				if sk != "" && (sk == c.activeResolvedSecretSlot || policyDependsOnSecretKey(*c.activePolicy, sk) ||
+					(sk == config.SecretKeyCustomAPIKey &&
+						c.activePolicy.Provider() != config.ProviderCustom &&
+						c.activePolicy.Provider() != config.ProviderMock &&
+						config.VendorFallbackSecretKeyForURL(c.cfg.Provider.CustomBaseURL) == c.activePolicy.SecretKey())) {
+					reauthTriggered = true
+					diffs = append(diffs, "secret_cleared:"+string(sk))
+					break
+				}
+			}
+		}
+		if !reauthTriggered {
+			for _, saved := range savedKeys {
+				sk := saved.Key
+				if sk != "" && (sk == c.activeResolvedSecretSlot || policyDependsOnSecretKey(*c.activePolicy, sk) ||
+					(sk == config.SecretKeyCustomAPIKey &&
+						c.activePolicy.Provider() != config.ProviderCustom &&
+						c.activePolicy.Provider() != config.ProviderMock &&
+						config.VendorFallbackSecretKeyForURL(c.cfg.Provider.CustomBaseURL) == c.activePolicy.SecretKey())) {
+					reauthTriggered = true
+					diffs = append(diffs, "secret_updated:"+string(sk))
+					break
+				}
+			}
+		}
+		if reauthTriggered {
+			oldEngine = c.activeEngine
+			c.activeEngine = nil
+			c.activePolicy = nil
+			c.activeResolvedSecretSlot = ""
+			stopGen = c.sharingStateGen.Add(1)
+		}
+	} else if c.activePolicy != nil && c.activeSandboxID != "" && clean.Provider.Active != config.ProviderMock {
+		staleSandboxEngine = c.activeEngine
+		c.activeEngine = nil
+		c.activePolicy = nil
+		c.activeResolvedSecretSlot = ""
+		c.activeSandboxID = ""
+		stopGen = c.sharingStateGen.Add(1)
+	}
+	gate := c.echoGate
+	unlockOpMu()
+
+	res.ReauthTriggered = reauthTriggered
+	res.Diffs = diffs
+
+	c.applyRuntimePreferences(clean)
+	c.syncMicSystemAudioPreference(clean)
+	if shareSelectionInvalidatesPortalToken(oldShare, clean.Share) {
+		c.clearPortalRestoreTokenIfLinux()
+	}
+	if oldRoute != clean.Audio.OutputRoute && gate != nil {
+		gate.SetRoute(toMediaRoute(clean.Audio.OutputRoute), c.epochs.Current())
+	}
+	if staleSandboxEngine != nil {
+		c.applySharingOverlayIfLatest(stopGen, false, nil)
+		rep := staleSandboxEngine.StopSession(control.StopSourceSettingsChange, "sandbox retired after config update")
+		c.overlays.ClearAll(rep.NewEpoch)
+		c.overlays.NotifySessionStopped()
+		c.closeEngineAsync(staleSandboxEngine)
+		c.notifyPhase(control.SessionPhaseStopped, rep.NewEpoch)
+	}
+	if reauthTriggered {
+		c.applySharingOverlayIfLatest(stopGen, false, nil)
+		c.teardownEngineForReauth(oldEngine, "sensitive settings changed: "+strings.Join(diffs, ","))
+		if clean.Share.DefaultShareMode == domain.ShareDisabled {
+			c.emitIssue(control.NewIssue(control.IssueNoAuthorizedDisplay))
+		} else {
+			c.emitIssue(control.NewIssue(control.IssueReauthorizationRequired))
+		}
+	}
+	if keyErr != nil {
+		c.emitIssue(control.ClassifyError(keyErr))
+		res.Err = keyErr
+	}
+	return res
 }
 
 // SaveConfig validates and atomically persists newCfg inside the serialized lifecycle gate (Pi P1-2, P1-3):

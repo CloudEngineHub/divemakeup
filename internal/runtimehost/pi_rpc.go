@@ -4,7 +4,6 @@ package runtimehost
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -72,7 +71,7 @@ func (b *PiRPCBridge) Probe(ctx context.Context) ipc.CLIBridgeAgentStatus {
 	caps, err := b.probeCLI(ctx)
 	if err != nil {
 		st.Installed = !errors.Is(err, ErrCLIBinaryNotFound)
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	st.Installed = true
@@ -158,8 +157,8 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 	if err != nil {
 		return "", err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, max: 16 * 1024}
+	stderr := &lockedStderrBuffer{max: 16 * 1024}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -193,6 +192,9 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 		line, err := readBoundedLine(reader, maxCLIOutputBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if errText := stderr.String(); strings.TrimSpace(errText) != "" {
+					return "", formatCLIBridgeErrorWithStderr("pi", ErrCLITruncatedTurn.Error(), errText, ErrCLITruncatedTurn)
+				}
 				return "", ErrCLITruncatedTurn
 			}
 			return "", err
@@ -267,9 +269,9 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 			if evt.ID == "1" {
 				if evt.Success != nil && !*evt.Success {
 					if strings.TrimSpace(evt.Error) != "" {
-						return "", fmt.Errorf("cli-bridge pi error: %s", strings.TrimSpace(evt.Error))
+						return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi error: %s", strings.TrimSpace(evt.Error)), stderr.String(), nil)
 					}
-					return "", errors.New("cli-bridge pi returned error response")
+					return "", formatCLIBridgeErrorWithStderr("pi", "cli-bridge pi returned error response", stderr.String(), nil)
 				}
 				if evt.Success != nil && *evt.Success {
 					if t := strings.TrimSpace(evt.Data.Text); t != "" {
@@ -283,12 +285,12 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 		case "agent_end", "turn_end":
 			if evt.Success != nil && !*evt.Success {
 				if strings.TrimSpace(evt.Error) != "" {
-					return "", fmt.Errorf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error))
+					return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), stderr.String(), nil)
 				}
-				return "", fmt.Errorf("cli-bridge pi %s reported failure", evt.Type)
+				return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s reported failure", evt.Type), stderr.String(), nil)
 			}
 			if strings.TrimSpace(evt.Error) != "" {
-				return "", fmt.Errorf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error))
+				return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), stderr.String(), nil)
 			}
 			switch strings.ToLower(strings.TrimSpace(evt.Status)) {
 			case "", "ok", "completed", "complete", "done", "end_turn", "stop":

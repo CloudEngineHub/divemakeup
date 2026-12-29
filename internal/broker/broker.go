@@ -241,23 +241,24 @@ type approvalTarget struct {
 }
 
 type pendingChallenge struct {
-	challengeID    string
-	challengeNonce string
-	sessionID      string
-	epoch          uint64
-	leaseGen       uint64
-	principalID    string
-	principalRole  domain.PrincipalRole
-	actionID       string
-	actionDigest   string
-	policyRevision uint64
-	effectiveRisk  domain.ActionRisk
-	needsHand      bool
-	irreversible   bool
-	target         approvalTarget
-	expiresAt      time.Time // monotonic clock preserved
-	proposal       domain.ActionProposal
-	consumed       bool
+	challengeID      string
+	challengeNonce   string
+	sessionID        string
+	epoch            uint64
+	leaseGen         uint64
+	principalID      string
+	principalInstGen uint64
+	principalRole    domain.PrincipalRole
+	actionID         string
+	actionDigest     string
+	policyRevision   uint64
+	effectiveRisk    domain.ActionRisk
+	needsHand        bool
+	irreversible     bool
+	target           approvalTarget
+	expiresAt        time.Time // monotonic clock preserved
+	proposal         domain.ActionProposal
+	consumed         bool
 }
 
 // SafetyBroker is the single trusted login-session arbiter that owns:
@@ -296,18 +297,28 @@ type SafetyBroker struct {
 	physicalCoords         bool
 	lockdownModeEnabled    bool
 
-	policyRevision   atomic.Uint64
-	monitorHealthy   atomic.Bool
-	conservativeMode atomic.Bool
-	readOnlyLocked   atomic.Bool
-	stopping         atomic.Bool
-	draining         atomic.Bool
-	ledgerDegraded   atomic.Bool
-	dispatchSeq      atomic.Uint64
-	yieldEpoch       atomic.Uint64
-	yieldDispatchSeq atomic.Uint64
+	policyRevision     atomic.Uint64
+	monitorHealthy     atomic.Bool
+	conservativeMode   atomic.Bool
+	readOnlyLocked     atomic.Bool
+	stopping           atomic.Bool
+	draining           atomic.Bool
+	ledgerDegraded     atomic.Bool
+	ledgerDegradedGen  atomic.Uint64
+	ledgerRetryRunning atomic.Bool
+	dispatchSeq        atomic.Uint64
+	yieldEpoch         atomic.Uint64
+	yieldDispatchSeq   atomic.Uint64
 
-	// Lock ordering: dispatchMu -> mu (never acquire dispatchMu while holding mu).
+	lifecycleCtx       context.Context
+	lifecycleCancel    context.CancelFunc
+	ledgerRetryMu      sync.Mutex
+	ledgerRetryKeys    map[string]uint64
+	ledgerRetryButtons map[string]uint64
+	ledgerRetryBackoff []time.Duration
+
+	// Lock ordering: dispatchMu -> cancelMu (leaf) / mu (leaf) / ledgerRetryMu (leaf).
+	// Never acquire dispatchMu while holding mu, cancelMu, or ledgerRetryMu.
 	dispatchMu sync.Mutex
 
 	cancelMu         sync.Mutex
@@ -321,6 +332,7 @@ type SafetyBroker struct {
 	writeOwnerRole            domain.PrincipalRole
 	writeOwnerInstGen         uint64
 	writeOwnerDisconnecting   bool
+	writeOwnerAutoScoped      bool
 	leaseGen                  uint64
 	challengeSeq              uint64
 	challenges                map[string]*pendingChallenge
@@ -435,8 +447,12 @@ func NewSafetyBroker(cfg Config) (*SafetyBroker, error) {
 		focusWait = MaxPostApprovalFocusWait
 	}
 
+	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+
 	b := &SafetyBroker{
 		sessionID:              cfg.SessionID,
+		lifecycleCtx:           lifecycleCtx,
+		lifecycleCancel:        lifecycleCancel,
 		epochs:                 cfg.Epochs,
 		ledger:                 cfg.Ledger,
 		quiet:                  cfg.Quiet,
@@ -490,16 +506,25 @@ func (b *SafetyBroker) IsDraining() bool {
 	return b.draining.Load()
 }
 
+// StopLedgerRetry cancels any background degraded-ledger retry goroutines tied to this broker.
+func (b *SafetyBroker) StopLedgerRetry() {
+	if b != nil && b.lifecycleCancel != nil {
+		b.lifecycleCancel()
+	}
+}
+
 // BeginDrainAndShutdown permanently latches draining=true so NO new write leases, proposals,
 // approvals, or peer provisioning can ever succeed, clears active leases/challenges/window lock,
 // revokes epoch, cancels in-flight dispatch, and releases app-owned InputLedger state (Codex P1).
 func (b *SafetyBroker) BeginDrainAndShutdown(reason domain.RevocationReason, detail string) StopTiming {
 	b.draining.Store(true)
+	b.StopLedgerRetry()
 	b.mu.Lock()
 	b.writeOwnerID = ""
 	b.writeOwnerRole = ""
 	b.writeOwnerInstGen = 0
 	b.writeOwnerDisconnecting = false
+	b.writeOwnerAutoScoped = false
 	b.windowLock = LockedWindowScope{}
 	b.sessionAllowedApps = nil
 	b.leaseGen++
@@ -744,14 +769,36 @@ func (b *SafetyBroker) BumpPolicyRevision() uint64 {
 		verifyCancel()
 	}
 	b.mu.Lock()
+	var touchedAuto bool
+	autoOwnerID := b.writeOwnerID
+	autoInstGen := b.writeOwnerInstGen
+	autoLeaseGen := b.leaseGen
+	clearedChallenges := false
 	for id, ch := range b.challenges {
 		if ch.policyRevision != rev {
+			if b.writeOwnerAutoScoped && !b.writeOwnerDisconnecting &&
+				ch.principalID == autoOwnerID && ch.principalInstGen == autoInstGen && ch.leaseGen == autoLeaseGen {
+				touchedAuto = true
+			}
 			b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, "policy revision changed")
 			b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 			delete(b.challenges, id)
+			clearedChallenges = true
 		}
 	}
+	var cand autoLeaseReleaseCandidate
+	if touchedAuto {
+		cand = b.autoLeaseReleaseCandidateLocked(autoOwnerID, autoInstGen, autoLeaseGen)
+	}
+	emptyNow := clearedChallenges && len(b.challenges) == 0
+	emptySeq := b.challengeSeq
 	b.mu.Unlock()
+	if emptyNow {
+		b.notifyChallengesEmptyIfStillEmpty(emptySeq)
+	}
+	if cand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+	}
 	return rev
 }
 
@@ -956,7 +1003,7 @@ func (b *SafetyBroker) UndoLastAction(ctx context.Context) ipc.UndoActionRespons
 	if b == nil || b.journal == nil || b.executor == nil || b.verifier == nil {
 		return ipc.UndoActionResponse{Status: "failed", Detail: "broker undo dependencies unavailable"}
 	}
-	if b.draining.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() {
+	if b.draining.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() || b.ledgerDegraded.Load() {
 		return ipc.UndoActionResponse{Status: "failed", Detail: "broker is not accepting undo actions"}
 	}
 	if err := ctx.Err(); err != nil {
@@ -974,7 +1021,7 @@ func (b *SafetyBroker) UndoLastAction(ctx context.Context) ipc.UndoActionRespons
 			time.Sleep(2 * time.Millisecond)
 		}
 	}
-	if b.draining.Load() || b.stopping.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() {
+	if b.draining.Load() || b.stopping.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() || b.ledgerDegraded.Load() {
 		return ipc.UndoActionResponse{Status: "failed", Detail: "broker is not accepting undo actions"}
 	}
 	if !b.dispatchMu.TryLock() {
@@ -982,7 +1029,7 @@ func (b *SafetyBroker) UndoLastAction(ctx context.Context) ipc.UndoActionRespons
 	}
 	defer b.dispatchMu.Unlock()
 
-	if b.draining.Load() || b.stopping.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() {
+	if b.draining.Load() || b.stopping.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() || b.ledgerDegraded.Load() {
 		return ipc.UndoActionResponse{Status: "failed", Detail: "broker is not accepting undo actions"}
 	}
 
@@ -1095,9 +1142,12 @@ func (b *SafetyBroker) UndoLastAction(ctx context.Context) ipc.UndoActionRespons
 
 	execCtx, cancel := context.WithCancel(ctx)
 	b.cancelMu.Lock()
-	if b.draining.Load() || b.stopping.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(entry.Epoch) {
+	if b.draining.Load() || b.stopping.Load() || b.readOnlyLocked.Load() || !b.monitorHealthy.Load() || b.ledgerDegraded.Load() || !b.epochs.IsValid(entry.Epoch) {
 		b.cancelMu.Unlock()
 		cancel()
+		if b.ledgerDegraded.Load() {
+			return ipc.UndoActionResponse{Status: "failed", Detail: ErrLedgerDegraded.Error()}
+		}
 		if b.readOnlyLocked.Load() {
 			return ipc.UndoActionResponse{Status: "failed", Detail: "broker is locked in read-only mode"}
 		}
@@ -1160,54 +1210,230 @@ func (b *SafetyBroker) InvalidateJournalAction(actionID string) {
 	b.journal.InvalidateAction(actionID)
 }
 
+// LeaseAcquireResult reports metadata for a granted write lease.
+type LeaseAcquireResult struct {
+	Preexisting bool
+	LeaseGen    uint64
+}
+
+type autoLeaseReleaseCandidate struct {
+	needed      bool
+	principalID string
+	instGen     uint64
+	leaseGen    uint64
+}
+
+// CurrentLeaseGen returns the broker's current monotonic write lease generation.
+func (b *SafetyBroker) CurrentLeaseGen() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.leaseGen
+}
+
+// SnapshotWriteOwner prunes any expired challenges (releasing an idle auto-scoped lease
+// outside b.mu if needed) and returns the current write lease owner ID.
+func (b *SafetyBroker) SnapshotWriteOwner() string {
+	b.mu.Lock()
+	cand := b.pruneExpiredChallengesLocked(b.nowFn())
+	owner := b.writeOwnerID
+	b.mu.Unlock()
+	if cand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		b.mu.Lock()
+		owner = b.writeOwnerID
+		b.mu.Unlock()
+	}
+	return owner
+}
+
 // AcquireWriteLease grants exclusive write control to one authenticated principal in this login session.
 func (b *SafetyBroker) AcquireWriteLease(principalID string, role domain.PrincipalRole) error {
-	return b.acquireWriteLeaseInternal(principalID, role, 0)
+	_, err := b.acquireWriteLeaseInternal(principalID, role, 0, false)
+	return err
 }
 
 // AcquireWriteLeaseForPrincipal binds the write lease to an IPC-verified principal instance generation,
 // preventing reconnected processes with the same name from silently inheriting a stale lease.
 func (b *SafetyBroker) AcquireWriteLeaseForPrincipal(caller ipc.VerifiedPrincipal) error {
-	if caller.InstanceGen == 0 {
-		return errors.New("broker: verified principal must have non-zero InstanceGen")
-	}
-	return b.acquireWriteLeaseInternal(caller.PrincipalID, caller.Role, caller.InstanceGen)
+	_, err := b.AcquireWriteLeaseForPrincipalAutoScoped(caller, false)
+	return err
 }
 
-func (b *SafetyBroker) acquireWriteLeaseInternal(principalID string, role domain.PrincipalRole, instGen uint64) error {
+// AcquireWriteLeaseForPrincipalAutoScoped acquires or reuses the IPC-verified principal's write lease.
+// When autoScoped is true, an existing explicit lease is never downgraded; when autoScoped is false,
+// an existing auto-scoped lease owned by the same principal instance is promoted to explicit.
+func (b *SafetyBroker) AcquireWriteLeaseForPrincipalAutoScoped(caller ipc.VerifiedPrincipal, autoScoped bool) (LeaseAcquireResult, error) {
+	if caller.InstanceGen == 0 {
+		return LeaseAcquireResult{}, errors.New("broker: verified principal must have non-zero InstanceGen")
+	}
+	return b.acquireWriteLeaseInternal(caller.PrincipalID, caller.Role, caller.InstanceGen, autoScoped)
+}
+
+func (b *SafetyBroker) acquireWriteLeaseInternal(principalID string, role domain.PrincipalRole, instGen uint64, autoScoped bool) (LeaseAcquireResult, error) {
 	if b.draining.Load() {
-		return ErrBrokerDraining
+		return LeaseAcquireResult{}, ErrBrokerDraining
 	}
 	if b.readOnlyLocked.Load() {
-		return ErrNoWriteLease
+		return LeaseAcquireResult{}, ErrNoWriteLease
 	}
 	if strings.TrimSpace(principalID) == "" {
-		return errors.New("broker: non-empty principalID is required for write lease")
+		return LeaseAcquireResult{}, errors.New("broker: non-empty principalID is required for write lease")
 	}
 	if !validWriterRole(role) {
-		return fmt.Errorf("broker: role %q is not permitted to acquire a write lease", role)
+		return LeaseAcquireResult{}, fmt.Errorf("broker: role %q is not permitted to acquire a write lease", role)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		b.mu.Lock()
+		cand := b.pruneExpiredChallengesLocked(b.nowFn())
+		if cand.needed {
+			b.mu.Unlock()
+			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+			continue
+		}
+		// Re-check draining/read-only inside b.mu to eliminate check-then-act race (Codex P1-11).
+		if b.draining.Load() {
+			b.mu.Unlock()
+			return LeaseAcquireResult{}, ErrBrokerDraining
+		}
+		if b.readOnlyLocked.Load() {
+			b.mu.Unlock()
+			return LeaseAcquireResult{}, ErrNoWriteLease
+		}
+		if b.writeOwnerID != "" {
+			if b.writeOwnerDisconnecting || b.writeOwnerID != principalID || b.writeOwnerRole != role || b.writeOwnerInstGen != instGen {
+				ownerID := b.writeOwnerID
+				ownerRole := b.writeOwnerRole
+				b.mu.Unlock()
+				return LeaseAcquireResult{}, fmt.Errorf("%w: held by %s (%s)", ErrWriteLeaseConflict, ownerID, ownerRole)
+			}
+			// Never downgrade an explicit lease to auto-scoped; promote auto-scoped to explicit when requested.
+			if !autoScoped && b.writeOwnerAutoScoped {
+				b.writeOwnerAutoScoped = false
+			}
+			res := LeaseAcquireResult{Preexisting: true, LeaseGen: b.leaseGen}
+			b.mu.Unlock()
+			return res, nil
+		}
+		b.leaseGen++
+		b.writeOwnerID = principalID
+		b.writeOwnerRole = role
+		b.writeOwnerInstGen = instGen
+		b.writeOwnerDisconnecting = false
+		b.writeOwnerAutoScoped = autoScoped
+		res := LeaseAcquireResult{Preexisting: false, LeaseGen: b.leaseGen}
+		b.mu.Unlock()
+		return res, nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	// Re-check draining/read-only inside b.mu to eliminate check-then-act race (Codex P1-11).
 	if b.draining.Load() {
-		return ErrBrokerDraining
+		return LeaseAcquireResult{}, ErrBrokerDraining
 	}
 	if b.readOnlyLocked.Load() {
-		return ErrNoWriteLease
+		return LeaseAcquireResult{}, ErrNoWriteLease
 	}
 	if b.writeOwnerID != "" {
 		if b.writeOwnerDisconnecting || b.writeOwnerID != principalID || b.writeOwnerRole != role || b.writeOwnerInstGen != instGen {
-			return fmt.Errorf("%w: held by %s (%s)", ErrWriteLeaseConflict, b.writeOwnerID, b.writeOwnerRole)
+			return LeaseAcquireResult{}, fmt.Errorf("%w: held by %s (%s)", ErrWriteLeaseConflict, b.writeOwnerID, b.writeOwnerRole)
 		}
-		return nil
+		if !autoScoped && b.writeOwnerAutoScoped {
+			b.writeOwnerAutoScoped = false
+		}
+		return LeaseAcquireResult{Preexisting: true, LeaseGen: b.leaseGen}, nil
 	}
 	b.leaseGen++
 	b.writeOwnerID = principalID
 	b.writeOwnerRole = role
 	b.writeOwnerInstGen = instGen
 	b.writeOwnerDisconnecting = false
-	return nil
+	b.writeOwnerAutoScoped = autoScoped
+	return LeaseAcquireResult{Preexisting: false, LeaseGen: b.leaseGen}, nil
+}
+
+// ReleaseAutoScopedLeaseIfIdle releases an auto-scoped write lease strictly when no pending
+// challenge, pending/dispatching action, or in-flight dispatch remains bound to leaseGen.
+// It never calls HandleTakeover and never bumps the execution epoch.
+// Lock ordering: dispatchMu -> cancelMu (leaf) / mu (leaf). Never call while holding mu or dispatchMu.
+func (b *SafetyBroker) ReleaseAutoScopedLeaseIfIdle(principalID string, instGen, leaseGen uint64) bool {
+	if b == nil || principalID == "" || leaseGen == 0 {
+		return false
+	}
+	b.dispatchMu.Lock()
+	defer b.dispatchMu.Unlock()
+
+	b.cancelMu.Lock()
+	hasInflight := b.inflightLeaseGen == leaseGen && b.inflightCancel != nil
+	b.cancelMu.Unlock()
+	if hasInflight {
+		return false
+	}
+
+	b.mu.Lock()
+	if !b.writeOwnerAutoScoped || b.writeOwnerDisconnecting ||
+		b.writeOwnerID != principalID || b.writeOwnerInstGen != instGen || b.leaseGen != leaseGen ||
+		b.hasPendingChallengeOrActionForLeaseGenLocked(leaseGen) {
+		b.mu.Unlock()
+		return false
+	}
+	b.mu.Unlock()
+
+	// Release any app-owned held inputs under dispatchMu before exposing the free lease,
+	// without bumping epoch or calling HandleTakeover.
+	if b.ledger != nil && b.ledger.HasOwned() {
+		if relErr := b.ledger.ReleaseOwned(b.epochs.Current(), b.executor.ReleaseKey, b.executor.ReleaseButton); relErr != nil {
+			b.markLedgerDegraded()
+		} else {
+			b.clearLedgerDegradedIfClean()
+		}
+	}
+
+	b.mu.Lock()
+	if !b.writeOwnerAutoScoped || b.writeOwnerDisconnecting ||
+		b.writeOwnerID != principalID || b.writeOwnerInstGen != instGen || b.leaseGen != leaseGen ||
+		b.hasPendingChallengeOrActionForLeaseGenLocked(leaseGen) {
+		b.mu.Unlock()
+		return false
+	}
+	b.writeOwnerID = ""
+	b.writeOwnerRole = ""
+	b.writeOwnerInstGen = 0
+	b.writeOwnerDisconnecting = false
+	b.writeOwnerAutoScoped = false
+	b.leaseGen++
+	b.mu.Unlock()
+	return true
+}
+
+func (b *SafetyBroker) hasPendingChallengeOrActionForLeaseGenLocked(leaseGen uint64) bool {
+	for _, ch := range b.challenges {
+		if ch.leaseGen == leaseGen && !ch.consumed {
+			return true
+		}
+	}
+	for _, rec := range b.actions {
+		if rec.leaseGen == leaseGen && (rec.state == actionPending || rec.state == actionDispatching) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *SafetyBroker) autoLeaseReleaseCandidateLocked(principalID string, instGen, leaseGen uint64) autoLeaseReleaseCandidate {
+	if !b.writeOwnerAutoScoped || b.writeOwnerDisconnecting || b.writeOwnerID == "" {
+		return autoLeaseReleaseCandidate{}
+	}
+	if b.writeOwnerID != principalID || b.writeOwnerInstGen != instGen || b.leaseGen != leaseGen {
+		return autoLeaseReleaseCandidate{}
+	}
+	if b.hasPendingChallengeOrActionForLeaseGenLocked(leaseGen) {
+		return autoLeaseReleaseCandidate{}
+	}
+	return autoLeaseReleaseCandidate{
+		needed:      true,
+		principalID: principalID,
+		instGen:     instGen,
+		leaseGen:    leaseGen,
+	}
 }
 
 // OnPrincipalDisconnect immediately revokes the principal's write lease, increments Epoch,
@@ -1239,12 +1465,16 @@ func (b *SafetyBroker) onPrincipalDisconnectInternal(principalID string, instGen
 	}
 	clearedChallenges := false
 	for id, ch := range b.challenges {
-		if ch.principalID == principalID {
+		if ch.principalID == principalID && (!matchInst || ch.principalInstGen == 0 || ch.principalInstGen == instGen) {
 			b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, "principal disconnected")
 			b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 			delete(b.challenges, id)
 			clearedChallenges = true
 		}
+	}
+	var autoRelCand autoLeaseReleaseCandidate
+	if !wasOwner && clearedChallenges {
+		autoRelCand = b.autoLeaseReleaseCandidateLocked(b.writeOwnerID, b.writeOwnerInstGen, b.leaseGen)
 	}
 	emptyNow := clearedChallenges && len(b.challenges) == 0
 	emptySeq := b.challengeSeq
@@ -1252,6 +1482,9 @@ func (b *SafetyBroker) onPrincipalDisconnectInternal(principalID string, instGen
 
 	if emptyNow {
 		b.notifyChallengesEmptyIfStillEmpty(emptySeq)
+	}
+	if autoRelCand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(autoRelCand.principalID, autoRelCand.instGen, autoRelCand.leaseGen)
 	}
 	if wasOwner {
 		// Release any held keys/buttons owned by the disconnected writer BEFORE exposing the free lease.
@@ -1262,6 +1495,7 @@ func (b *SafetyBroker) onPrincipalDisconnectInternal(principalID string, instGen
 			b.writeOwnerRole = ""
 			b.writeOwnerInstGen = 0
 			b.writeOwnerDisconnecting = false
+			b.writeOwnerAutoScoped = false
 		}
 		b.mu.Unlock()
 	}
@@ -1295,8 +1529,13 @@ func (b *SafetyBroker) QueryActionResult(caller ipc.VerifiedPrincipal, actionID 
 	}
 
 	b.mu.Lock()
+	cand := b.pruneExpiredChallengesLocked(b.nowFn())
+	if cand.needed {
+		b.mu.Unlock()
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		b.mu.Lock()
+	}
 	defer b.mu.Unlock()
-	b.pruneExpiredChallengesLocked(b.nowFn())
 
 	rec, exists := b.actions[actionID]
 	if !exists {
@@ -1368,14 +1607,22 @@ func (b *SafetyBroker) CancelPrincipalAction(caller ipc.VerifiedPrincipal, actio
 		return confirmed, b.epochs.Current(), nil
 	case actionPending:
 		// Cancel ONLY this pending action and its associated challenge without touching unrelated actions or epoch!
+		clearedChallenge := false
 		if rec.challengeID != "" {
 			if ch, ok := b.challenges[rec.challengeID]; ok && ch.actionID == actionID && ch.leaseGen == leaseGen {
 				b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 				delete(b.challenges, rec.challengeID)
+				clearedChallenge = true
 			}
 		}
 		b.finishPendingActionWithReasonLocked(actionID, domain.OutcomeRejected, "cancelled by principal")
+		cand := b.autoLeaseReleaseCandidateLocked(caller.PrincipalID, caller.InstanceGen, leaseGen)
+		emptyNow := clearedChallenge && len(b.challenges) == 0
+		emptySeq := b.challengeSeq
 		b.mu.Unlock()
+		if emptyNow {
+			b.notifyChallengesEmptyIfStillEmpty(emptySeq)
+		}
 		// If dispatch() is already running pre-dispatch target verification for this exact pending action,
 		// cancel its verifyCtx immediately so it aborts in <1ms without holding dispatchMu.
 		b.cancelMu.Lock()
@@ -1386,6 +1633,9 @@ func (b *SafetyBroker) CancelPrincipalAction(caller ipc.VerifiedPrincipal, actio
 		b.cancelMu.Unlock()
 		if verifyCancel != nil {
 			verifyCancel()
+		}
+		if cand.needed {
+			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 		}
 		return true, b.epochs.Current(), nil
 	}
@@ -1418,9 +1668,9 @@ func (b *SafetyBroker) CancelPrincipalAction(caller ipc.VerifiedPrincipal, actio
 	b.dispatchMu.Lock()
 	cleanupErr := b.ledger.ReleaseOwned(ev.NewEpoch, b.executor.ReleaseKey, b.executor.ReleaseButton)
 	if cleanupErr != nil {
-		b.ledgerDegraded.Store(true)
+		b.markLedgerDegraded()
 	} else {
-		b.ledgerDegraded.Store(false)
+		b.clearLedgerDegradedIfClean()
 	}
 	b.dispatchMu.Unlock()
 
@@ -1440,9 +1690,16 @@ func (b *SafetyBroker) CancelPrincipalAction(caller ipc.VerifiedPrincipal, actio
 // visual feedback snapshot (or nil before any visual lifecycle event occurs).
 func (b *SafetyBroker) LastActionVisual() *ipc.ActionVisualFeedback {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.pruneExpiredChallengesLocked(b.nowFn())
-	return cloneActionVisual(b.lastActionVisual)
+	cand := b.pruneExpiredChallengesLocked(b.nowFn())
+	snap := cloneActionVisual(b.lastActionVisual)
+	b.mu.Unlock()
+	if cand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		b.mu.Lock()
+		snap = cloneActionVisual(b.lastActionVisual)
+		b.mu.Unlock()
+	}
+	return snap
 }
 
 func isAllowedPreHoverKind(kind string) (string, bool) {
@@ -1820,9 +2077,9 @@ func (b *SafetyBroker) ReleaseYieldedInputs() {
 	}
 	cleanupErr := b.ledger.ReleaseOwned(b.epochs.Current(), b.executor.ReleaseKey, b.executor.ReleaseButton)
 	if cleanupErr != nil {
-		b.ledgerDegraded.Store(true)
+		b.markLedgerDegraded()
 	} else {
-		b.ledgerDegraded.Store(false)
+		b.clearLedgerDegradedIfClean()
 	}
 	b.dispatchMu.Unlock()
 }
@@ -1874,6 +2131,10 @@ func (b *SafetyBroker) HandleTakeover(reason domain.RevocationReason, detail str
 		b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, "broker takeover revoked")
 		delete(b.challenges, id)
 	}
+	var autoRelCand autoLeaseReleaseCandidate
+	if clearedChallenges {
+		autoRelCand = b.autoLeaseReleaseCandidateLocked(b.writeOwnerID, b.writeOwnerInstGen, b.leaseGen)
+	}
 	b.mu.Unlock()
 	if b.journal != nil {
 		if reason == domain.RevokeMCPControlChange && !canceledInflight && !clearedChallenges {
@@ -1891,13 +2152,17 @@ func (b *SafetyBroker) HandleTakeover(reason domain.RevocationReason, detail str
 	t2 := b.nowFn()
 	cleanupErr := b.ledger.ReleaseOwned(ev.NewEpoch, b.executor.ReleaseKey, b.executor.ReleaseButton)
 	if cleanupErr != nil {
-		b.ledgerDegraded.Store(true)
+		b.markLedgerDegraded()
 	} else {
-		b.ledgerDegraded.Store(false)
+		b.clearLedgerDegradedIfClean()
 	}
 	t3 := b.nowFn()
 	b.stopping.Store(false)
 	b.dispatchMu.Unlock()
+
+	if autoRelCand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(autoRelCand.principalID, autoRelCand.instGen, autoRelCand.leaseGen)
+	}
 
 	d1 := t1.Sub(t0)
 	d2 := t2.Sub(t0)
@@ -2046,7 +2311,11 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 
 	// Atomically verify lease ownership, policy revision, and reserve ActionID under state lock.
 	b.mu.Lock()
-	b.pruneExpiredChallengesLocked(b.nowFn())
+	if cand := b.pruneExpiredChallengesLocked(b.nowFn()); cand.needed {
+		b.mu.Unlock()
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		b.mu.Lock()
+	}
 
 	if b.writeOwnerID == "" ||
 		b.writeOwnerDisconnecting ||
@@ -2474,9 +2743,13 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 				b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, ErrInvalidApproval.Error())
 				b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 			}
+			cand := b.autoLeaseReleaseCandidateLocked(ch.principalID, ch.principalInstGen, ch.leaseGen)
 			b.mu.Unlock()
 			if emptyNow {
 				b.notifyChallengesEmptyIfStillEmpty(emptySeq)
+			}
+			if cand.needed {
+				b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 			}
 			return b.rejected(ch.proposal, ErrInvalidApproval.Error()), ErrInvalidApproval
 		}
@@ -2491,9 +2764,13 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 
 	rec, hasRec := b.actions[ch.actionID]
 	if !hasRec || rec.state != actionPending || rec.challengeID != ch.challengeID {
+		cand := b.autoLeaseReleaseCandidateLocked(ch.principalID, ch.principalInstGen, ch.leaseGen)
 		b.mu.Unlock()
 		if emptyNow {
 			b.notifyChallengesEmptyIfStillEmpty(emptySeq)
+		}
+		if cand.needed {
+			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 		}
 		return b.rejected(ch.proposal, ErrInvalidApproval.Error()), ErrInvalidApproval
 	}
@@ -2506,7 +2783,11 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 		b.mu.Lock()
 		b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, reason)
 		b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
+		cand := b.autoLeaseReleaseCandidateLocked(ch.principalID, ch.principalInstGen, ch.leaseGen)
 		b.mu.Unlock()
+		if cand.needed {
+			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		}
 		return b.rejected(ch.proposal, reason), retErr
 	}
 
@@ -2549,6 +2830,7 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 		b.writeOwnerRole = ""
 		b.writeOwnerInstGen = 0
 		b.writeOwnerDisconnecting = false
+		b.writeOwnerAutoScoped = false
 		b.leaseGen++
 		b.mu.Unlock()
 		if modeErr != nil {
@@ -2633,12 +2915,16 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 			b.mu.Unlock()
 		}
 	}
+	b.ReleaseAutoScopedLeaseIfIdle(ch.principalID, ch.principalInstGen, ch.leaseGen)
 	return res, err
 }
 
 func (b *SafetyBroker) checkGlobalGates(proposal domain.ActionProposal) error {
 	if b.draining.Load() {
 		return ErrBrokerDraining
+	}
+	if b.ledgerDegraded.Load() && proposal.Action.Kind != domain.ActionRelease {
+		return ErrLedgerDegraded
 	}
 	if b.readOnlyLocked.Load() {
 		return ErrNoWriteLease
@@ -2966,24 +3252,30 @@ func (b *SafetyBroker) HasPendingChallenge(challengeID string, epoch uint64) boo
 	}
 	now := b.nowFn()
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	cand := b.pruneExpiredChallengesLocked(now)
 	ch, ok := b.challenges[challengeID]
-	if !ok || ch.consumed || ch.epoch != epoch || now.After(ch.expiresAt) {
-		return false
+	valid := ok && !ch.consumed && ch.epoch == epoch && !now.After(ch.expiresAt)
+	b.mu.Unlock()
+	if cand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 	}
-	return true
+	return valid
 }
 
 // PendingChallengeCount returns the number of unconsumed, non-expired, valid-epoch pending challenges.
 func (b *SafetyBroker) PendingChallengeCount() int {
 	now := b.nowFn()
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	cand := b.pruneExpiredChallengesLocked(now)
 	count := 0
 	for _, ch := range b.challenges {
 		if !ch.consumed && b.epochs.IsValid(ch.epoch) && !now.After(ch.expiresAt) {
 			count++
 		}
+	}
+	b.mu.Unlock()
+	if cand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 	}
 	return count
 }
@@ -3007,10 +3299,22 @@ func (b *SafetyBroker) FailPendingChallenges(reason string) int {
 	b.mu.Lock()
 	count := len(b.challenges)
 	emptySeq := b.challengeSeq
+	autoOwnerID := b.writeOwnerID
+	autoInstGen := b.writeOwnerInstGen
+	autoLeaseGen := b.leaseGen
+	touchedAuto := false
 	for id, ch := range b.challenges {
+		if b.writeOwnerAutoScoped && !b.writeOwnerDisconnecting &&
+			ch.principalID == autoOwnerID && ch.principalInstGen == autoInstGen && ch.leaseGen == autoLeaseGen {
+			touchedAuto = true
+		}
 		b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, reason)
 		b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 		delete(b.challenges, id)
+	}
+	var cand autoLeaseReleaseCandidate
+	if touchedAuto {
+		cand = b.autoLeaseReleaseCandidateLocked(autoOwnerID, autoInstGen, autoLeaseGen)
 	}
 	b.mu.Unlock()
 	if count > 0 {
@@ -3019,6 +3323,9 @@ func (b *SafetyBroker) FailPendingChallenges(reason string) int {
 			"reason": reason,
 			"count":  fmt.Sprintf("%d", count),
 		})
+	}
+	if cand.needed {
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 	}
 	return count
 }
@@ -3380,7 +3687,7 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		relErr := b.ledger.ReleaseOwned(proposal.Epoch, b.executor.ReleaseKey, b.executor.ReleaseButton)
 		completedAt := b.nowFn().UTC()
 		if relErr != nil {
-			b.ledgerDegraded.Store(true)
+			b.markLedgerDegraded()
 			finishAction(domain.OutcomeFailed, relErr.Error())
 			return domain.ActionResult{
 				ActionID:    proposal.ActionID,
@@ -3391,7 +3698,7 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				CompletedAt: completedAt,
 			}, relErr
 		}
-		b.ledgerDegraded.Store(false)
+		b.clearLedgerDegradedIfClean()
 		finishAction(domain.OutcomeVerified, "")
 		return domain.ActionResult{
 			ActionID:    proposal.ActionID,
@@ -3429,7 +3736,7 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 			gen, err := b.ledger.BeginKeyHold(proposal.Epoch, k)
 			if err != nil {
 				rollbackPendingHolds()
-				b.ledgerDegraded.Store(true)
+				b.markLedgerDegraded()
 				denyVisualIfPending()
 				reason := fmt.Sprintf("ledger persistence failed: %v", err)
 				finishAction(domain.OutcomeFailed, reason)
@@ -3443,7 +3750,7 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 			gen, err := b.ledger.BeginButtonHold(proposal.Epoch, holdBtn)
 			if err != nil {
 				rollbackPendingHolds()
-				b.ledgerDegraded.Store(true)
+				b.markLedgerDegraded()
 				denyVisualIfPending()
 				reason := fmt.Sprintf("ledger persistence failed: %v", err)
 				finishAction(domain.OutcomeFailed, reason)
@@ -3605,26 +3912,26 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		case domain.OutcomeVerified, domain.OutcomeSubmitted:
 			for _, kh := range keyHolds {
 				if pErr := b.ledger.ConfirmKeyHold(proposal.Epoch, kh.name, kh.gen); pErr != nil {
-					b.ledgerDegraded.Store(true)
+					b.markLedgerDegraded()
 					err = errors.Join(err, pErr)
 				}
 			}
 			if btnHold != nil {
 				if pErr := b.ledger.ConfirmButtonHold(proposal.Epoch, btnHold.name, btnHold.gen); pErr != nil {
-					b.ledgerDegraded.Store(true)
+					b.markLedgerDegraded()
 					err = errors.Join(err, pErr)
 				}
 			}
 		case domain.OutcomeUnknown:
 			for _, kh := range keyHolds {
 				if pErr := b.ledger.MarkKeyUnknown(proposal.Epoch, kh.name, kh.gen); pErr != nil {
-					b.ledgerDegraded.Store(true)
+					b.markLedgerDegraded()
 					err = errors.Join(err, pErr)
 				}
 			}
 			if btnHold != nil {
 				if pErr := b.ledger.MarkButtonUnknown(proposal.Epoch, btnHold.name, btnHold.gen); pErr != nil {
-					b.ledgerDegraded.Store(true)
+					b.markLedgerDegraded()
 					err = errors.Join(err, pErr)
 				}
 			}
@@ -3748,7 +4055,11 @@ func (b *SafetyBroker) mintChallenge(
 	}
 
 	b.mu.Lock()
-	b.pruneExpiredChallengesLocked(now)
+	if cand := b.pruneExpiredChallengesLocked(now); cand.needed {
+		b.mu.Unlock()
+		b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
+		b.mu.Lock()
+	}
 
 	if b.draining.Load() || b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch) {
 		b.mu.Unlock()
@@ -3772,6 +4083,7 @@ func (b *SafetyBroker) mintChallenge(
 		b.mu.Unlock()
 		return ApprovalPrompt{}, ErrDuplicateActionID
 	}
+	ch.principalInstGen = rec.principalInstanceGen
 	rec.challengeID = ch.challengeID
 	b.actions[proposal.ActionID] = rec
 	b.challenges[ch.challengeID] = ch
@@ -4267,8 +4579,145 @@ func (b *SafetyBroker) waitForPostApprovalFocus(
 	}
 }
 
-func (b *SafetyBroker) pruneExpiredChallengesLocked(now time.Time) {
+func (b *SafetyBroker) markLedgerDegraded() {
+	var snapKeys, snapButtons map[string]uint64
+	if b.ledger != nil {
+		snapKeys, snapButtons = b.ledger.PendingTargets()
+	}
+	b.ledgerRetryMu.Lock()
+	b.ledgerRetryKeys = snapKeys
+	b.ledgerRetryButtons = snapButtons
+	b.ledgerDegradedGen.Add(1)
+	b.ledgerDegraded.Store(true)
+	b.ledgerRetryMu.Unlock()
+	b.scheduleLedgerRetry()
+}
+
+func (b *SafetyBroker) clearLedgerDegradedIfClean() {
+	if b.ledger != nil && b.ledger.HasOwned() {
+		return
+	}
+	b.ledgerRetryMu.Lock()
+	b.ledgerRetryKeys = nil
+	b.ledgerRetryButtons = nil
+	b.ledgerDegraded.Store(false)
+	b.ledgerRetryMu.Unlock()
+}
+
+func cloneTargetGenMap(src map[string]uint64) map[string]uint64 {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]uint64, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func (b *SafetyBroker) scheduleLedgerRetry() {
+	if b.draining.Load() || b.lifecycleCtx == nil || b.lifecycleCtx.Err() != nil {
+		return
+	}
+	if !b.ledgerRetryRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go b.runLedgerRetry()
+}
+
+func (b *SafetyBroker) runLedgerRetry() {
+	for {
+		genAtStart := b.ledgerDegradedGen.Load()
+		backoffs := b.ledgerRetryBackoff
+		if len(backoffs) == 0 {
+			backoffs = []time.Duration{
+				50 * time.Millisecond,
+				200 * time.Millisecond,
+				800 * time.Millisecond,
+				2 * time.Second,
+			}
+		}
+		cleared := false
+		aborted := false
+		for _, delay := range backoffs {
+			if b.draining.Load() || b.lifecycleCtx.Err() != nil || !b.ledgerDegraded.Load() {
+				aborted = true
+				break
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-b.lifecycleCtx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				aborted = true
+			case <-timer.C:
+			}
+			if aborted {
+				break
+			}
+
+			b.dispatchMu.Lock()
+			if b.draining.Load() || b.lifecycleCtx.Err() != nil || !b.ledgerDegraded.Load() {
+				b.dispatchMu.Unlock()
+				aborted = true
+				break
+			}
+			genBefore := b.ledgerDegradedGen.Load()
+			b.ledgerRetryMu.Lock()
+			snapKeys := cloneTargetGenMap(b.ledgerRetryKeys)
+			snapButtons := cloneTargetGenMap(b.ledgerRetryButtons)
+			b.ledgerRetryMu.Unlock()
+
+			var retryErr error
+			if len(snapKeys) == 0 && len(snapButtons) == 0 {
+				retryErr = b.ledger.Persist()
+			} else {
+				retryErr = b.ledger.ReleaseTargetsIfGeneration(
+					b.epochs.Current(),
+					snapKeys,
+					snapButtons,
+					b.executor.ReleaseKey,
+					b.executor.ReleaseButton,
+				)
+			}
+			if retryErr == nil && !b.ledger.HasOwned() {
+				b.ledgerRetryMu.Lock()
+				if b.ledgerDegradedGen.Load() == genBefore {
+					b.ledgerRetryKeys = nil
+					b.ledgerRetryButtons = nil
+					b.ledgerDegraded.Store(false)
+					cleared = true
+				}
+				b.ledgerRetryMu.Unlock()
+				if cleared {
+					b.dispatchMu.Unlock()
+					break
+				}
+			}
+			b.dispatchMu.Unlock()
+		}
+
+		b.ledgerRetryRunning.Store(false)
+		if !cleared && !aborted &&
+			!b.draining.Load() && b.lifecycleCtx.Err() == nil &&
+			b.ledgerDegraded.Load() && b.ledgerDegradedGen.Load() != genAtStart &&
+			b.ledgerRetryRunning.CompareAndSwap(false, true) {
+			continue
+		}
+		return
+	}
+}
+
+func (b *SafetyBroker) pruneExpiredChallengesLocked(now time.Time) autoLeaseReleaseCandidate {
 	hadAny := len(b.challenges) > 0
+	autoOwnerID := b.writeOwnerID
+	autoInstGen := b.writeOwnerInstGen
+	autoLeaseGen := b.leaseGen
+	touchedAuto := false
 	for id, ch := range b.challenges {
 		if now.After(ch.expiresAt) || !b.epochs.IsValid(ch.epoch) || ch.policyRevision != b.policyRevision.Load() {
 			reason := "approval challenge expired"
@@ -4276,6 +4725,10 @@ func (b *SafetyBroker) pruneExpiredChallengesLocked(now time.Time) {
 				reason = "execution epoch revoked"
 			} else if ch.policyRevision != b.policyRevision.Load() {
 				reason = "policy revision changed"
+			}
+			if b.writeOwnerAutoScoped && !b.writeOwnerDisconnecting &&
+				ch.principalID == autoOwnerID && ch.principalInstGen == autoInstGen && ch.leaseGen == autoLeaseGen {
+				touchedAuto = true
 			}
 			b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, reason)
 			if now.After(ch.expiresAt) || ch.policyRevision != b.policyRevision.Load() {
@@ -4288,6 +4741,10 @@ func (b *SafetyBroker) pruneExpiredChallengesLocked(now time.Time) {
 		seq := b.challengeSeq
 		go b.notifyChallengesEmptyIfStillEmpty(seq)
 	}
+	if touchedAuto {
+		return b.autoLeaseReleaseCandidateLocked(autoOwnerID, autoInstGen, autoLeaseGen)
+	}
+	return autoLeaseReleaseCandidate{}
 }
 
 func (b *SafetyBroker) finishPendingActionLocked(actionID string, outcome domain.Outcome) {

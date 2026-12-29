@@ -71,15 +71,21 @@ type WireMessage struct {
 }
 
 // LeaseRequest requests or releases the sole broker write lease.
+// AutoScoped marks a single-call lease acquired automatically by an MCP tool wrapper
+// so SafetyBroker never downgrades an explicit caller-held lease and can safely
+// release the auto-scoped lease once its associated actions/challenges reach terminal state.
 type LeaseRequest struct {
-	SessionID string `json:"session_id"`
+	SessionID  string `json:"session_id"`
+	AutoScoped bool   `json:"auto_scoped,omitempty"`
 }
 
 // LeaseResponse reports whether the write lease transition succeeded.
 type LeaseResponse struct {
-	SessionID string `json:"session_id"`
-	Acquired  bool   `json:"acquired"`
-	Epoch     uint64 `json:"epoch"`
+	SessionID   string `json:"session_id"`
+	Acquired    bool   `json:"acquired"`
+	Epoch       uint64 `json:"epoch"`
+	Preexisting bool   `json:"preexisting,omitempty"`
+	LeaseGen    uint64 `json:"lease_gen,omitempty"`
 }
 
 // ProposalRequest carries an untrusted proposer's ActionProposal to SafetyBroker.
@@ -605,6 +611,7 @@ type CLIBridgeAgentStatus struct {
 	ReadOnlyVerified bool     `json:"read_only_verified"`
 	AuthHint         string   `json:"auth_hint,omitempty"`
 	AvailableModels  []string `json:"available_models,omitempty"`
+	ErrorKind        string   `json:"error_kind,omitempty"`
 	ErrorText        string   `json:"error_text,omitempty"`
 }
 
@@ -615,6 +622,7 @@ type CLIBridgeResponse struct {
 	ReplyText        string                 `json:"reply_text,omitempty"`
 	ModelUsed        string                 `json:"model_used,omitempty"`
 	RequestTag       string                 `json:"request_tag,omitempty"`
+	ErrorKind        string                 `json:"error_kind,omitempty"`
 	ErrorText        string                 `json:"error_text,omitempty"`
 }
 

@@ -58,6 +58,7 @@ type MicOptions struct {
 	OnMaxDuration          func(epoch uint64)
 	OnError                func(err error)         // Invoked asynchronously on capture device disconnect/failure (Audit P1-4).
 	OnSystemAudioNotice    func(err error)         // Invoked when opt-in system audio loopback fails to open or degrades to mic-only.
+	ShouldGateSystemAudio  func() bool             // Optional callback returning true while TTS speech/tail is active to gate system loopback.
 	Backend                audiocapture.Backend    // Optional injection for deterministic CI FakeBackend tests.
 	RecoveryBackoffs       []time.Duration         // Optional override for transient audio error reconnect backoffs (default [150ms, 400ms, 900ms]).
 	ShouldContinueRecovery func(epoch uint64) bool // Optional external lease/policy gate re-checked before each reconnect attempt.
@@ -193,23 +194,24 @@ type MicCapturer struct {
 	includeSystemAudio atomic.Bool // Runtime toggle for Direct-build system audio mixing (always false on Store builds).
 	framer             *media.PCMFramer
 
-	mu          sync.Mutex
-	cancelMu    sync.Mutex
-	capCtx      context.Context
-	capCancel   context.CancelFunc
-	framerMu    sync.Mutex
-	mixBuf      []byte // Scratch PCM16LE buffer protected by framerMu for mic+system mixing.
-	sysMu       sync.Mutex
-	sysBuf      []int16 // Bounded ring buffer (200ms jitter window, >= 1 frame) holding latest system-audio PCM16 samples.
-	sysHead     int
-	sysLen      int
-	sysDegraded atomic.Bool
-	startGen    atomic.Uint64
-	activeEpoch atomic.Uint64
-	aborted     atomic.Bool
-	closed      atomic.Bool
-	maxDurFired atomic.Bool
-	recovering  atomic.Bool
+	mu            sync.Mutex
+	cancelMu      sync.Mutex
+	capCtx        context.Context
+	capCancel     context.CancelFunc
+	framerMu      sync.Mutex
+	mixBuf        []byte // Scratch PCM16LE buffer protected by framerMu for mic+system mixing.
+	sysMu         sync.Mutex
+	sysBuf        []int16 // Bounded ring buffer (200ms jitter window, >= 1 frame) holding latest system-audio PCM16 samples.
+	sysHead       int
+	sysLen        int
+	sysDegraded   atomic.Bool
+	sysGateActive atomic.Bool // True while ShouldGateSystemAudio suppressed incoming loopback samples.
+	startGen      atomic.Uint64
+	activeEpoch   atomic.Uint64
+	aborted       atomic.Bool
+	closed        atomic.Bool
+	maxDurFired   atomic.Bool
+	recovering    atomic.Bool
 
 	frameCh         chan MicFrame
 	emittedFrames   atomic.Uint64
@@ -350,7 +352,6 @@ func (m *MicCapturer) SetIncludeSystemAudio(enabled bool) {
 			return
 		}
 		wasSysOnly := m.sysOnly.Load()
-		wasSysActive := m.sysRec != nil || wasSysOnly
 		if m.sysRec != nil {
 			oldSys := m.sysRec
 			m.sysRec = nil
@@ -358,8 +359,12 @@ func (m *MicCapturer) SetIncludeSystemAudio(enabled bool) {
 			_ = oldSys.Close()
 		}
 		m.sysOnly.Store(false)
+		m.sysGateActive.Store(false)
 		m.resetSystemBuffer()
-		if wasSysActive {
+		if wasSysOnly {
+			// Only drain/reset framed audio when exiting pure system-audio mode.
+			// In mixed mode (!wasSysOnly), the microphone stays live so preserve buffered
+			// mic frames and partial framer samples without dropping spoken words.
 			m.drainQueue()
 			m.framerMu.Lock()
 			m.framer.Reset()
@@ -631,6 +636,10 @@ func (m *MicCapturer) resetSystemBuffer() {
 	m.sysMu.Unlock()
 }
 
+func (m *MicCapturer) shouldGateSystemAudio() bool {
+	return m.opts.ShouldGateSystemAudio != nil && m.opts.ShouldGateSystemAudio()
+}
+
 func (m *MicCapturer) onSystemSamples(samples []float32, info audiocapture.FrameInfo) {
 	if len(samples) == 0 || m.closed.Load() || m.aborted.Load() {
 		return
@@ -639,11 +648,34 @@ func (m *MicCapturer) onSystemSamples(samples []float32, info audiocapture.Frame
 		if !m.includeSystemAudio.Load() {
 			return
 		}
+		if m.shouldGateSystemAudio() {
+			if !m.sysGateActive.Swap(true) {
+				m.framerMu.Lock()
+				m.framer.Reset()
+				m.framerMu.Unlock()
+				m.resetSystemBuffer()
+			}
+			return
+		}
+		if m.sysGateActive.Swap(false) {
+			m.framerMu.Lock()
+			m.framer.Reset()
+			m.framerMu.Unlock()
+			m.resetSystemBuffer()
+		}
 		m.onSamples(samples, info)
 		return
 	}
 	if !m.includeSystemAudio.Load() || m.sysDegraded.Load() || m.activeEpoch.Load() == 0 {
 		return
+	}
+	if m.shouldGateSystemAudio() {
+		m.sysGateActive.Store(true)
+		m.resetSystemBuffer()
+		return
+	}
+	if m.sysGateActive.Swap(false) {
+		m.resetSystemBuffer()
 	}
 	m.pushSystemSamples(samples)
 }
@@ -864,6 +896,8 @@ func (m *MicCapturer) onSamples(samples []float32, info audiocapture.FrameInfo) 
 
 	if len(samples) > 0 {
 		now := time.Now()
+		mixSys := m.includeSystemAudio.Load() && !m.sysOnly.Load() && !m.sysDegraded.Load() && m.sysRecPtr.Load() != nil
+		gatedSys := mixSys && m.shouldGateSystemAudio()
 		m.framerMu.Lock()
 		if !m.aborted.Load() && m.activeEpoch.Load() == ep {
 			emit := func(pkt []byte) {
@@ -880,7 +914,7 @@ func (m *MicCapturer) onSamples(samples []float32, info audiocapture.FrameInfo) 
 					m.droppedFrames.Add(1)
 				}
 			}
-			if m.includeSystemAudio.Load() && !m.sysOnly.Load() && !m.sysDegraded.Load() && m.sysRecPtr.Load() != nil {
+			if mixSys && !gatedSys {
 				need := len(samples) * 2
 				if cap(m.mixBuf) < need {
 					m.mixBuf = make([]byte, need)
@@ -890,6 +924,9 @@ func (m *MicCapturer) onSamples(samples []float32, info audiocapture.FrameInfo) 
 				m.mixWithSystemSamples(raw, len(samples))
 				m.framer.PushPCM16(raw, emit)
 			} else {
+				if gatedSys {
+					m.resetSystemBuffer()
+				}
 				m.framer.PushFloat32(samples, emit)
 			}
 		}
@@ -946,6 +983,7 @@ func (m *MicCapturer) Start(epoch uint64) error {
 		return context.Canceled
 	}
 	m.framer.Reset()
+	m.sysGateActive.Store(false)
 	m.resetSystemBuffer()
 	if m.sysRec != nil {
 		m.sysDegraded.Store(false)
@@ -1079,6 +1117,7 @@ func (m *MicCapturer) StopAndCommit() (*MicFrame, error) {
 	}
 	m.activeEpoch.Store(0)
 	m.framerMu.Unlock()
+	m.sysGateActive.Store(false)
 	m.resetSystemBuffer()
 
 	if stopErr != nil {
@@ -1107,6 +1146,7 @@ func (m *MicCapturer) Abort() {
 	m.framerMu.Lock()
 	m.framer.Reset()
 	m.framerMu.Unlock()
+	m.sysGateActive.Store(false)
 	m.resetSystemBuffer()
 	m.drainQueue()
 }
@@ -1163,6 +1203,7 @@ func (m *MicCapturer) Close() error {
 	m.framerMu.Lock()
 	m.framer.Reset()
 	m.framerMu.Unlock()
+	m.sysGateActive.Store(false)
 	m.resetSystemBuffer()
 	m.drainQueue()
 	m.mu.Unlock()

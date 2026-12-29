@@ -24,7 +24,7 @@ const (
 	qsAccessIdleTrim = 128
 	// MaxCustomInstructionsRunes caps user-entered guidance instructions safely.
 	MaxCustomInstructionsRunes = 2000
-	defaultQuickSettingsVer    = "v0.11.0"
+	defaultQuickSettingsVer    = "v0.11.1"
 )
 
 // QuickSettingsPage identifies the active page inside the inline Quick Settings drawer.

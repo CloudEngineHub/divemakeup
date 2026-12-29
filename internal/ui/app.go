@@ -210,6 +210,7 @@ type mygoMicAdapter struct {
 	openedWithFallback        bool
 	onError                   func(error)
 	onSystemAudioNotice       func(error)
+	shouldGateSystemAudio     func() bool
 	rmsMeter                  *AtomicRMSMeter
 	seaBands                  *AtomicSeaBands
 	onRMSNotify               func(epoch uint64)
@@ -447,24 +448,26 @@ func (a *mygoMicAdapter) ensureOpenedLocked() error {
 	openedID := desired
 	usedFallback := false
 	capHandle, err := mygoadapter.NewMicCapturer(mygoadapter.MicOptions{
-		DeviceID:            desired,
-		IncludeSystemAudio:  includeSys,
-		SampleRate:          mygoadapter.DefaultMicSampleRate,
-		HighPass:            true,
-		OnError:             a.onError,
-		OnSystemAudioNotice: a.onSystemAudioNotice,
+		DeviceID:              desired,
+		IncludeSystemAudio:    includeSys,
+		SampleRate:            mygoadapter.DefaultMicSampleRate,
+		HighPass:              true,
+		OnError:               a.onError,
+		OnSystemAudioNotice:   a.onSystemAudioNotice,
+		ShouldGateSystemAudio: a.shouldGateSystemAudio,
 	})
 	if desired != "" && (err != nil || capHandle.IsSysOnly()) {
 		// Saved USB/Bluetooth mic unplugged or unavailable (or fell back to system-audio-only):
 		// try the OS default microphone first, while marking openedWithFallback=true so future
 		// Start() calls retry desired once reconnected.
 		fallbackCap, fallbackErr := mygoadapter.NewMicCapturer(mygoadapter.MicOptions{
-			DeviceID:            "",
-			IncludeSystemAudio:  includeSys,
-			SampleRate:          mygoadapter.DefaultMicSampleRate,
-			HighPass:            true,
-			OnError:             a.onError,
-			OnSystemAudioNotice: a.onSystemAudioNotice,
+			DeviceID:              "",
+			IncludeSystemAudio:    includeSys,
+			SampleRate:            mygoadapter.DefaultMicSampleRate,
+			HighPass:              true,
+			OnError:               a.onError,
+			OnSystemAudioNotice:   a.onSystemAudioNotice,
+			ShouldGateSystemAudio: a.shouldGateSystemAudio,
 		})
 		if fallbackErr == nil {
 			if capHandle != nil {
@@ -1291,6 +1294,12 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 				a.Core.HandleMicHardwareError(err)
 			}
 		})
+		if playbackClock != nil {
+			clk := playbackClock
+			ma.shouldGateSystemAudio = func() bool {
+				return clk.IsSpeechEchoSuppressedWithExtraTail(120 * time.Millisecond)
+			}
+		}
 		micAdapter = ma
 		micHandle = ma
 	}
@@ -2380,39 +2389,53 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		}
 		return lc.PruneCompletedCheckpoints(ctx)
 	}
+	applyCommittedConfigSideEffects := func(cfg config.Config) {
+		if !app.opts.LangExplicit {
+			if savedPref := NormalizeLanguagePref(cfg.UI.Language); savedPref != LangSystem {
+				app.Core.SetEffectiveLanguage(savedPref)
+				app.lastLang.Store(savedPref)
+			}
+		}
+		app.broadcastTheme(NormalizeThemeMode(cfg.UI.Theme))
+		if app.OverlayManager != nil {
+			app.OverlayManager.SetActionMotionMode(cfg.UI.EffectiveActionFeedbackMotion())
+		}
+		if resolveEffectiveActionMotion(cfg.UI.EffectiveActionFeedbackMotion(), cfg.UI.ReduceMotion) == "off" {
+			app.cancelCursorCompanionAsync()
+		}
+		app.broadcastReduceMotion(cfg.UI.ReduceMotion)
+		app.hideFromScreenShare.Store(cfg.Privacy.HideWindowsFromScreenShare)
+		if app.micAdapter != nil {
+			app.micAdapter.SetDeviceID(cfg.Audio.MicDeviceID)
+		}
+		if fn, ok := app.onProtectionChangeFunc.Load().(func(bool, bool)); ok && fn != nil {
+			fn(cfg.Privacy.HideWindowsFromScreenShare, app.effectiveLiveCaptureActive())
+		}
+		if fn, ok := app.onLiveBarDockChangeFunc.Load().(func(config.LiveBarDock)); ok && fn != nil {
+			fn(cfg.UI.EffectiveLiveBarDock())
+		}
+		app.syncSystemFluidCursor()
+		go refreshOnboardingProviderReady()
+		app.triggerQuickSettingsSync()
+		app.triggerTrayRefresh()
+	}
 	app.Settings.OnSaveConfig = func(cfg config.Config) error {
 		_, _, err := app.Core.SaveConfig(cfg)
 		if err == nil {
-			if !app.opts.LangExplicit {
-				if savedPref := NormalizeLanguagePref(cfg.UI.Language); savedPref != LangSystem {
-					app.Core.SetEffectiveLanguage(savedPref)
-					app.lastLang.Store(savedPref)
-				}
-			}
-			app.broadcastTheme(NormalizeThemeMode(cfg.UI.Theme))
-			if app.OverlayManager != nil {
-				app.OverlayManager.SetActionMotionMode(cfg.UI.EffectiveActionFeedbackMotion())
-			}
-			if resolveEffectiveActionMotion(cfg.UI.EffectiveActionFeedbackMotion(), cfg.UI.ReduceMotion) == "off" {
-				app.cancelCursorCompanionAsync()
-			}
-			app.broadcastReduceMotion(cfg.UI.ReduceMotion)
-			app.hideFromScreenShare.Store(cfg.Privacy.HideWindowsFromScreenShare)
-			if app.micAdapter != nil {
-				app.micAdapter.SetDeviceID(cfg.Audio.MicDeviceID)
-			}
-			if fn, ok := app.onProtectionChangeFunc.Load().(func(bool, bool)); ok && fn != nil {
-				fn(cfg.Privacy.HideWindowsFromScreenShare, app.effectiveLiveCaptureActive())
-			}
-			if fn, ok := app.onLiveBarDockChangeFunc.Load().(func(config.LiveBarDock)); ok && fn != nil {
-				fn(cfg.UI.EffectiveLiveBarDock())
-			}
-			app.syncSystemFluidCursor()
+			applyCommittedConfigSideEffects(cfg)
+		}
+		return err
+	}
+	app.Settings.OnCommitSettings = func(req SettingsCommitRequest) SettingsCommitResult {
+		res := app.Core.CommitSettingsTransaction(req)
+		if res.ConfigCommitted {
+			applyCommittedConfigSideEffects(req.Config)
+		} else if len(res.ClearedHosts) > 0 || len(res.SavedKeys) > 0 || len(res.DeletedKeys) > 0 {
 			go refreshOnboardingProviderReady()
 			app.triggerQuickSettingsSync()
 			app.triggerTrayRefresh()
 		}
-		return err
+		return res
 	}
 	if app.Settings.LocalLLM != nil {
 		toSnap := func(st uiclient.LocalLLMStatus) LocalLLMSnapshot {
@@ -17145,6 +17168,34 @@ func (a *DesktopApp) Run() error {
 		// Override OnSaveConfig cleanly so configured global shortcuts rebind transactionally when
 		// supported, while NEVER blocking config.json or API key persistence when hotkeys are unchanged
 		// or the OS/Wayland desktop portal declines global shortcuts (Issue #7).
+		readActiveHotkeys := func() (string, string, string) {
+			shortcutMu.Lock()
+			defer shortcutMu.Unlock()
+			return activePTTAcc, activeStopAcc, activeCircleAcc
+		}
+		applyHotkeys := func(wantPTT, wantStop, wantCircle string) error {
+			errCh := make(chan error, 1)
+			mygo.RunOnMain(func() {
+				errCh <- applyGlobalShortcutsOnMain(wantPTT, wantStop, wantCircle)
+			})
+			select {
+			case err := <-errCh:
+				return err
+			case <-time.After(3 * time.Second):
+				return errors.New("timed out waiting for UI thread to rebind global shortcuts")
+			}
+		}
+		rollbackHotkeys := func(prevPTT, prevStop, prevCircle string) {
+			doneCh := make(chan struct{}, 1)
+			mygo.RunOnMain(func() {
+				rollbackGlobalShortcutsOnMain(prevPTT, prevStop, prevCircle)
+				doneCh <- struct{}{}
+			})
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		baseOnSaveConfig := a.Settings.OnSaveConfig
 		a.Settings.OnSaveConfig = func(cfg config.Config) error {
 			prevCfg := a.Core.Config()
@@ -17152,36 +17203,48 @@ func (a *DesktopApp) Run() error {
 				prevCfg,
 				cfg,
 				a.opts.SmokeExit,
-				func() (string, string, string) {
-					shortcutMu.Lock()
-					defer shortcutMu.Unlock()
-					return activePTTAcc, activeStopAcc, activeCircleAcc
-				},
-				func(wantPTT, wantStop, wantCircle string) error {
-					errCh := make(chan error, 1)
-					mygo.RunOnMain(func() {
-						errCh <- applyGlobalShortcutsOnMain(wantPTT, wantStop, wantCircle)
-					})
-					select {
-					case err := <-errCh:
-						return err
-					case <-time.After(3 * time.Second):
-						return errors.New("timed out waiting for UI thread to rebind global shortcuts")
-					}
-				},
-				func(prevPTT, prevStop, prevCircle string) {
-					doneCh := make(chan struct{}, 1)
-					mygo.RunOnMain(func() {
-						rollbackGlobalShortcutsOnMain(prevPTT, prevStop, prevCircle)
-						doneCh <- struct{}{}
-					})
-					select {
-					case <-doneCh:
-					case <-time.After(2 * time.Second):
-					}
-				},
+				readActiveHotkeys,
+				applyHotkeys,
+				rollbackHotkeys,
 				baseOnSaveConfig,
 			)
+		}
+		baseOnCommitSettings := a.Settings.OnCommitSettings
+		a.Settings.OnCommitSettings = func(req SettingsCommitRequest) SettingsCommitResult {
+			if baseOnCommitSettings == nil {
+				return SettingsCommitResult{Err: errors.New("settings commit handler unavailable")}
+			}
+			if req.KeyOnly {
+				return baseOnCommitSettings(req)
+			}
+			prevCfg := a.Core.Config()
+			var txRes SettingsCommitResult
+			called := false
+			err := saveConfigWithGlobalShortcutTriple(
+				prevCfg,
+				req.Config,
+				a.opts.SmokeExit,
+				readActiveHotkeys,
+				applyHotkeys,
+				rollbackHotkeys,
+				func(cfg config.Config) error {
+					called = true
+					req.Config = cfg
+					txRes = baseOnCommitSettings(req)
+					if !txRes.ConfigCommitted {
+						return txRes.Err
+					}
+					// Config is already committed on disk; do not roll back hotkeys if a follow-up key write failed.
+					return nil
+				},
+			)
+			if !called {
+				zeroStagedKeys(req.StagedKeys)
+				txRes.Err = err
+			} else if err != nil && txRes.Err == nil {
+				txRes.Err = err
+			}
+			return txRes
 		}
 
 		if !a.opts.SmokeExit {

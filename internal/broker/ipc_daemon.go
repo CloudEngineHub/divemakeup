@@ -352,6 +352,7 @@ func (d *Daemon) ProvisionTicket(principalID string, role domain.PrincipalRole, 
 
 // Close shuts down the IPC server and fails closed any pending challenges.
 func (d *Daemon) Close() error {
+	d.broker.StopLedgerRetry()
 	d.broker.FailPendingChallenges("daemon shutting down")
 	if d.server != nil {
 		return d.server.Close()
@@ -387,21 +388,26 @@ func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgTyp
 		if req.SessionID != "" && req.SessionID != d.broker.sessionID {
 			return nil, errors.New("broker: session ID mismatch")
 		}
-		if err := d.broker.AcquireWriteLeaseForPrincipal(vp); err != nil {
+		res, err := d.broker.AcquireWriteLeaseForPrincipalAutoScoped(vp, req.AutoScoped)
+		if err != nil {
 			return nil, err
 		}
 		return ipc.LeaseResponse{
-			SessionID: d.broker.sessionID,
-			Acquired:  true,
-			Epoch:     d.broker.epochs.Current(),
+			SessionID:   d.broker.sessionID,
+			Acquired:    true,
+			Epoch:       d.broker.epochs.Current(),
+			Preexisting: res.Preexisting,
+			LeaseGen:    res.LeaseGen,
 		}, nil
 
 	case ipc.MsgLeaseRelease:
 		d.broker.OnPrincipalInstanceDisconnect(vp.PrincipalID, vp.InstanceGen)
 		return ipc.LeaseResponse{
-			SessionID: d.broker.sessionID,
-			Acquired:  false,
-			Epoch:     d.broker.epochs.Current(),
+			SessionID:   d.broker.sessionID,
+			Acquired:    false,
+			Epoch:       d.broker.epochs.Current(),
+			Preexisting: false,
+			LeaseGen:    d.broker.CurrentLeaseGen(),
 		}, nil
 
 	case ipc.MsgActionProposal:
@@ -994,9 +1000,7 @@ func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgTyp
 	case ipc.MsgBrokerStatus:
 		actionVisual := d.broker.LastActionVisual()
 		winLock := d.broker.WindowLock()
-		d.broker.mu.Lock()
-		owner := d.broker.writeOwnerID
-		d.broker.mu.Unlock()
+		owner := d.broker.SnapshotWriteOwner()
 		return ipc.BrokerStatusResponse{
 			SessionID:           d.broker.sessionID,
 			Epoch:               d.broker.epochs.Current(),

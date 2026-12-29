@@ -22,8 +22,8 @@ import (
 )
 
 func TestMCPServerVersionAndOpenURLAppField(t *testing.T) {
-	if mcpserver.ServerVersion != "0.11.0" {
-		t.Fatalf("expected ServerVersion 0.11.0, got %q", mcpserver.ServerVersion)
+	if mcpserver.ServerVersion != "0.11.1" {
+		t.Fatalf("expected ServerVersion 0.11.1, got %q", mcpserver.ServerVersion)
 	}
 
 	var mu sync.Mutex
@@ -1077,5 +1077,294 @@ func TestV0110ProposeActionAutoLeaseReleaseAndIdempotencySchema(t *testing.T) {
 	}
 	if n, _, _ := getReleases(); n != 5 {
 		t.Fatalf("explicit-lease call MUST NOT release caller lease (want 5), got %d", n)
+	}
+}
+
+type autoScopedRecordingBackend struct {
+	recordingMCPBackend
+	onAcquireAutoScoped func(sessionID string, autoScoped bool) (ipc.LeaseResponse, error)
+}
+
+func (b *autoScopedRecordingBackend) AcquireLeaseAutoScoped(_ context.Context, sessionID string, autoScoped bool) (ipc.LeaseResponse, error) {
+	if b.onAcquireAutoScoped != nil {
+		return b.onAcquireAutoScoped(sessionID, autoScoped)
+	}
+	return ipc.LeaseResponse{}, nil
+}
+
+func TestV0110Wave1A2AutoScopedPreexistingAndEndToEndRelease(t *testing.T) {
+	// 1. Mock test: AutoScopedLeaseBackend receives autoScoped=true and Preexisting=true suppresses ReleaseLease.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		gotAutoFlags   []bool
+		releaseCalls   int
+		mockPreexist   bool
+		mockApprovalRq bool
+	)
+	mock := &autoScopedRecordingBackend{
+		onAcquireAutoScoped: func(_ string, autoScoped bool) (ipc.LeaseResponse, error) {
+			mu.Lock()
+			gotAutoFlags = append(gotAutoFlags, autoScoped)
+			pre := mockPreexist
+			mu.Unlock()
+			return ipc.LeaseResponse{SessionID: "sess-mock", Acquired: true, Epoch: 3, Preexisting: pre, LeaseGen: 1}, nil
+		},
+		recordingMCPBackend: recordingMCPBackend{
+			onReleaseLease: func(_ context.Context) (ipc.LeaseResponse, error) {
+				mu.Lock()
+				releaseCalls++
+				mu.Unlock()
+				return ipc.LeaseResponse{}, nil
+			},
+			onObserve: func(_ ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+				return ipc.BrokerObserveResponse{ObservationID: "obs-m1"}, nil
+			},
+			onPropose: func(p domain.ActionProposal) (domain.ActionResult, error) {
+				mu.Lock()
+				ar := mockApprovalRq
+				mu.Unlock()
+				return domain.ActionResult{ActionID: p.ActionID, Epoch: p.Epoch, Outcome: domain.OutcomeVerified, ApprovalRequired: ar}, nil
+			},
+		},
+	}
+
+	srv, err := mcpserver.NewServer(mock)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	stT, clT := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Run(ctx, stT) }()
+	cli := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, nil)
+	mockSess, err := cli.Connect(ctx, clT, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// Preexisting=true -> MUST NOT call ReleaseLease even when !ApprovalRequired.
+	mu.Lock()
+	mockPreexist = true
+	mockApprovalRq = false
+	mu.Unlock()
+	if res, err := mockSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "move", "x": 10, "y": 10},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("mock preexisting propose failed: res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	if len(gotAutoFlags) != 1 || !gotAutoFlags[0] || releaseCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected autoScoped=true and 0 releases for preexisting lease, flags=%v rel=%d", gotAutoFlags, releaseCalls)
+	}
+	mockPreexist = false
+	mockApprovalRq = true
+	mu.Unlock()
+
+	// Preexisting=false + ApprovalRequired=true -> MUST rely on broker terminal release (0 client ReleaseLease).
+	if res, err := mockSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 10},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("mock approval propose failed: res=%+v err=%v", res, err)
+	}
+	mu.Lock()
+	if len(gotAutoFlags) != 2 || !gotAutoFlags[1] || releaseCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 releases when ApprovalRequired=true, flags=%v rel=%d", gotAutoFlags, releaseCalls)
+	}
+	mu.Unlock()
+	_ = mockSess.Close()
+	<-srvDone
+
+	// 2. Real broker Daemon + two MCP IPCBackend clients E2E test:
+	// approve, deny, expire release auto-scoped lease for second client; explicit lease stays held.
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "b.sock")
+	if len(sockPath) > 90 {
+		shortDir, mkErr := os.MkdirTemp("", "dv-")
+		if mkErr != nil {
+			t.Fatalf("MkdirTemp: %v", mkErr)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+		sockPath = filepath.Join(shortDir, "b.sock")
+	}
+	var (
+		clockMu  sync.Mutex
+		now      = time.Now()
+		promptCh = make(chan broker.ApprovalPrompt, 8)
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	peer := ipc.PeerIdentity{PID: 8888, BinaryPath: "/usr/local/bin/dive-mcp"}
+	daemon, err := broker.NewDaemon(broker.DaemonConfig{
+		SocketPath:    sockPath,
+		PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		ApprovalSink:  func(p broker.ApprovalPrompt) { promptCh <- p },
+		BrokerConfig: broker.Config{
+			SessionID:   "sess-mcp-a2",
+			Executor:    &blockingTestExecutor{},
+			ApprovalTTL: 300 * time.Millisecond,
+			NowFn:       nowFn,
+			Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+				return domain.ObservationSnapshot{
+					ObservationID: p.ObservationID,
+					SessionID:     p.SessionID,
+					Epoch:         p.Epoch,
+					CapturedAt:    nowFn(),
+					ActiveWindow: domain.WindowIdentity{
+						WindowID: "win-1", PID: 100, ProcessStartUnixNano: 1,
+						AppID: "com.example.editor", Title: "Editor", Integrity: domain.IntegrityMedium,
+						Bounds: domain.Rect{X: 0, Y: 0, Width: 1280, Height: 800},
+					},
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	defer func() { _ = daemon.Close() }()
+	daemon.Broker().SetTakeoverMonitorHealthy(true)
+
+	approver := ipc.VerifiedPrincipal{PrincipalID: "approval-e2e", Role: domain.RoleApproval, InstanceGen: 1}
+
+	s1, err := daemon.Authenticator().RegisterPrincipal("mcp-e2e-1", domain.RoleMCP, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := daemon.Authenticator().RegisterPrincipal("mcp-e2e-2", domain.RoleMCP, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipc1, err := ipc.Dial(ctx, sockPath, "mcp-e2e-1", s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipc2, err := ipc.Dial(ctx, sockPath, "mcp-e2e-2", s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be1, err := mcpserver.NewIPCBackend(ctx, ipc1, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = be1.Close() }()
+	be2, err := mcpserver.NewIPCBackend(ctx, ipc2, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = be2.Close() }()
+
+	dialSession := func(be mcpserver.Backend) (*mcp.ClientSession, func()) {
+		s, sErr := mcpserver.NewServer(be)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		sT, cT := mcp.NewInMemoryTransports()
+		sc, sCancel := context.WithCancel(ctx)
+		sd := make(chan error, 1)
+		go func() { sd <- s.Run(sc, sT) }()
+		c := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, nil)
+		sess, cErr := c.Connect(ctx, cT, nil)
+		if cErr != nil {
+			sCancel()
+			t.Fatal(cErr)
+		}
+		return sess, func() { _ = sess.Close(); sCancel(); <-sd }
+	}
+	sess1, close1 := dialSession(be1)
+	defer close1()
+	sess2, close2 := dialSession(be2)
+	defer close2()
+
+	callAcquire := func(sess *mcp.ClientSession) ipc.LeaseResponse {
+		res, cErr := sess.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_acquire_lease", Arguments: map[string]any{}})
+		if cErr != nil || res == nil || res.IsError {
+			t.Fatalf("acquire lease failed: res=%+v err=%v", res, cErr)
+		}
+		var out ipc.LeaseResponse
+		raw, _ := json.Marshal(res.StructuredContent)
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+
+	// (a) Approve -> second client acquires cleanly.
+	if res, err := sess1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 100, "y": 100},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("sess1 propose approve: res=%+v err=%v", res, err)
+	}
+	pA := <-promptCh
+	if _, err := daemon.Broker().SubmitApproval(ctx, approver, broker.ApprovalSubmission{
+		ChallengeID: pA.ChallengeID, ChallengeNonce: pA.ChallengeNonce, Epoch: pA.Epoch, Approved: true,
+	}); err != nil {
+		t.Fatalf("approve pA: %v", err)
+	}
+	if l2 := callAcquire(sess2); !l2.Acquired {
+		t.Fatalf("expected sess2 to acquire after sess1 approve, got %+v", l2)
+	}
+	if _, err := sess2.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_release_lease", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("sess2 release: %v", err)
+	}
+
+	// (b) Deny -> second client acquires cleanly.
+	if res, err := sess1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 120, "y": 120},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("sess1 propose deny: res=%+v err=%v", res, err)
+	}
+	pB := <-promptCh
+	if _, err := daemon.Broker().SubmitApproval(ctx, approver, broker.ApprovalSubmission{
+		ChallengeID: pB.ChallengeID, ChallengeNonce: pB.ChallengeNonce, Epoch: pB.Epoch, Approved: false,
+	}); err != nil {
+		t.Fatalf("deny pB: %v", err)
+	}
+	if l2 := callAcquire(sess2); !l2.Acquired {
+		t.Fatalf("expected sess2 to acquire after sess1 deny, got %+v", l2)
+	}
+	if _, err := sess2.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_release_lease", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("sess2 release: %v", err)
+	}
+
+	// (c) Expire -> second client acquires cleanly without sess1 polling.
+	if res, err := sess1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 140, "y": 140},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("sess1 propose expire: res=%+v err=%v", res, err)
+	}
+	<-promptCh
+	clockMu.Lock()
+	now = now.Add(time.Second)
+	clockMu.Unlock()
+	if l2 := callAcquire(sess2); !l2.Acquired {
+		t.Fatalf("expected sess2 to acquire after sess1 expire, got %+v", l2)
+	}
+	if _, err := sess2.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_release_lease", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("sess2 release: %v", err)
+	}
+
+	// (d) Explicit acquire followed by propose_action keeps explicit lease held.
+	expL := callAcquire(sess1)
+	if !expL.Acquired || expL.Preexisting {
+		t.Fatalf("expected fresh explicit lease, got %+v", expL)
+	}
+	if res, err := sess1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "move", "x": 10, "y": 10},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("sess1 propose under explicit lease: res=%+v err=%v", res, err)
+	}
+	if res2, err := sess2.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_acquire_lease", Arguments: map[string]any{}}); err == nil && !res2.IsError {
+		t.Fatalf("expected sess2 acquire to fail while sess1 holds explicit lease, got %+v", res2)
 	}
 }

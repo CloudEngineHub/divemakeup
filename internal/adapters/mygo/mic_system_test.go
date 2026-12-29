@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -611,7 +612,8 @@ func TestMicCapturerDisableSystemAudioDrainsFramesAndHandlesNoAudioSource(t *tes
 		return
 	}
 
-	// 1. Disabling system audio while running in mic+system mode drains queued frames and resets framer.
+	// 1. Disabling system audio while running in mic+system mode ([A6]) resets ONLY sysBuf,
+	// preserving queued mic frames in frameCh and in-flight partial samples in framer.
 	mc, err := NewMicCapturer(MicOptions{
 		SampleRate:         16000,
 		FrameDuration:      20 * time.Millisecond,
@@ -633,15 +635,25 @@ func TestMicCapturerDisableSystemAudioDrainsFramesAndHandlesNoAudioSource(t *tes
 	if err := mc.Start(1); err != nil {
 		t.Fatalf("Start(1): %v", err)
 	}
-	// Seed a stale mixed frame into frameCh and partial samples into framer.
-	mc.frameCh <- MicFrame{Epoch: 1, PCM16: make([]byte, 640), RMS: 0.8}
+	// Seed a queued mic frame, partial framer samples, and buffered system samples.
+	mc.drainQueue()
+	mc.frameCh <- MicFrame{Epoch: 1, PCM16: make([]byte, 640), RMS: 0.15}
 	mc.framerMu.Lock()
-	mc.framer.PushFloat32([]float32{0.9, 0.9, 0.9}, func([]byte) {})
+	mc.framer.Reset()
+	mc.framer.PushFloat32([]float32{0.2, 0.2, 0.2}, func([]byte) {})
+	pendingBefore := mc.framer.PendingBytes()
 	mc.framerMu.Unlock()
+	mc.pushSystemSamples([]float32{0.8, 0.8, 0.8})
 	mc.SetIncludeSystemAudio(false)
 
-	if len(mc.frameCh) != 0 {
-		t.Fatalf("expected queued frames drained on SetIncludeSystemAudio(false), got len=%d", len(mc.frameCh))
+	if len(mc.frameCh) < 1 {
+		t.Fatalf("expected queued mic frame preserved on mixed-mode SetIncludeSystemAudio(false), got len=%d", len(mc.frameCh))
+	}
+	mc.framerMu.Lock()
+	pendingAfter := mc.framer.PendingBytes()
+	mc.framerMu.Unlock()
+	if pendingAfter < pendingBefore {
+		t.Fatalf("expected in-flight framer samples preserved on mixed-mode SetIncludeSystemAudio(false): before=%d after=%d", pendingBefore, pendingAfter)
 	}
 	mc.sysMu.Lock()
 	sysLen := mc.sysLen
@@ -785,5 +797,259 @@ func TestMicCapturerDisableSystemAudioDrainsFramesAndHandlesNoAudioSource(t *tes
 	case e := <-micErrCh:
 		t.Fatalf("unexpected terminal error during sysOnly->mic handoff: %v", e)
 	default:
+	}
+}
+
+func TestMicCapturerSpeechAxisGatingMixedAndSysOnly(t *testing.T) {
+	if !systemAudioAllowedOnBuild() {
+		t.Skip("system audio loopback disabled on store builds")
+	}
+
+	// (a) Mixed mode with real PlaybackClock:
+	// - TTS speech active -> sysBuf cleared, mic-only frames emitted (RMS ~0.1, NOT mic+sys ~0.7).
+	// - UI chime active (after speech tail expired) -> system audio NOT muted, mixed frames emitted (RMS ~0.7).
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	clk := media.NewPlaybackClock(1, 40*time.Millisecond, 180*time.Millisecond, func() time.Time { return now })
+
+	noopBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	mc, err := NewMicCapturer(MicOptions{
+		SampleRate:            16000,
+		FrameDuration:         20 * time.Millisecond,
+		IncludeSystemAudio:    true,
+		Backend:               noopBackend,
+		ShouldGateSystemAudio: func() bool { return clk.IsSpeechEchoSuppressedWithExtraTail(120 * time.Millisecond) },
+	})
+	if err != nil {
+		t.Fatalf("NewMicCapturer mixed gate: %v", err)
+	}
+	defer mc.Close()
+	if err := mc.Start(1); err != nil {
+		t.Fatalf("Start(1): %v", err)
+	}
+
+	// Engage TTS speech on PlaybackClock and seed stale loopback samples.
+	clk.OnAudioQueued(1, 12000, 24000) // 500ms speech
+	mc.pushSystemSamples([]float32{0.6, 0.6, 0.6, 0.6})
+	sysChunk := make([]float32, 320)
+	micChunk := make([]float32, 320)
+	for i := range sysChunk {
+		sysChunk[i] = 0.6
+		micChunk[i] = 0.1
+	}
+
+	mc.onSystemSamples(sysChunk, audiocapture.FrameInfo{})
+	mc.sysMu.Lock()
+	if mc.sysLen != 0 {
+		mc.sysMu.Unlock()
+		t.Fatalf("expected sysBuf cleared while speech-axis gated, got sysLen=%d", mc.sysLen)
+	}
+	mc.sysMu.Unlock()
+
+	mc.onSamples(micChunk, audiocapture.FrameInfo{})
+	select {
+	case fr := <-mc.Frames():
+		if fr.RMS > 0.15 || fr.RMS < 0.05 {
+			t.Fatalf("expected pure mic frame (~0.1) during TTS speech gate, got RMS=%.4f", fr.RMS)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for mic-only frame during TTS speech gate")
+	}
+
+	// Stop speech and expire tail + extra 120ms (40 + 180 + 120 = 340ms), then play a UI chime.
+	clk.OnStop(2, 100*time.Millisecond)
+	now = now.Add(400 * time.Millisecond)
+	clk.OnChimePlayed(300 * time.Millisecond)
+	if !clk.IsEchoSuppressed() {
+		t.Fatal("sanity: chime should keep combined IsEchoSuppressed() true")
+	}
+	if clk.IsSpeechEchoSuppressedWithExtraTail(120 * time.Millisecond) {
+		t.Fatal("sanity: chime must NOT engage speech-axis gate")
+	}
+
+	mc.onSystemSamples(sysChunk, audiocapture.FrameInfo{})
+	mc.onSamples(micChunk, audiocapture.FrameInfo{})
+	select {
+	case fr := <-mc.Frames():
+		if fr.RMS < 0.55 {
+			t.Fatalf("expected mixed mic+system frame (>=0.55) while ONLY chime is active, got RMS=%.4f", fr.RMS)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for mixed frame during UI chime")
+	}
+
+	// (b) Pure system-audio mode (sysOnly):
+	// Gating drops loopback samples without calling onSamples (no runFrames advance, no OnMaxDuration,
+	// no zero frames emitted). Lifting the gate resets stale residual framer bytes cleanly.
+	var gated atomic.Bool
+	var maxDurFired atomic.Bool
+	sysOnlyBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if !req.SystemAudio {
+				return nil, errors.New("no microphone device")
+			}
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	smc, err := NewMicCapturer(MicOptions{
+		SampleRate:            16000,
+		FrameDuration:         20 * time.Millisecond,
+		IncludeSystemAudio:    true,
+		MaxDuration:           40 * time.Millisecond, // 640 samples total
+		Backend:               sysOnlyBackend,
+		ShouldGateSystemAudio: gated.Load,
+		OnMaxDuration:         func(uint64) { maxDurFired.Store(true) },
+	})
+	if err != nil {
+		t.Fatalf("NewMicCapturer sysOnly gate: %v", err)
+	}
+	defer smc.Close()
+	if err := smc.Start(2); err != nil {
+		t.Fatalf("sysOnly Start(2): %v", err)
+	}
+
+	// Push 100 pre-gate partial samples (0.15) into framer via onSystemSamples.
+	prePartial := make([]float32, 100)
+	for i := range prePartial {
+		prePartial[i] = 0.15
+	}
+	smc.onSystemSamples(prePartial, audiocapture.FrameInfo{})
+	runBefore := smc.runFrames.Load()
+	if runBefore != 100 {
+		t.Fatalf("expected runFrames=100 after pre-gate partial chunk, got %d", runBefore)
+	}
+
+	// Engage gate and send 3 full frames (960 samples > MaxDuration 640 samples).
+	gated.Store(true)
+	for i := 0; i < 3; i++ {
+		smc.onSystemSamples(sysChunk, audiocapture.FrameInfo{})
+	}
+	smc.WaitCallbacks()
+	if got := smc.runFrames.Load(); got != runBefore {
+		t.Fatalf("sysOnly gated samples must NOT advance runFrames: before=%d after=%d", runBefore, got)
+	}
+	if maxDurFired.Load() {
+		t.Fatal("sysOnly gated period must NOT trigger OnMaxDuration")
+	}
+	if len(smc.frameCh) != 0 {
+		t.Fatalf("sysOnly gated period must NOT emit zero/silence frames, got len=%d", len(smc.frameCh))
+	}
+
+	// Lift gate and push one exact 320-sample post-gate frame (0.5).
+	// Stale pre-gate partial samples (0.15) must have been cleared so the emitted frame is purely ~0.5.
+	gated.Store(false)
+	postChunk := make([]float32, 320)
+	for i := range postChunk {
+		postChunk[i] = 0.5
+	}
+	smc.onSystemSamples(postChunk, audiocapture.FrameInfo{})
+	select {
+	case fr := <-smc.Frames():
+		if len(fr.PCM16) != 640 {
+			t.Fatalf("expected exact 640B frame after gate lift, got %d", len(fr.PCM16))
+		}
+		firstSample := int16(binary.LittleEndian.Uint16(fr.PCM16[0:2]))
+		wantFirst := float32ToInt16Sample(0.5)
+		if firstSample != wantFirst {
+			t.Fatalf("expected stale pre-gate partial cleared (first sample=%d), got %d", wantFirst, firstSample)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected exact aligned post-gate frame immediately after lifting gate")
+	}
+	if maxDurFired.Load() {
+		t.Fatal("expected OnMaxDuration still false (100+320 < 640 samples)")
+	}
+}
+
+type blockingIdleStream struct {
+	format audiocapture.Format
+	stopCh chan struct{}
+	once   sync.Once
+}
+
+func (s *blockingIdleStream) Format() audiocapture.Format { return s.format }
+func (s *blockingIdleStream) Read(dst []float32) (int, error) {
+	<-s.stopCh
+	return 0, io.EOF
+}
+func (s *blockingIdleStream) Close() error {
+	s.once.Do(func() { close(s.stopCh) })
+	return nil
+}
+
+func TestMicCapturerDisableMixedModePreservesMicFramesAndFramer(t *testing.T) {
+	if !systemAudioAllowedOnBuild() {
+		t.Skip("system audio loopback disabled on store builds")
+	}
+	backend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	mc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            backend,
+	})
+	if err != nil {
+		t.Fatalf("NewMicCapturer: %v", err)
+	}
+	defer mc.Close()
+	if err := mc.Start(1); err != nil {
+		t.Fatalf("Start(1): %v", err)
+	}
+
+	// Push 1 full frame + 120 partial mic samples into framer, and buffer system samples.
+	micSamples := make([]float32, 440) // 320 (1 full frame) + 120 (partial)
+	for i := range micSamples {
+		micSamples[i] = 0.25
+	}
+	mc.onSamples(micSamples, audiocapture.FrameInfo{})
+	mc.pushSystemSamples([]float32{0.9, 0.9, 0.9, 0.9})
+
+	if got := len(mc.frameCh); got != 1 {
+		t.Fatalf("expected 1 queued mic frame before disable, got %d", got)
+	}
+	mc.framerMu.Lock()
+	pendingBefore := mc.framer.PendingBytes()
+	mc.framerMu.Unlock()
+	if pendingBefore != 120*2 {
+		t.Fatalf("expected 240 pending bytes before disable, got %d", pendingBefore)
+	}
+
+	mc.SetIncludeSystemAudio(false)
+
+	// sysBuf must be cleared, while frameCh and framer retain all spoken mic samples.
+	mc.sysMu.Lock()
+	sysLen := mc.sysLen
+	mc.sysMu.Unlock()
+	if sysLen != 0 {
+		t.Fatalf("expected sysLen=0 after disable, got %d", sysLen)
+	}
+	if got := len(mc.frameCh); got != 1 {
+		t.Fatalf("expected queued mic frame preserved after disable, got %d", got)
+	}
+	mc.framerMu.Lock()
+	pendingAfter := mc.framer.PendingBytes()
+	mc.framerMu.Unlock()
+	if pendingAfter != pendingBefore {
+		t.Fatalf("expected framer pending bytes preserved (%d), got %d", pendingBefore, pendingAfter)
+	}
+
+	// Pushing the remaining 200 mic samples completes the second frame seamlessly.
+	rest := make([]float32, 200)
+	for i := range rest {
+		rest[i] = 0.25
+	}
+	mc.onSamples(rest, audiocapture.FrameInfo{})
+	if got := len(mc.frameCh); got != 2 {
+		t.Fatalf("expected 2 frames after completing preserved partial mic frame, got %d", got)
 	}
 }

@@ -4,7 +4,6 @@ package runtimehost
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -270,6 +269,8 @@ type acpSession struct {
 	ctx          context.Context
 	stdin        io.WriteCloser
 	reader       *bufio.Reader
+	stderr       *lockedStderrBuffer
+	provider     string
 	cancel       context.CancelFunc
 	cleanup      func()
 	waited       bool
@@ -340,8 +341,8 @@ func (c *ACPClient) startSession(ctx context.Context, caps acpProbeCaps) (*acpSe
 		cleanup()
 		return nil, err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, max: 16 * 1024}
+	stderr := &lockedStderrBuffer{max: 16 * 1024}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
 		cleanup()
@@ -349,13 +350,22 @@ func (c *ACPClient) startSession(ctx context.Context, caps acpProbeCaps) (*acpSe
 	}
 
 	return &acpSession{
-		cmd:     cmd,
-		ctx:     rctx,
-		stdin:   stdin,
-		reader:  bufio.NewReaderSize(stdout, 16*1024),
-		cancel:  cancel,
-		cleanup: cleanup,
+		cmd:      cmd,
+		ctx:      rctx,
+		stdin:    stdin,
+		reader:   bufio.NewReaderSize(stdout, 16*1024),
+		stderr:   stderr,
+		provider: c.Spec.ID,
+		cancel:   cancel,
+		cleanup:  cleanup,
 	}, nil
+}
+
+func (s *acpSession) stderrText() string {
+	if s == nil || s.stderr == nil {
+		return ""
+	}
+	return s.stderr.String()
 }
 
 func (s *acpSession) close() {
@@ -473,7 +483,8 @@ func (s *acpSession) call(method string, params any) (json.RawMessage, error) {
 		}
 		if rawIDMatches(env.ID, reqID) {
 			if env.Error != nil {
-				return nil, fmt.Errorf("cli-bridge acp %s error (%d): %s", method, env.Error.Code, env.Error.Message)
+				headline := fmt.Sprintf("cli-bridge acp %s error (%d): %s", method, env.Error.Code, env.Error.Message)
+				return nil, formatCLIBridgeErrorWithStderr(s.provider, headline, s.stderrText(), nil)
 			}
 			return env.Result, nil
 		}
@@ -486,7 +497,7 @@ func (s *acpSession) initializeAndCreateSession(workdir string) error {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "dive-makeup",
-			"version": "0.11.0",
+			"version": "0.11.1",
 		},
 	})
 	if err != nil {
@@ -554,7 +565,7 @@ func (c *ACPClient) Probe(ctx context.Context) ipc.CLIBridgeAgentStatus {
 	caps, err := c.probeCLI(ctx)
 	if err != nil {
 		st.Installed = !errors.Is(err, ErrCLIBinaryNotFound)
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	st.Installed = true
@@ -562,13 +573,13 @@ func (c *ACPClient) Probe(ctx context.Context) ipc.CLIBridgeAgentStatus {
 
 	sess, err := c.startSession(ctx, caps)
 	if err != nil {
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	defer sess.close()
 
 	if err := sess.initializeAndCreateSession(sess.cmd.Dir); err != nil {
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	if st.Version == "" {
@@ -692,7 +703,8 @@ func (c *ACPClient) Turn(ctx context.Context, modelID, prompt string, imagePNG [
 		}
 		if rawIDMatches(env.ID, reqID) {
 			if env.Error != nil {
-				return "", fmt.Errorf("cli-bridge acp session/prompt error (%d): %s", env.Error.Code, env.Error.Message)
+				headline := fmt.Sprintf("cli-bridge acp session/prompt error (%d): %s", env.Error.Code, env.Error.Message)
+				return "", formatCLIBridgeErrorWithStderr(c.Spec.ID, headline, sess.stderrText(), nil)
 			}
 			if reply.Len() == 0 {
 				var p struct {

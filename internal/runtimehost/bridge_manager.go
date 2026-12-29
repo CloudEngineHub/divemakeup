@@ -172,14 +172,17 @@ func (m *BridgeManager) Discover(allowTier2 bool) []ipc.CLIBridgeAgentStatus {
 func (m *BridgeManager) Probe(ctx context.Context, agentID, modelID string, allowTier2 bool) (CLIBridgeProbeResponse, error) {
 	id := normalizeCLIBridgeID(agentID)
 	if err := validateModelID(modelID); err != nil {
+		cbe := classifyCLIBridgeError(id, err)
 		return CLIBridgeProbeResponse{
 			SupportedOnBuild: true,
 			Agent: ipc.CLIBridgeAgentStatus{
 				ID:        id,
-				ErrorText: err.Error(),
+				ErrorKind: string(cbe.Kind),
+				ErrorText: cbe.Error(),
 			},
-			ErrorText: err.Error(),
-		}, err
+			ErrorKind: string(cbe.Kind),
+			ErrorText: cbe.Error(),
+		}, cbe
 	}
 	st, err := m.probeAgent(ctx, agentID, allowTier2)
 	resp := CLIBridgeProbeResponse{
@@ -187,9 +190,19 @@ func (m *BridgeManager) Probe(ctx context.Context, agentID, modelID string, allo
 		Agent:            st,
 	}
 	if err != nil {
-		resp.ErrorText = err.Error()
+		cbe := classifyCLIBridgeError(id, err)
+		resp.ErrorKind = string(cbe.Kind)
+		resp.ErrorText = cbe.Error()
+		if resp.Agent.ErrorText == "" {
+			resp.Agent.ErrorKind = string(cbe.Kind)
+			resp.Agent.ErrorText = cbe.Error()
+		}
+		return resp, cbe
 	}
-	return resp, err
+	if st.ErrorKind != "" {
+		resp.ErrorKind = st.ErrorKind
+	}
+	return resp, nil
 }
 
 // ExecuteTurn executes one bounded read-only CLI bridge turn tracked by RequestTag for cancellation.
@@ -210,10 +223,20 @@ func (m *BridgeManager) ExecuteTurn(ctx context.Context, req CLIBridgeTurnReques
 		ReplyText:        raw.ReplyText,
 		ModelUsed:        raw.ModelUsed,
 		RequestTag:       raw.RequestTag,
+		ErrorKind:        raw.ErrorKind,
 		ErrorText:        raw.ErrorText,
 	}
 	if raw.ErrorText != "" {
-		return resp, errors.New(raw.ErrorText)
+		kind := CLIBridgeErrorKind(raw.ErrorKind)
+		if kind == "" {
+			kind = CLIBridgeErrorProcessExit
+		}
+		return resp, &CLIBridgeError{
+			Kind:            kind,
+			Provider:        normalizeCLIBridgeID(req.AgentID),
+			Retryable:       kind == CLIBridgeErrorQuotaRateLimit || kind == CLIBridgeErrorTimeout,
+			SanitizedDetail: raw.ErrorText,
+		}
 	}
 	return resp, nil
 }
@@ -251,6 +274,7 @@ func (m *BridgeManager) discover(allowTier2 bool) []ipc.CLIBridgeAgentStatus {
 			st.Installed = true
 		}
 		if meta.Tier == 2 && !allowTier2 {
+			st.ErrorKind = string(CLIBridgeErrorUnavailable)
 			st.ErrorText = ErrCLITier2NotOptedIn.Error()
 		}
 		out = append(out, st)
@@ -261,10 +285,12 @@ func (m *BridgeManager) discover(allowTier2 bool) []ipc.CLIBridgeAgentStatus {
 func (m *BridgeManager) probeAgent(ctx context.Context, id string, allowTier2 bool) (ipc.CLIBridgeAgentStatus, error) {
 	id = normalizeCLIBridgeID(id)
 	if id == "iflow" {
-		return ipc.CLIBridgeAgentStatus{ID: id, ErrorText: ErrCLIDiscontinued.Error()}, ErrCLIDiscontinued
+		cbe := newCLIBridgeError(CLIBridgeErrorUnavailable, id, 0, false, ErrCLIDiscontinued.Error(), ErrCLIDiscontinued)
+		return ipc.CLIBridgeAgentStatus{ID: id, ErrorKind: string(cbe.Kind), ErrorText: cbe.Error()}, cbe
 	}
 	if isTier2CLIBridge(id) && !allowTier2 {
-		return ipc.CLIBridgeAgentStatus{ID: id, Tier: 2, ErrorText: ErrCLITier2NotOptedIn.Error()}, ErrCLITier2NotOptedIn
+		cbe := newCLIBridgeError(CLIBridgeErrorUnavailable, id, 0, false, ErrCLITier2NotOptedIn.Error(), ErrCLITier2NotOptedIn)
+		return ipc.CLIBridgeAgentStatus{ID: id, Tier: 2, ErrorKind: string(cbe.Kind), ErrorText: cbe.Error()}, cbe
 	}
 	switch id {
 	case "codex":
@@ -279,8 +305,9 @@ func (m *BridgeManager) probeAgent(ctx context.Context, id string, allowTier2 bo
 	default:
 		spec, ok := acpAgentSpecs[id]
 		if !ok {
-			err := fmt.Errorf("cli-bridge: unsupported agent %q", id)
-			return ipc.CLIBridgeAgentStatus{ID: id, ErrorText: err.Error()}, err
+			rawErr := fmt.Errorf("cli-bridge: unsupported agent %q", id)
+			cbe := newCLIBridgeError(CLIBridgeErrorUnavailable, id, 0, false, rawErr.Error(), rawErr)
+			return ipc.CLIBridgeAgentStatus{ID: id, ErrorKind: string(cbe.Kind), ErrorText: cbe.Error()}, cbe
 		}
 		c := &ACPClient{Spec: spec, BinaryPath: m.binOverride(id), Timeout: m.timeout()}
 		return c.Probe(ctx), nil
@@ -338,10 +365,18 @@ func randomRequestTag() string {
 // Handle processes one sanitized ipc.CLIBridgeRequest fail-closed.
 func (m *BridgeManager) Handle(ctx context.Context, req ipc.CLIBridgeRequest) ipc.CLIBridgeResponse {
 	if len(req.ImagePNG) > ipc.MaxCLIBridgeImageBytes {
-		return ipc.CLIBridgeResponse{SupportedOnBuild: true, ErrorText: fmt.Sprintf("cli-bridge: image exceeds %d bytes", ipc.MaxCLIBridgeImageBytes)}
+		return ipc.CLIBridgeResponse{
+			SupportedOnBuild: true,
+			ErrorKind:        string(CLIBridgeErrorProtocol),
+			ErrorText:        fmt.Sprintf("cli-bridge: image exceeds %d bytes", ipc.MaxCLIBridgeImageBytes),
+		}
 	}
 	if len(req.ImagePNG) > 0 && !req.PrivacyCertified {
-		return ipc.CLIBridgeResponse{SupportedOnBuild: true, ErrorText: "cli-bridge: image attachment refused (privacy exclusion not certified)"}
+		return ipc.CLIBridgeResponse{
+			SupportedOnBuild: true,
+			ErrorKind:        string(CLIBridgeErrorProtocol),
+			ErrorText:        "cli-bridge: image attachment refused (privacy exclusion not certified)",
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
@@ -352,17 +387,29 @@ func (m *BridgeManager) Handle(ctx context.Context, req ipc.CLIBridgeRequest) ip
 		}
 
 	case "probe":
+		id := normalizeCLIBridgeID(req.AgentID)
 		st, err := m.probeAgent(ctx, req.AgentID, req.AllowTier2OptIn)
+		if st.ErrorText != "" && st.ErrorKind == "" {
+			if cbe := classifyCLIBridgeMessage(id, st.ErrorText); cbe != nil {
+				st.ErrorKind = string(cbe.Kind)
+				st.ErrorText = cbe.Error()
+			}
+		}
 		resp := ipc.CLIBridgeResponse{
 			SupportedOnBuild: true,
 			Agents:           []ipc.CLIBridgeAgentStatus{st},
 		}
 		if err != nil {
-			resp.ErrorText = err.Error()
+			cbe := classifyCLIBridgeError(id, err)
+			resp.ErrorKind = string(cbe.Kind)
+			resp.ErrorText = cbe.Error()
+		} else if st.ErrorKind != "" {
+			resp.ErrorKind = st.ErrorKind
 		}
 		return resp
 
 	case "turn":
+		id := normalizeCLIBridgeID(req.AgentID)
 		tag := strings.TrimSpace(req.RequestTag)
 		if tag == "" {
 			tag = randomRequestTag()
@@ -371,7 +418,13 @@ func (m *BridgeManager) Handle(ctx context.Context, req ipc.CLIBridgeRequest) ip
 		turnID, err := m.registerActive(tag, cancel)
 		if err != nil {
 			cancel()
-			return ipc.CLIBridgeResponse{SupportedOnBuild: true, RequestTag: tag, ErrorText: err.Error()}
+			cbe := classifyCLIBridgeError(id, err)
+			return ipc.CLIBridgeResponse{
+				SupportedOnBuild: true,
+				RequestTag:       tag,
+				ErrorKind:        string(cbe.Kind),
+				ErrorText:        cbe.Error(),
+			}
 		}
 		defer func() {
 			m.removeActive(tag, turnID)
@@ -379,10 +432,12 @@ func (m *BridgeManager) Handle(ctx context.Context, req ipc.CLIBridgeRequest) ip
 		}()
 		reply, err := m.runTurn(turnCtx, req)
 		if err != nil {
+			cbe := classifyCLIBridgeError(id, err)
 			return ipc.CLIBridgeResponse{
 				SupportedOnBuild: true,
 				RequestTag:       tag,
-				ErrorText:        err.Error(),
+				ErrorKind:        string(cbe.Kind),
+				ErrorText:        cbe.Error(),
 			}
 		}
 		return ipc.CLIBridgeResponse{
@@ -395,13 +450,22 @@ func (m *BridgeManager) Handle(ctx context.Context, req ipc.CLIBridgeRequest) ip
 	case "cancel":
 		tag := strings.TrimSpace(req.RequestTag)
 		if tag == "" {
-			return ipc.CLIBridgeResponse{SupportedOnBuild: true, ErrorText: "cli-bridge: request_tag required for cancel"}
+			return ipc.CLIBridgeResponse{
+				SupportedOnBuild: true,
+				ErrorKind:        string(CLIBridgeErrorProtocol),
+				ErrorText:        "cli-bridge: request_tag required for cancel",
+			}
 		}
 		m.cancelTag(tag)
 		return ipc.CLIBridgeResponse{SupportedOnBuild: true, RequestTag: tag}
 
 	default:
-		return ipc.CLIBridgeResponse{SupportedOnBuild: true, ErrorText: fmt.Sprintf("cli-bridge: unknown action %q", req.Action)}
+		msg := sanitizeAndTruncateBridgeText(fmt.Sprintf("cli-bridge: unknown action %q", req.Action), maxBridgeErrorDetailRunes)
+		return ipc.CLIBridgeResponse{
+			SupportedOnBuild: true,
+			ErrorKind:        string(CLIBridgeErrorProtocol),
+			ErrorText:        msg,
+		}
 	}
 }
 
@@ -427,7 +491,16 @@ func ExecutePlannerCLIBridgeWithImage(ctx context.Context, agentID, modelID, pro
 		AllowTier2OptIn:  allowTier2,
 	})
 	if resp.ErrorText != "" {
-		return "", errors.New(resp.ErrorText)
+		kind := CLIBridgeErrorKind(resp.ErrorKind)
+		if kind == "" {
+			kind = CLIBridgeErrorProcessExit
+		}
+		return "", &CLIBridgeError{
+			Kind:            kind,
+			Provider:        normalizeCLIBridgeID(agentID),
+			Retryable:       kind == CLIBridgeErrorQuotaRateLimit || kind == CLIBridgeErrorTimeout,
+			SanitizedDetail: resp.ErrorText,
+		}
 	}
 	if strings.TrimSpace(resp.ReplyText) == "" {
 		return "", errors.New("cli-bridge: empty reply from planner CLI bridge")

@@ -19,6 +19,10 @@ func CLIBridgeSupportedOnBuild() bool {
 	return false
 }
 
+func classifyBuildSpecificBridgeSentinel(_ error) (CLIBridgeErrorKind, bool) {
+	return "", false
+}
+
 // BridgeManager is a compile-time fail-closed stub on Store builds (zero os/exec imports).
 type BridgeManager struct{}
 
@@ -38,8 +42,10 @@ func (m *BridgeManager) Probe(_ context.Context, agentID, _ string, _ bool) (CLI
 		SupportedOnBuild: false,
 		Agent: ipc.CLIBridgeAgentStatus{
 			ID:        agentID,
+			ErrorKind: string(CLIBridgeErrorUnavailable),
 			ErrorText: ErrCLIBridgeUnsupportedOnStore.Error(),
 		},
+		ErrorKind: string(CLIBridgeErrorUnavailable),
 		ErrorText: ErrCLIBridgeUnsupportedOnStore.Error(),
 	}, ErrCLIBridgeUnsupportedOnStore
 }
@@ -49,6 +55,7 @@ func (m *BridgeManager) ExecuteTurn(_ context.Context, req CLIBridgeTurnRequest)
 	return CLIBridgeTurnResponse{
 		SupportedOnBuild: false,
 		RequestTag:       req.RequestTag,
+		ErrorKind:        string(CLIBridgeErrorUnavailable),
 		ErrorText:        ErrCLIBridgeUnsupportedOnStore.Error(),
 	}, ErrCLIBridgeUnsupportedOnStore
 }
@@ -66,6 +73,7 @@ func (m *BridgeManager) Handle(_ context.Context, req ipc.CLIBridgeRequest) ipc.
 	return ipc.CLIBridgeResponse{
 		SupportedOnBuild: false,
 		RequestTag:       req.RequestTag,
+		ErrorKind:        string(CLIBridgeErrorUnavailable),
 		ErrorText:        ErrCLIBridgeUnsupportedOnStore.Error(),
 	}
 }

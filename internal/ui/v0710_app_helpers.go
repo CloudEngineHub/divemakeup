@@ -619,48 +619,72 @@ func (a *DesktopApp) retryLiveSessionWithDraftSync(ctx context.Context, focusSet
 				}
 				return err
 			}
-			clearedHosts := make(map[config.SecretKey]string, len(draft.staleHosts))
+			var clearedHosts map[config.SecretKey]string
+			var savedKeys []savedKeyCommit
+			var cfgCommitted bool
 			var saveErr error
-			if a.Settings.OnClearKey != nil {
-				for _, sk := range hostBoundSecretSlotOrder {
-					newOrigin, ok := draft.staleHosts[sk]
-					if !ok {
-						continue
-					}
-					if err := a.Settings.OnClearKey(sk); err != nil {
-						saveErr = err
-						break
-					}
-					clearedHosts[sk] = newOrigin
-				}
+			if a.Settings.OnCommitSettings != nil {
+				res := a.Settings.OnCommitSettings(SettingsCommitRequest{
+					Config:     draft.cfg,
+					StaleHosts: draft.staleHosts,
+					StagedKeys: draft.stagedKeys,
+				})
+				clearedHosts = res.ClearedHosts
+				savedKeys = res.SavedKeys
+				cfgCommitted = res.ConfigCommitted
+				saveErr = res.Err
+			} else if a.Settings.OnSaveConfig == nil && a.Settings.OnSaveKey == nil && a.Settings.OnClearKey == nil {
+				res := a.Core.CommitSettingsTransaction(SettingsCommitRequest{
+					Config:     draft.cfg,
+					StaleHosts: draft.staleHosts,
+					StagedKeys: draft.stagedKeys,
+				})
+				clearedHosts = res.ClearedHosts
+				savedKeys = res.SavedKeys
+				cfgCommitted = res.ConfigCommitted
+				saveErr = res.Err
 			} else {
-				for sk, newOrigin := range draft.staleHosts {
-					clearedHosts[sk] = newOrigin
-				}
-			}
-			cfgCommitted := false
-			if saveErr == nil {
-				if a.Settings.OnSaveConfig != nil {
-					saveErr = a.Settings.OnSaveConfig(draft.cfg)
+				clearedHosts = make(map[config.SecretKey]string, len(draft.staleHosts))
+				if a.Settings.OnClearKey != nil {
+					for _, sk := range hostBoundSecretSlotOrder {
+						newOrigin, ok := draft.staleHosts[sk]
+						if !ok {
+							continue
+						}
+						if err := a.Settings.OnClearKey(sk); err != nil {
+							saveErr = err
+							break
+						}
+						clearedHosts[sk] = newOrigin
+					}
 				} else {
-					_, _, saveErr = a.Core.SaveConfig(draft.cfg)
+					for sk, newOrigin := range draft.staleHosts {
+						clearedHosts[sk] = newOrigin
+					}
 				}
-				cfgCommitted = saveErr == nil
-			}
-			savedKeys := make([]savedKeyCommit, 0, len(draft.stagedKeys))
-			if saveErr == nil {
-				for _, entry := range draft.stagedKeys {
-					var kErr error
-					if a.Settings.OnSaveKey != nil {
-						kErr = a.Settings.OnSaveKey(entry.Key, entry.Raw)
+				if saveErr == nil {
+					if a.Settings.OnSaveConfig != nil {
+						saveErr = a.Settings.OnSaveConfig(draft.cfg)
 					} else {
-						kErr = a.Core.SaveAPIKey(entry.Key, entry.Raw)
+						_, _, saveErr = a.Core.SaveConfig(draft.cfg)
 					}
-					if kErr != nil {
-						saveErr = kErr
-						break
+					cfgCommitted = saveErr == nil
+				}
+				savedKeys = make([]savedKeyCommit, 0, len(draft.stagedKeys))
+				if saveErr == nil {
+					for _, entry := range draft.stagedKeys {
+						var kErr error
+						if a.Settings.OnSaveKey != nil {
+							kErr = a.Settings.OnSaveKey(entry.Key, entry.Raw)
+						} else {
+							kErr = a.Core.SaveAPIKey(entry.Key, entry.Raw)
+						}
+						if kErr != nil {
+							saveErr = kErr
+							break
+						}
+						savedKeys = append(savedKeys, savedKeyCommit{Key: entry.Key, Digest: entry.Digest})
 					}
-					savedKeys = append(savedKeys, savedKeyCommit{Key: entry.Key, Digest: entry.Digest})
 				}
 			}
 			draftCopy := draft

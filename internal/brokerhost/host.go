@@ -97,9 +97,11 @@ type HostedBroker struct {
 	lastCfgStamp   cfgFileStamp
 	cfgEverExisted bool
 
-	mu       sync.Mutex
-	closed   bool
-	closeErr error
+	mu        sync.Mutex
+	closed    bool
+	closeErr  error
+	closeOnce sync.Once
+	closeDone chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -145,6 +147,7 @@ func Start(ctx context.Context, cfg HostedConfig) (*HostedBroker, error) {
 		logger:        logger,
 		allowedBinDir: allowedBinDir,
 		nowFn:         cfg.NowFn,
+		closeDone:     make(chan struct{}),
 		ctx:           hostCtx,
 		cancel:        cancel,
 	}
@@ -770,8 +773,22 @@ func (h *HostedBroker) startConfigPollLoop() {
 	}()
 }
 
-// Close drains the broker, stops background loops and the takeover watcher, closes IPC/observers/store,
-// and cleans up any broker-owned temporary socket directory. Safe to call multiple times.
+// CloseDone returns a channel that is closed once the broker host has completed ordered
+// shutdown: draining the broker, stopping IPC/watcher/background goroutines, closing observers
+// and the SQLite store (releasing its LOCK_EX flock), and removing any owned socket directory.
+func (h *HostedBroker) CloseDone() <-chan struct{} {
+	if h == nil || h.closeDone == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return h.closeDone
+}
+
+// Close initiates ordered shutdown of the broker host and waits until shutdown completes or
+// ctx expires. Safe to call multiple times concurrently. If ctx expires before shutdown finishes,
+// shutdown continues cleanly in the background and closes CloseDone() only after all goroutines
+// have exited and the SQLite store lock is released.
 func (h *HostedBroker) Close(ctx context.Context) error {
 	if h == nil {
 		return nil
@@ -779,45 +796,52 @@ func (h *HostedBroker) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	h.mu.Lock()
-	if h.closed {
+	h.closeOnce.Do(func() {
+		if h.closeDone == nil {
+			h.closeDone = make(chan struct{})
+		}
+		h.mu.Lock()
+		h.closed = true
+		h.mu.Unlock()
+		go h.runShutdown()
+	})
+	select {
+	case <-h.closeDone:
+		h.mu.Lock()
 		err := h.closeErr
 		h.mu.Unlock()
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	h.closed = true
-	h.mu.Unlock()
+}
 
+func (h *HostedBroker) runShutdown() {
 	var errs []error
+	// (1) Begin broker drain and revoke active leases/epochs.
 	if h.broker != nil {
 		timing := h.broker.BeginDrainAndShutdown(domain.RevokeAppShutdownUpdate, "brokerhost close")
 		if timing.CleanupErr != nil {
 			errs = append(errs, timing.CleanupErr)
 		}
 	}
+	// (2) Cancel host context so background loops and takeover watcher begin unwinding.
 	if h.cancel != nil {
 		h.cancel()
 	}
-
-	waitDone := make(chan struct{})
-	go func() {
-		if h.watcherStarted && h.watcher != nil {
-			h.watcher.Wait()
-		}
-		h.bgWG.Wait()
-		close(waitDone)
-	}()
-	select {
-	case <-waitDone:
-	case <-ctx.Done():
-		errs = append(errs, ctx.Err())
-	}
-
+	// (3) Close IPC daemon listener and active connections FIRST to wake any blocked handlers.
 	if h.daemon != nil {
 		if err := h.daemon.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
+	// (4) Wait for takeover watcher and all background goroutines to exit cleanly.
+	if h.watcherStarted && h.watcher != nil {
+		h.watcher.Wait()
+	}
+	h.bgWG.Wait()
+	// (5) Only after all goroutines have exited, close observers, release SQLite flock,
+	// and remove our unique per-instance socket subdirectory.
 	if h.ownsLockObs && h.lockObs != nil {
 		h.lockObs.Close()
 	}
@@ -834,11 +858,12 @@ func (h *HostedBroker) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	// (6) Publish final error and signal CloseDone().
 	joined := errors.Join(errs...)
 	h.mu.Lock()
 	h.closeErr = joined
 	h.mu.Unlock()
-	return joined
+	close(h.closeDone)
 }
 
 // Broker returns the hosted SafetyBroker instance.

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -34,16 +35,9 @@ type V042KeyVault struct {
 	lastCloudStrategy config.DecisionStrategy
 }
 
-type stagedKeyEntry struct {
-	Key    config.SecretKey
-	Raw    []byte
-	Digest [32]byte
-}
+type stagedKeyEntry = StagedKeyEntry
 
-type savedKeyCommit struct {
-	Key    config.SecretKey
-	Digest [32]byte
-}
+type savedKeyCommit = SavedKeyCommit
 
 func zeroStagedKeys(entries []stagedKeyEntry) {
 	for i := range entries {
@@ -424,7 +418,7 @@ func applySettingsRetryCommitUI(
 		return
 	}
 	genMatch := st.saveGen.Load() == draft.saveGen && st.syncGen.Load() == draft.syncGen
-	if st.V030 != nil && st.V030.lastHostBySlot != nil {
+	if genMatch && st.V030 != nil && st.V030.lastHostBySlot != nil {
 		for sk, orig := range clearedHosts {
 			st.V030.lastHostBySlot[sk] = orig
 		}
@@ -514,7 +508,25 @@ func (st *SettingsState) SaveSlotKeyFromDraft(sk config.SecretKey) error {
 		}
 	}
 	advisory := config.CheckAPIKeyPrefixAdvisory(sk, raw)
-	if st.OnSaveKey != nil {
+	if st.OnCommitSettings != nil {
+		var expected map[config.SecretKey]string
+		if slices.Contains(hostBoundSecretSlotOrder, sk) {
+			if orig := normalizedOriginFromURL(st.currentURLForSlot(sk)); orig != "" {
+				expected = map[config.SecretKey]string{sk: orig}
+			}
+		}
+		res := st.OnCommitSettings(SettingsCommitRequest{
+			KeyOnly:         true,
+			ExpectedOrigins: expected,
+			StagedKeys: []StagedKeyEntry{
+				{Key: sk, Raw: bytes.Clone(raw), Digest: sha256.Sum256(raw)},
+			},
+		})
+		if res.Err != nil {
+			st.setFeedback(localizedSettingsError(lang, res.Err), true)
+			return res.Err
+		}
+	} else if st.OnSaveKey != nil {
 		if err := st.OnSaveKey(sk, raw); err != nil {
 			st.setFeedback(localizedSettingsError(lang, err), true)
 			return err
@@ -537,6 +549,42 @@ func (st *SettingsState) SaveSlotKeyFromDraft(sk config.SecretKey) error {
 		st.setFeedback(c.SettingsKeySaved, false)
 	}
 	return nil
+}
+
+func (st *SettingsState) clearSlotKeyFromUI(sk config.SecretKey, clearRemote bool, c Copy) {
+	if st == nil || sk == "" {
+		return
+	}
+	st.clearDraftForSlot(sk)
+	if !clearRemote {
+		return
+	}
+	if st.OnCommitSettings != nil {
+		res := st.OnCommitSettings(SettingsCommitRequest{
+			KeyOnly:    true,
+			DeleteKeys: []config.SecretKey{sk},
+		})
+		if res.Err != nil {
+			st.setFeedback(localizedSettingsError(st.Lang.Get(), res.Err), true)
+			return
+		}
+	} else if st.OnClearKey != nil {
+		if err := st.OnClearKey(sk); err != nil {
+			st.setFeedback(localizedSettingsError(st.Lang.Get(), err), true)
+			return
+		}
+	}
+	if st.KeyVault != nil {
+		if sig := st.KeyVault.Configured[sk]; sig != nil {
+			sig.Set(false)
+		}
+	}
+	st.credRev.Add(1)
+	st.decCredRev.Add(1)
+	st.planCredRev.Add(1)
+	st.invalidateAllProbes()
+	st.refreshAllKeyStatuses()
+	st.setFeedback(c.SettingsKeyNotSet, false)
 }
 
 func (st *SettingsState) currentURLForSlot(sk config.SecretKey) string {
@@ -4023,22 +4071,7 @@ func renderVendorKeyVaultSubTab(state *SettingsState, c Copy) {
 						}
 						if saved || hasDraft {
 							ui.Row().Style(styleGhostPillBtn, s.NoShrink(true)).Label(c.SettingsClearKey + " " + vendorName).OnClick(func() {
-								state.clearDraftForSlot(e.Key)
-								if state.OnClearKey != nil && saved {
-									if err := state.OnClearKey(e.Key); err != nil {
-										state.setFeedback(localizedSettingsError(state.Lang.Get(), err), true)
-										return
-									}
-									if sig := state.KeyVault.Configured[e.Key]; sig != nil {
-										sig.Set(false)
-									}
-									state.credRev.Add(1)
-									state.decCredRev.Add(1)
-									state.planCredRev.Add(1)
-									state.invalidateAllProbes()
-									state.refreshAllKeyStatuses()
-									state.setFeedback(c.SettingsKeyNotSet, false)
-								}
+								state.clearSlotKeyFromUI(e.Key, saved && (state.OnCommitSettings != nil || state.OnClearKey != nil), c)
 							}).Children(func() {
 								ui.Text(c.SettingsClearKey).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkSecondary), s.NoWrap(true))
 							})
@@ -4091,17 +4124,7 @@ func renderOptionalLocalTokenRow(state *SettingsState, lang Language, c Copy, la
 			})
 			if saved {
 				ui.Row().Style(styleGhostPillBtn, s.NoShrink(true)).Label(labelPrefix + " · " + c.SettingsClearKey).OnClick(func() {
-					state.clearDraftForSlot(slot)
-					if state.OnClearKey != nil {
-						if err := state.OnClearKey(slot); err != nil {
-							state.setFeedback(localizedSettingsError(state.Lang.Get(), err), true)
-							return
-						}
-					}
-					state.credRev.Add(1)
-					state.invalidateAllProbes()
-					state.refreshAllKeyStatuses()
-					state.setFeedback(c.SettingsKeyNotSet, false)
+					state.clearSlotKeyFromUI(slot, true, c)
 				}).Children(func() {
 					ui.Text(c.SettingsClearKey).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkSecondary), s.NoWrap(true))
 				})
@@ -4203,19 +4226,7 @@ func renderRoleKeyBlock(ctx *ui.Context, state *SettingsState, lang Language, c 
 			})
 			if opt.showClearKey && opt.slot != "" && opt.status.Kind == credDedicated {
 				ui.Row().Style(styleGhostPillBtn, s.NoShrink(true)).Label(c.SettingsClearKey).OnClick(func() {
-					state.clearDraftForSlot(opt.slot)
-					if state.OnClearKey != nil {
-						if err := state.OnClearKey(opt.slot); err != nil {
-							state.setFeedback(localizedSettingsError(state.Lang.Get(), err), true)
-							return
-						}
-					}
-					state.credRev.Add(1)
-					state.decCredRev.Add(1)
-					state.planCredRev.Add(1)
-					state.invalidateAllProbes()
-					state.refreshAllKeyStatuses()
-					state.setFeedback(c.SettingsKeyNotSet, false)
+					state.clearSlotKeyFromUI(opt.slot, true, c)
 				}).Children(func() {
 					ui.Text(c.SettingsClearKey).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkSecondary), s.NoWrap(true))
 				})

@@ -46,6 +46,25 @@ func CLIBridgeSupportedOnBuild() bool {
 	return true
 }
 
+func classifyBuildSpecificBridgeSentinel(err error) (CLIBridgeErrorKind, bool) {
+	switch {
+	case errors.Is(err, ErrCLIVisionUnsupported):
+		return CLIBridgeErrorVisionUnsupported, true
+	case errors.Is(err, ErrCLIPermissionViolation),
+		errors.Is(err, ErrCLIOutputTooLarge),
+		errors.Is(err, ErrCLITruncatedTurn):
+		return CLIBridgeErrorProtocol, true
+	case errors.Is(err, ErrCLIBinaryNotFound),
+		errors.Is(err, ErrCLIToolLockUnsupported),
+		errors.Is(err, ErrCLITier2NotOptedIn),
+		errors.Is(err, ErrCLIDiscontinued),
+		errors.Is(err, ErrCLIModelUnsupported):
+		return CLIBridgeErrorUnavailable, true
+	default:
+		return "", false
+	}
+}
+
 const (
 	maxCLIOutputBytes = 512 * 1024
 	defaultCLITimeout = 45 * time.Second
@@ -292,11 +311,7 @@ func probeCLIVersion(ctx context.Context, resolvedBin string) string {
 		return ""
 	}
 	for _, line := range strings.Split(out, "\n") {
-		t := strings.TrimSpace(line)
-		if t != "" {
-			if len(t) > 96 {
-				t = t[:96]
-			}
+		if t := sanitizeAndTruncateBridgeText(line, maxBridgeVersionRunes); t != "" {
 			return t
 		}
 	}
@@ -336,34 +351,6 @@ func writeJSONLine(w io.Writer, msg any) error {
 	raw = append(raw, '\n')
 	_, err = w.Write(raw)
 	return err
-}
-
-func isImageUnsupportedError(msg string) bool {
-	low := strings.ToLower(strings.TrimSpace(msg))
-	if low == "" {
-		return false
-	}
-	hasModality := false
-	for _, kw := range []string{"image", "vision", "multimodal", "attachment", "mime"} {
-		if strings.Contains(low, kw) {
-			hasModality = true
-			break
-		}
-	}
-	if !hasModality {
-		return false
-	}
-	for _, kw := range []string{
-		"not support", "unsupported", "doesn't support", "does not support",
-		"cannot accept", "cannot process", "not allowed", "unknown field",
-		"unexpected field", "unrecognized", "invalid", "no vision",
-		"text-only", "text only",
-	} {
-		if strings.Contains(low, kw) {
-			return true
-		}
-	}
-	return false
 }
 
 // CodexReadOnlyArgs returns the ADR-0006 mandatory read-only arguments for official codex CLI:
@@ -436,7 +423,7 @@ func (b *ClaudeCLIBridge) Probe(ctx context.Context) ipc.CLIBridgeAgentStatus {
 	caps, err := b.probeDetailed(ctx)
 	if err != nil {
 		st.Installed = !errors.Is(err, ErrCLIBinaryNotFound)
-		st.ErrorText = err.Error()
+		applyBridgeErrorToStatus(&st, err)
 		return st
 	}
 	st.Installed = true
@@ -561,8 +548,9 @@ func (b *ClaudeCLIBridge) runTextTurn(ctx context.Context, caps claudeProbeCaps,
 	if err != nil {
 		return "", err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, max: 16 * 1024}
+	var stderr lockedStderrBuffer
+	stderr.max = 16 * 1024
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -575,7 +563,8 @@ func (b *ClaudeCLIBridge) runTextTurn(ctx context.Context, caps claudeProbeCaps,
 		return "", ErrCLIOutputTooLarge
 	}
 	if waitErr != nil {
-		return "", fmt.Errorf("cli-bridge claude exited with error: %w", waitErr)
+		headline := fmt.Sprintf("cli-bridge claude exited with error: %v", waitErr)
+		return "", formatCLIBridgeErrorWithStderr("claude", headline, stderr.String(), waitErr)
 	}
 	var parsed struct {
 		Result string `json:"result"`
@@ -636,8 +625,9 @@ func (b *ClaudeCLIBridge) runStreamJSONTurn(ctx context.Context, caps claudeProb
 	if err != nil {
 		return "", err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, max: 16 * 1024}
+	var stderr lockedStderrBuffer
+	stderr.max = 16 * 1024
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -679,6 +669,9 @@ func (b *ClaudeCLIBridge) runStreamJSONTurn(ctx context.Context, caps claudeProb
 		line, err := readBoundedLine(reader, maxCLIOutputBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if errText := stderr.String(); strings.TrimSpace(errText) != "" {
+					return "", formatCLIBridgeErrorWithStderr("claude", ErrCLITruncatedTurn.Error(), errText, ErrCLITruncatedTurn)
+				}
 				return "", ErrCLITruncatedTurn
 			}
 			return "", err
@@ -736,7 +729,7 @@ func (b *ClaudeCLIBridge) runStreamJSONTurn(ctx context.Context, caps claudeProb
 				if detail == "" {
 					detail = evt.Subtype
 				}
-				return "", fmt.Errorf("cli-bridge claude stream-json error: %s", detail)
+				return "", formatCLIBridgeErrorWithStderr("claude", fmt.Sprintf("cli-bridge claude stream-json error: %s", detail), stderr.String(), nil)
 			}
 			if t := strings.TrimSpace(evt.Result); t != "" {
 				return t, nil
@@ -747,6 +740,36 @@ func (b *ClaudeCLIBridge) runStreamJSONTurn(ctx context.Context, caps claudeProb
 			return strings.TrimSpace(assistantText.String()), nil
 		}
 	}
+}
+
+type lockedStderrBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (l *lockedStderrBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rem := l.max - l.buf.Len()
+	if rem <= 0 {
+		return origLen, nil
+	}
+	if len(p) > rem {
+		p = p[:rem]
+	}
+	_, err := l.buf.Write(p)
+	if err != nil {
+		return 0, err
+	}
+	return origLen, nil
+}
+
+func (l *lockedStderrBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 type limitedWriter struct {

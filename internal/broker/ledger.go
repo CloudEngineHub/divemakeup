@@ -351,6 +351,144 @@ func (l *InputLedger) HasOwned() bool {
 	return false
 }
 
+// PendingTargets returns fresh maps of key and button names to their current ownership generation
+// for every entry that still requires release.
+func (l *InputLedger) PendingTargets() (keys map[string]uint64, buttons map[string]uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for name, e := range l.ownedKeys {
+		if e.State.needsRelease() {
+			if keys == nil {
+				keys = make(map[string]uint64)
+			}
+			keys[name] = e.Generation
+		}
+	}
+	for name, e := range l.ownedButtons {
+		if e.State.needsRelease() {
+			if buttons == nil {
+				buttons = make(map[string]uint64)
+			}
+			buttons[name] = e.Generation
+		}
+	}
+	return keys, buttons
+}
+
+// Persist writes the current ledger snapshot to disk when snapshotPath is configured.
+func (l *InputLedger) Persist() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.persistLocked()
+}
+
+// ReleaseTargetsIfGeneration invokes releaseButton / releaseKey strictly for entries whose
+// current ledger generation still matches the exact snapshot in keyTargets / buttonTargets.
+// Any entry cleared or re-held with a newer generation is skipped so stale retries never release
+// newly pressed inputs.
+func (l *InputLedger) ReleaseTargetsIfGeneration(
+	epoch uint64,
+	keyTargets map[string]uint64,
+	buttonTargets map[string]uint64,
+	releaseKey func(string) error,
+	releaseButton func(string) error,
+) error {
+	type target struct {
+		name string
+		gen  uint64
+	}
+
+	l.mu.Lock()
+	var buttons []target
+	for name, wantGen := range buttonTargets {
+		entry, ok := l.ownedButtons[name]
+		if !ok || entry.Generation != wantGen || !entry.State.needsRelease() {
+			continue
+		}
+		entry.State = InputReleasePending
+		entry.UpdatedAt = time.Now().UTC()
+		l.ownedButtons[name] = entry
+		buttons = append(buttons, target{name: name, gen: wantGen})
+	}
+	var keys []target
+	for name, wantGen := range keyTargets {
+		entry, ok := l.ownedKeys[name]
+		if !ok || entry.Generation != wantGen || !entry.State.needsRelease() {
+			continue
+		}
+		entry.State = InputReleasePending
+		entry.UpdatedAt = time.Now().UTC()
+		l.ownedKeys[name] = entry
+		keys = append(keys, target{name: name, gen: wantGen})
+	}
+	if len(buttons) == 0 && len(keys) == 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	if epoch > l.epoch {
+		l.epoch = epoch
+	}
+	sort.Slice(buttons, func(i, j int) bool { return buttons[i].name < buttons[j].name })
+	sort.Slice(keys, func(i, j int) bool { return keys[i].name < keys[j].name })
+	l.mu.Unlock()
+
+	var errs []error
+	for _, bt := range buttons {
+		l.mu.Lock()
+		cur, ok := l.ownedButtons[bt.name]
+		match := ok && cur.Generation == bt.gen && cur.State.needsRelease()
+		l.mu.Unlock()
+		if !match {
+			continue
+		}
+		if releaseButton == nil {
+			errs = append(errs, fmt.Errorf("ledger: missing button releaser for %q", bt.name))
+			continue
+		}
+		if err := releaseButton(bt.name); err != nil {
+			errs = append(errs, fmt.Errorf("ledger: release button %q: %w", bt.name, err))
+			continue
+		}
+		l.mu.Lock()
+		if cur, ok := l.ownedButtons[bt.name]; ok && cur.Generation == bt.gen {
+			delete(l.ownedButtons, bt.name)
+		}
+		l.mu.Unlock()
+	}
+
+	for _, kt := range keys {
+		l.mu.Lock()
+		cur, ok := l.ownedKeys[kt.name]
+		match := ok && cur.Generation == kt.gen && cur.State.needsRelease()
+		l.mu.Unlock()
+		if !match {
+			continue
+		}
+		if releaseKey == nil {
+			errs = append(errs, fmt.Errorf("ledger: missing key releaser for %q", kt.name))
+			continue
+		}
+		if err := releaseKey(kt.name); err != nil {
+			errs = append(errs, fmt.Errorf("ledger: release key %q: %w", kt.name, err))
+			continue
+		}
+		l.mu.Lock()
+		if cur, ok := l.ownedKeys[kt.name]; ok && cur.Generation == kt.gen {
+			delete(l.ownedKeys, kt.name)
+		}
+		l.mu.Unlock()
+	}
+
+	l.mu.Lock()
+	persistErr := l.persistLocked()
+	l.mu.Unlock()
+
+	if len(errs) == 0 {
+		return persistErr
+	}
+	return errors.Join(errors.Join(errs...), persistErr)
+}
+
 // ReleaseOwned invokes releaseButton / releaseKey strictly for inputs owned or indeterminate
 // by this app. Entries are ONLY deleted if a non-nil releaser succeeds AND the entry generation
 // has not advanced. User-held keys are untouched.

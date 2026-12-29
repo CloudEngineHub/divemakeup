@@ -209,6 +209,27 @@ func (c *PlaybackClock) IsEchoSuppressed() bool {
 	return !tailUntil.IsZero() && c.nowFn().Before(tailUntil)
 }
 
+// IsSpeechEchoSuppressedWithExtraTail reports whether the speech output timeline (ignoring
+// short UI chimes) is currently speaking or within its speech echo-decay tail extended by extra.
+// Negative extra clamps to 0.
+func (c *PlaybackClock) IsSpeechEchoSuppressedWithExtraTail(extra time.Duration) bool {
+	if c == nil {
+		return false
+	}
+	if extra < 0 {
+		extra = 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.speaking {
+		return true
+	}
+	if c.speechTailUntil.IsZero() {
+		return false
+	}
+	return c.nowFn().Before(c.speechTailUntil.Add(extra))
+}
+
 // LastPlayedBeforeStop returns the recorded heard duration from the most recent OnStop call.
 func (c *PlaybackClock) LastPlayedBeforeStop() time.Duration {
 	c.mu.RLock()
