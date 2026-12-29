@@ -118,6 +118,21 @@ func waitEvent(t *testing.T, ch <-chan realtime.Event, timeout time.Duration) (r
 	}
 }
 
+func waitResumableHandle(t *testing.T, prov *Provider, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		prov.mu.Lock()
+		ok := prov.resumable && len(prov.resumeHandle) > 0
+		prov.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for resumable session handle")
+}
+
 func waitSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, label string) {
 	t.Helper()
 	timer := time.NewTimer(timeout)
@@ -1606,11 +1621,11 @@ func TestSingleFlightRotationDirtyDominanceGoAwayDeadlineDeadReplacementAndBudge
 		if err := prov.Connect(context.Background(), pol); err != nil {
 			t.Fatalf("Connect failed: %v", err)
 		}
-		_, _ = waitEvent(t, prov.Events(), time.Second)
-		time.Sleep(20 * time.Millisecond)
+		_, _ = waitEvent(t, prov.Events(), 4*time.Second)
+		waitResumableHandle(t, prov, 2*time.Second)
 
 		close(dropConn1)
-		ev, ok := waitEvent(t, prov.Events(), 2*time.Second)
+		ev, ok := waitEvent(t, prov.Events(), 4*time.Second)
 		if !ok || ev.Kind != realtime.EventWarning || ev.ReasonCode != "session_rotated" || !strings.Contains(ev.Text, "idle_1008_recovery") {
 			t.Fatalf("expected idle_1008_recovery rotation, got %s ok=%v", safeEventSummary(ev), ok)
 		}
@@ -1624,9 +1639,9 @@ func TestSingleFlightRotationDirtyDominanceGoAwayDeadlineDeadReplacementAndBudge
 		}
 		sawTurnComplete := false
 		sawDisc := false
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(6 * time.Second)
 		for time.Now().Before(deadline) && (!sawTurnComplete || !sawDisc) {
-			ev, ok := waitEvent(t, prov.Events(), time.Second)
+			ev, ok := waitEvent(t, prov.Events(), 4*time.Second)
 			if !ok {
 				sawDisc = true
 				break

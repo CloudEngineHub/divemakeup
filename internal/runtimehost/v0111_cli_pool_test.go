@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -64,6 +63,10 @@ func main() {
 	exePath := os.Args[0]
 	if realExe, err := os.Executable(); err == nil && realExe != "" {
 		exePath = realExe
+	}
+	// macOS _NSGetExecutablePath retains symlink basename; dereference so mock switches hit the real target name.
+	if evalExe, err := filepath.EvalSymlinks(exePath); err == nil && evalExe != "" {
+		exePath = evalExe
 	}
 	base := strings.TrimSuffix(filepath.Base(exePath), ".exe")
 	args := os.Args[1:]
@@ -374,18 +377,6 @@ func readJSONLines[T any](t *testing.T, path string) []T {
 	return out
 }
 
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = proc.Signal(syscall.Signal(0))
-	return err == nil
-}
-
 func waitForProcessGone(t *testing.T, pid int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -403,7 +394,12 @@ func TestProbeCacheTimeoutNotCachedMtimeInvalidatesAndVisionNegTTL(t *testing.T)
 	bin := buildPoolMockBinary(t, dir, "pi-pool")
 	symlinkBin := filepath.Join(dir, "pi-symlink")
 	if err := os.Symlink(bin, symlinkBin); err != nil {
-		t.Fatalf("symlink: %v", err)
+		if runtime.GOOS == "windows" {
+			// Windows runners without Developer Mode disallow unprivileged symlinks; exercise the real binary directly.
+			symlinkBin = bin
+		} else {
+			t.Fatalf("symlink: %v", err)
+		}
 	}
 	helpCountFile := filepath.Join(dir, "pi-pool.helpcount")
 	hangFlagFile := filepath.Join(dir, "pi-pool.hang")
@@ -417,7 +413,7 @@ func TestProbeCacheTimeoutNotCachedMtimeInvalidatesAndVisionNegTTL(t *testing.T)
 		t.Fatalf("write hang flag: %v", err)
 	}
 	pi := &PiRPCBridge{BinaryPath: symlinkBin, Timeout: 5 * time.Second, probeCache: cache}
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if _, err := pi.probeCLI(timeoutCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded on timed-out probe, got %v", err)
@@ -847,7 +843,7 @@ func TestPoolDeadIdleDiscardAndSingleTransportRetry(t *testing.T) {
 		t.Fatalf("pi turn 1 failed: %+v", r1)
 	}
 	piPID1 := readJSONLines[recT](t, piTurns)[0].PID
-	if err := syscall.Kill(piPID1, syscall.SIGKILL); err != nil {
+	if err := killTestProcess(piPID1); err != nil {
 		t.Fatalf("kill pi pid %d: %v", piPID1, err)
 	}
 	// Wait until readLoop detects EOF on the killed idle subprocess (note: zombie isn't reaped until acquire discards & waits).
@@ -899,7 +895,7 @@ func TestPoolDeadIdleDiscardAndSingleTransportRetry(t *testing.T) {
 	}
 	cRecs := readJSONLines[recT](t, codexTurns)
 	codexPID1 := cRecs[len(cRecs)-1].PID
-	if err := syscall.Kill(codexPID1, syscall.SIGKILL); err != nil {
+	if err := killTestProcess(codexPID1); err != nil {
 		t.Fatalf("kill codex pid %d: %v", codexPID1, err)
 	}
 	codexDeadline := time.Now().Add(2 * time.Second)

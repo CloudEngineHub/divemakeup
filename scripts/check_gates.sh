@@ -660,6 +660,15 @@ for target in "${TARGETS[@]}"; do
 done
 echo "PASS: All ${#TARGETS[@]} targets passed isolation gates, AST read-only allowlist, and produced all ${#EXPECTED_CMDS[@]} CGO_ENABLED=0 binaries."
 
+echo "=== Gate 4b: Cross-platform test compilation (CGO_ENABLED=0) ==="
+for xtarget in darwin/arm64 darwin/amd64 windows/amd64 windows/arm64; do
+  xt_os="${xtarget%/*}"
+  xt_arch="${xtarget#*/}"
+  echo "  -> compiling all *_test.go for ${xt_os}/${xt_arch} (CGO_ENABLED=0)"
+  GOOS="$xt_os" GOARCH="$xt_arch" CGO_ENABLED=0 "$GO_BIN" test -exec=true -run='^$' ./...
+done
+echo "PASS: Cross-platform test compilation succeeded for darwin and windows."
+
 echo "=== Gate 5a: Unit tests (CGO_ENABLED=0) ==="
 CGO_ENABLED=0 "$GO_BIN" test -count=1 ./...
 

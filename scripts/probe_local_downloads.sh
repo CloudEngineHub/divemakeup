@@ -15,7 +15,14 @@ import urllib.parse
 import urllib.request
 
 src = open("internal/config/local_llm.go", encoding="utf-8").read()
-urls = sorted(set(re.findall(r'https://[^\s"`]+', src)))
+# Skip Go // and /* ... */ comments and extract https:// URLs only from string literals.
+literal_urls = set()
+for m in re.finditer(r'//[^\n]*|/\*[\s\S]*?\*/|"((?:\\.|[^"\\])*)"|`([^`]*)`', src):
+    s = m.group(1) if m.group(1) is not None else m.group(2)
+    if s is not None:
+        for u in re.findall(r'https://[^\s"`]+', s):
+            literal_urls.add(u)
+urls = sorted(literal_urls)
 if not urls:
     print("FAIL: no curated download URLs found in internal/config/local_llm.go", file=sys.stderr)
     sys.exit(1)
