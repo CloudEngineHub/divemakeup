@@ -323,6 +323,15 @@ func TestV0715FeaturesBlackBox(t *testing.T) {
 		if wErr := cmd.Wait(); wErr != nil {
 			t.Fatalf("dive-runtime subprocess #%d failed: %v (stderr=%s)", actionSeq, wErr, stderr.String())
 		}
+		// Wait briefly for the broker's pipe-EOF disconnect handler to finish releasing this
+		// short-lived subprocess's write lease on Windows before issuing immediate follow-up calls.
+		relDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(relDeadline) {
+			if daemon.Broker().SnapshotWriteOwner() != principalID {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		var res domain.ActionResult
 		if uErr := json.Unmarshal(stdout.Bytes(), &res); uErr != nil {
 			t.Fatalf("decode dive-runtime stdout #%d: %v (raw=%s)", actionSeq, uErr, stdout.String())

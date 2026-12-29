@@ -1039,6 +1039,7 @@ func TestPiConcurrentCloseTaskDuringActiveTurnNoRace(t *testing.T) {
 	}
 	dir := t.TempDir()
 	piBin := buildPoolMockBinary(t, dir, "pi-pool")
+	turnLogFile := filepath.Join(dir, "pi-pool.turns.jsonl")
 
 	mgr := NewBridgeManager()
 	defer mgr.Close()
@@ -1048,6 +1049,7 @@ func TestPiConcurrentCloseTaskDuringActiveTurnNoRace(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		taskID := fmt.Sprintf("task-race-%d", i)
 		ctx := WithCLIBridgeTaskID(context.Background(), taskID)
+		beforeLines := countLines(t, turnLogFile)
 		turnDone := make(chan ipc.CLIBridgeResponse, 1)
 		go func() {
 			turnDone <- mgr.Handle(ctx, ipc.CLIBridgeRequest{
@@ -1058,7 +1060,15 @@ func TestPiConcurrentCloseTaskDuringActiveTurnNoRace(t *testing.T) {
 			})
 		}()
 
-		time.Sleep(80 * time.Millisecond)
+		// Wait until the subprocess actually entered the active HANG_WITH_CHILD turn before closing.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && countLines(t, turnLogFile) <= beforeLines {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if countLines(t, turnLogFile) <= beforeLines {
+			mgr.CloseTask(taskID)
+			t.Fatalf("iteration %d: mock pi never entered active turn", i)
+		}
 		closeDone := make(chan struct{})
 		go func() {
 			defer close(closeDone)

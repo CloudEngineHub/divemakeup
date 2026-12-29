@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -923,6 +924,24 @@ func WriteTicketPointerExclusive(pointerPath, ticketPath string) error {
 	return nil
 }
 
+// openFileWithWindowsShareRetry opens path, retrying brief transient errors on Windows where
+// real-time scanning may temporarily hold a sharing lock right after MoveFileEx publishes a ticket.
+func openFileWithWindowsShareRetry(path string, maxWait time.Duration) (*os.File, error) {
+	f, err := os.Open(path)
+	if err == nil || runtime.GOOS != "windows" || errors.Is(err, os.ErrNotExist) || maxWait <= 0 {
+		return f, err
+	}
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		f, err = os.Open(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return f, err
+		}
+	}
+	return nil, err
+}
+
 // WaitAndConsumeTicketPointer waits up to timeout for a validated owner-only .ptr pointer file,
 // verifies file identity (os.SameFile) and sibling runtime directory containment, deletes the .ptr
 // ONLY AFTER validation succeeds, and returns the validated .ticket path (Codex P0-04 & P1-02).
@@ -950,7 +969,7 @@ func WaitAndConsumeTicketPointer(ctx context.Context, pointerPath string, timeou
 			if err := verifyOwnerOnlyFileMode(fi); err != nil {
 				return "", err
 			}
-			f, openErr := os.Open(pointerPath)
+			f, openErr := openFileWithWindowsShareRetry(pointerPath, 250*time.Millisecond)
 			if openErr != nil {
 				return "", openErr
 			}
@@ -1016,7 +1035,7 @@ func ConsumeTicketFile(path string) (Ticket, []byte, error) {
 		// Do NOT delete unvalidated/oversized files (Codex P0-04).
 		return Ticket{}, nil, errors.New("ipc: ticket file exceeds size limit")
 	}
-	f, err := os.Open(path)
+	f, err := openFileWithWindowsShareRetry(path, 250*time.Millisecond)
 	if err != nil {
 		return Ticket{}, nil, err
 	}

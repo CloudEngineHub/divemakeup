@@ -153,6 +153,8 @@ func main() {
 		fmt.Println("pi 1.0.0 Authorization: Bearer " + strings.Repeat("Z", 120))
 		return
 	}
+	// Consume the prompt JSON line before printing and exiting so fast parent stdin writes never hit broken pipe.
+	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 	mode := filepathBase(os.Args[0])
 	switch {
 	case strings.Contains(mode, "pi-auth-leak"):
@@ -163,7 +165,6 @@ func main() {
 	case strings.Contains(mode, "pi-quota-err"):
 		fmt.Println(` + "`" + `{"type":"agent_end","success":false,"error":"429 rate limit exceeded, quota exhausted"}` + "`" + `)
 	case strings.Contains(mode, "pi-eof-stderr"):
-		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 		sk := "sk-ant-" + strings.Repeat("EOFKEY", 45)
 		fmt.Fprintf(os.Stderr, "%s invalid api key %s\n", strings.Repeat("s", 295), sk)
 		// Exit without agent_end -> ErrCLITruncatedTurn + sanitized stderr.

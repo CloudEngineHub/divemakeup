@@ -430,7 +430,10 @@ type piProcessPool struct {
 	reaperStarted bool
 	reaperDone    chan struct{}
 	sessions      map[piPoolKey]*piSession
+	taskGen       map[string]uint64
 }
+
+const maxTrackedTaskGens = 512
 
 func newPiProcessPool() *piProcessPool {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -441,7 +444,29 @@ func newPiProcessPool() *piProcessPool {
 		nowFunc:    time.Now,
 		stopCh:     make(chan struct{}),
 		sessions:   make(map[piPoolKey]*piSession),
+		taskGen:    make(map[string]uint64),
 	}
+}
+
+func (p *piProcessPool) bumpTaskGenLocked(taskID string) {
+	if taskID == "" {
+		return
+	}
+	if p.taskGen == nil {
+		p.taskGen = make(map[string]uint64)
+	}
+	if len(p.taskGen) >= maxTrackedTaskGens {
+		if _, exists := p.taskGen[taskID]; !exists {
+			// Keep map bounded without dropping active sessions; evict one arbitrary entry.
+			for k := range p.taskGen {
+				if k != taskID {
+					delete(p.taskGen, k)
+					break
+				}
+			}
+		}
+	}
+	p.taskGen[taskID]++
 }
 
 func (p *piProcessPool) now() time.Time {
@@ -524,6 +549,7 @@ func (p *piProcessPool) acquire(caps piProbeCaps, key piPoolKey, binKey binaryPr
 		}
 		return nil, false, false, errors.New("cli-bridge: pi pool closed")
 	}
+	genAtStart := p.taskGen[key.taskID]
 	if existing, ok := p.sessions[key]; ok {
 		if !existing.inUse {
 			if !forceFresh && !existing.isDead() && existing.matchesBinary(caps, binKey, hasBinKey) {
@@ -562,6 +588,11 @@ func (p *piProcessPool) acquire(caps piProbeCaps, key piPoolKey, binKey binaryPr
 		p.mu.Unlock()
 		sess.close()
 		return nil, false, false, errors.New("cli-bridge: pi pool closed")
+	}
+	if p.taskGen[key.taskID] != genAtStart {
+		p.mu.Unlock()
+		sess.close()
+		return nil, false, false, fmt.Errorf("cli-bridge: pi task closed: %w", context.Canceled)
 	}
 	if _, occupied := p.sessions[key]; occupied {
 		p.mu.Unlock()
@@ -604,6 +635,7 @@ func (p *piProcessPool) closeTask(taskID string) {
 	}
 	var toClose []*piSession
 	p.mu.Lock()
+	p.bumpTaskGenLocked(taskID)
 	for k, s := range p.sessions {
 		if k.taskID == taskID {
 			delete(p.sessions, k)

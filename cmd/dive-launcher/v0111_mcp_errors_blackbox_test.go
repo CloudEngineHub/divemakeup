@@ -254,6 +254,7 @@ func assertOption3ARecoverable(t *testing.T, label string, callRes map[string]an
 type v0111MCPClient struct {
 	stdin  io.WriteCloser
 	reader *bufio.Reader
+	stderr *syncBuffer
 	seq    int
 }
 
@@ -315,6 +316,7 @@ func spawnV0111MCPSubprocess(t *testing.T, ctx context.Context, daemon *broker.D
 	return &v0111MCPClient{
 		stdin:  stdin,
 		reader: bufio.NewReaderSize(stdout, 256*1024),
+		stderr: &stderr,
 	}, cleanup
 }
 
@@ -332,7 +334,7 @@ func (c *v0111MCPClient) roundTrip(t *testing.T, method string, params any) map[
 		t.Fatalf("marshal %s: %v", method, err)
 	}
 	if _, err := io.WriteString(c.stdin, string(raw)+"\n"); err != nil {
-		t.Fatalf("write %s: %v", method, err)
+		t.Fatalf("write %s: %v (stderr=%s)", method, err, c.stderr.String())
 	}
 	for {
 		line, rErr := c.reader.ReadBytes('\n')
@@ -345,7 +347,7 @@ func (c *v0111MCPClient) roundTrip(t *testing.T, method string, params any) map[
 			}
 		}
 		if rErr != nil {
-			t.Fatalf("read response for %s: %v", method, rErr)
+			t.Fatalf("read response for %s: %v (stderr=%s)", method, rErr, c.stderr.String())
 		}
 	}
 }
