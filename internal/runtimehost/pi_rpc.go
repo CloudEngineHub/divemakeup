@@ -13,10 +13,31 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/web-casa/divemakeup/internal/ipc"
 )
+
+type cliBridgeTaskIDContextKey struct{}
+
+// WithCLIBridgeTaskID attaches a task identifier to ctx so warm task-scoped CLI bridge pools
+// (such as pi --mode rpc) reuse subprocesses strictly within that task and isolate across tasks.
+func WithCLIBridgeTaskID(ctx context.Context, taskID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, cliBridgeTaskIDContextKey{}, strings.TrimSpace(taskID))
+}
+
+func cliBridgeTaskIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(cliBridgeTaskIDContextKey{}).(string)
+	return strings.TrimSpace(v)
+}
 
 // PiRPCBridge invokes official `pi --mode rpc --no-tools --no-extensions --no-mcp --no-session`
 // over JSONL stdio with MinimalChildEnv, 0500 empty workdir, and process-group kill.
@@ -24,6 +45,9 @@ type PiRPCBridge struct {
 	BinaryPath string
 	Timeout    time.Duration
 	Deduper    *FrameDeduper
+	TaskID     string
+	probeCache *cliProbeCache
+	pool       *piProcessPool
 }
 
 type piProbeCaps struct {
@@ -35,29 +59,553 @@ type piProbeCaps struct {
 	HasModel        bool
 }
 
-func (b *PiRPCBridge) probeCLI(ctx context.Context) (piProbeCaps, error) {
-	resolved, err := resolveCLIBinary(b.BinaryPath, "pi")
+type piPoolKey struct {
+	taskID  string
+	modelID string
+}
+
+type piSession struct {
+	key        piPoolKey
+	resolved   string
+	mtime      int64
+	size       int64
+	hasBinKey  bool
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	reader     *bufio.Reader
+	stderr     *lockedStderrBuffer
+	cleanupDir func()
+	nextID     uint64
+	inUse      bool
+	lastUsed   time.Time
+
+	stateMu        sync.Mutex
+	activeTurn     bool
+	closeRequested bool
+	turnCh         chan lineReadResult
+	turnDone       chan struct{}
+	turnCancel     context.CancelFunc
+
+	stopReadCh   chan struct{}
+	stopReadOnce sync.Once
+	readerDone   chan struct{}
+	closedCh     chan struct{}
+
+	dead      atomic.Bool
+	killOnce  sync.Once
+	closeOnce sync.Once
+}
+
+func startPiSession(parentCtx context.Context, caps piProbeCaps, modelID string, key piPoolKey, binKey binaryProbeKey, hasBinKey bool) (*piSession, error) {
+	workdir, cleanup, err := PrepareReadOnlyWorkdir()
 	if err != nil {
-		return piProbeCaps{}, err
+		return nil, err
+	}
+	args := []string{"--mode", "rpc", "--no-tools", "--no-extensions", "--no-mcp"}
+	if caps.HasNoSession {
+		args = append(args, "--no-session")
+	}
+	if m := strings.TrimSpace(modelID); m != "" && caps.HasModel {
+		args = append(args, "--model", m)
+	}
+
+	cmd := exec.CommandContext(parentCtx, caps.ResolvedPath, args...)
+	configureIsolatedProcGroup(cmd)
+	cmd.Dir = workdir
+	cmd.Env = MinimalChildEnv(os.Environ())
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		cleanup()
+		return nil, err
+	}
+	stderr := &lockedStderrBuffer{max: 16 * 1024}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		cleanup()
+		return nil, err
+	}
+	s := &piSession{
+		key:        key,
+		resolved:   caps.ResolvedPath,
+		mtime:      binKey.mtimeUnixNano,
+		size:       binKey.sizeBytes,
+		hasBinKey:  hasBinKey,
+		cmd:        cmd,
+		stdin:      stdin,
+		reader:     bufio.NewReaderSize(stdout, 16*1024),
+		stderr:     stderr,
+		cleanupDir: cleanup,
+		stopReadCh: make(chan struct{}),
+		readerDone: make(chan struct{}),
+		closedCh:   make(chan struct{}),
+	}
+	go s.readLoop()
+	return s, nil
+}
+
+func (s *piSession) readLoop() {
+	defer close(s.readerDone)
+	for {
+		line, err := readBoundedLine(s.reader, maxCLIOutputBytes)
+		s.stateMu.Lock()
+		ch := s.turnCh
+		done := s.turnDone
+		s.stateMu.Unlock()
+		if err != nil {
+			s.dead.Store(true)
+			if ch != nil && done != nil {
+				select {
+				case ch <- lineReadResult{err: err}:
+				case <-done:
+				case <-s.stopReadCh:
+				}
+			}
+			return
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if ch == nil || done == nil {
+			// Unexpected unsolicited output while idle (or leftover frame from a prior turn):
+			// mark dead so the next acquire discards this subprocess cleanly.
+			s.dead.Store(true)
+			return
+		}
+		select {
+		case ch <- lineReadResult{line: line}:
+		case <-done:
+			// Turn exited while this frame arrived: leftover frame; mark dead.
+			s.dead.Store(true)
+			return
+		case <-s.stopReadCh:
+			return
+		}
+	}
+}
+
+func (s *piSession) beginTurn(cancel context.CancelFunc) (<-chan lineReadResult, bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.dead.Load() || s.closeRequested {
+		return nil, false
+	}
+	ch := make(chan lineReadResult)
+	done := make(chan struct{})
+	s.activeTurn = true
+	s.turnCh = ch
+	s.turnDone = done
+	s.turnCancel = cancel
+	return ch, true
+}
+
+func (s *piSession) endTurn() bool {
+	s.stateMu.Lock()
+	if s.turnDone != nil {
+		close(s.turnDone)
+		s.turnDone = nil
+	}
+	s.turnCh = nil
+	s.turnCancel = nil
+	s.activeTurn = false
+	closeReq := s.closeRequested
+	s.stateMu.Unlock()
+	return closeReq
+}
+
+func (s *piSession) isCloseRequested() bool {
+	s.stateMu.Lock()
+	v := s.closeRequested
+	s.stateMu.Unlock()
+	return v
+}
+
+func (s *piSession) isDead() bool {
+	return s.dead.Load() || s.isCloseRequested()
+}
+
+func (s *piSession) readLine(ctx context.Context, ch <-chan lineReadResult) ([]byte, error) {
+	select {
+	case res := <-ch:
+		return res.line, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *piSession) matchesBinary(caps piProbeCaps, binKey binaryProbeKey, hasBinKey bool) bool {
+	if s.resolved != caps.ResolvedPath {
+		return false
+	}
+	if s.hasBinKey != hasBinKey {
+		return false
+	}
+	if hasBinKey && (s.mtime != binKey.mtimeUnixNano || s.size != binKey.sizeBytes) {
+		return false
+	}
+	return true
+}
+
+func (s *piSession) stopRead() {
+	if s.stopReadCh != nil {
+		s.stopReadOnce.Do(func() {
+			close(s.stopReadCh)
+		})
+	}
+}
+
+func (s *piSession) killNow() {
+	s.dead.Store(true)
+	s.killOnce.Do(func() {
+		killProcGroup(s.cmd)
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+	})
+}
+
+// requestClose kills the process group immediately to unblock any active read/write,
+// and finalizes (Wait + cleanupDir) immediately only if no turn currently owns the session.
+// When a turn is active, finalization is handed off to the owning turn's release/close path.
+func (s *piSession) requestClose() {
+	s.stateMu.Lock()
+	s.closeRequested = true
+	cancel := s.turnCancel
+	active := s.activeTurn
+	s.stateMu.Unlock()
+
+	s.killNow()
+	s.stopRead()
+	if cancel != nil {
+		cancel()
+	}
+	if !active {
+		s.finalizeClose()
+	}
+}
+
+// finalizeClose MUST only be called when no active turn is using s (or after requestClose sees !activeTurn).
+// It waits for readLoop to finish BEFORE calling cmd.Wait() or cleanupDir().
+func (s *piSession) finalizeClose() {
+	s.closeOnce.Do(func() {
+		s.killNow()
+		s.stopRead()
+		if s.readerDone != nil {
+			<-s.readerDone
+		}
+		if s.cmd != nil {
+			_ = s.cmd.Wait()
+		}
+		if s.cleanupDir != nil {
+			s.cleanupDir()
+		}
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
+	})
+}
+
+func (s *piSession) close() {
+	s.requestClose()
+}
+
+type piProcessPool struct {
+	poolCtx    context.Context
+	poolCancel context.CancelFunc
+	idleTTL    time.Duration
+	nowFunc    func() time.Time
+
+	mu            sync.Mutex
+	closed        bool
+	stopCh        chan struct{}
+	reaperStarted bool
+	reaperDone    chan struct{}
+	sessions      map[piPoolKey]*piSession
+}
+
+func newPiProcessPool() *piProcessPool {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &piProcessPool{
+		poolCtx:    ctx,
+		poolCancel: cancel,
+		idleTTL:    defaultWarmPoolIdleTTL,
+		nowFunc:    time.Now,
+		stopCh:     make(chan struct{}),
+		sessions:   make(map[piPoolKey]*piSession),
+	}
+}
+
+func (p *piProcessPool) now() time.Time {
+	if p != nil && p.nowFunc != nil {
+		return p.nowFunc()
+	}
+	return time.Now()
+}
+
+func (p *piProcessPool) ttl() time.Duration {
+	if p != nil && p.idleTTL > 0 {
+		return p.idleTTL
+	}
+	return defaultWarmPoolIdleTTL
+}
+
+func (p *piProcessPool) ensureReaperLocked() {
+	if p.reaperStarted || p.closed {
+		return
+	}
+	p.reaperStarted = true
+	interval := p.ttl() / 3
+	if interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	done := make(chan struct{})
+	p.reaperDone = done
+	stopCh := p.stopCh
+	go func() {
+		defer close(done)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-t.C:
+				p.evictIdle()
+			}
+		}
+	}()
+}
+
+func (p *piProcessPool) collectIdleLocked() []*piSession {
+	now := p.now()
+	ttl := p.ttl()
+	var evicted []*piSession
+	for k, s := range p.sessions {
+		if !s.inUse && (s.isDead() || now.Sub(s.lastUsed) >= ttl) {
+			delete(p.sessions, k)
+			evicted = append(evicted, s)
+		}
+	}
+	return evicted
+}
+
+func (p *piProcessPool) evictIdle() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	evicted := p.collectIdleLocked()
+	p.mu.Unlock()
+	for _, s := range evicted {
+		s.close()
+	}
+}
+
+// acquire returns (session, pooled, reused, error). When pooled is false, caller must close session after turn.
+func (p *piProcessPool) acquire(caps piProbeCaps, key piPoolKey, binKey binaryProbeKey, hasBinKey, forceFresh bool) (*piSession, bool, bool, error) {
+	p.mu.Lock()
+	evicted := p.collectIdleLocked()
+	if p.closed {
+		p.mu.Unlock()
+		for _, s := range evicted {
+			s.close()
+		}
+		return nil, false, false, errors.New("cli-bridge: pi pool closed")
+	}
+	if existing, ok := p.sessions[key]; ok {
+		if !existing.inUse {
+			if !forceFresh && !existing.isDead() && existing.matchesBinary(caps, binKey, hasBinKey) {
+				existing.inUse = true
+				existing.lastUsed = p.now()
+				p.mu.Unlock()
+				for _, s := range evicted {
+					s.close()
+				}
+				return existing, true, true, nil
+			}
+			delete(p.sessions, key)
+			evicted = append(evicted, existing)
+		} else {
+			// Same (taskID, modelID) already has an active turn; isolate this call ephemerally
+			// so concurrent callers never interleave stdin/stdout frames.
+			p.mu.Unlock()
+			for _, s := range evicted {
+				s.close()
+			}
+			return nil, false, false, nil
+		}
+	}
+	p.mu.Unlock()
+	for _, s := range evicted {
+		s.close()
+	}
+
+	sess, err := startPiSession(p.poolCtx, caps, key.modelID, key, binKey, hasBinKey)
+	if err != nil {
+		return nil, false, false, err
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		sess.close()
+		return nil, false, false, errors.New("cli-bridge: pi pool closed")
+	}
+	if _, occupied := p.sessions[key]; occupied {
+		p.mu.Unlock()
+		return sess, false, false, nil
+	}
+	sess.inUse = true
+	sess.lastUsed = p.now()
+	p.sessions[key] = sess
+	p.ensureReaperLocked()
+	p.mu.Unlock()
+	return sess, true, false, nil
+}
+
+func (p *piProcessPool) release(key piPoolKey, sess *piSession, healthy bool) {
+	if p == nil || sess == nil {
+		return
+	}
+	p.mu.Lock()
+	keep := healthy && !p.closed && !sess.isDead() && p.sessions[key] == sess
+	if keep {
+		sess.inUse = false
+		sess.lastUsed = p.now()
+		p.mu.Unlock()
+		return
+	}
+	if p.sessions[key] == sess {
+		delete(p.sessions, key)
+	}
+	p.mu.Unlock()
+	sess.finalizeClose()
+}
+
+func (p *piProcessPool) closeTask(taskID string) {
+	if p == nil {
+		return
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	var toClose []*piSession
+	p.mu.Lock()
+	for k, s := range p.sessions {
+		if k.taskID == taskID {
+			delete(p.sessions, k)
+			toClose = append(toClose, s)
+		}
+	}
+	p.mu.Unlock()
+	for _, s := range toClose {
+		s.requestClose()
+	}
+	for _, s := range toClose {
+		waitSessionClosed(s.closedCh)
+	}
+}
+
+func (p *piProcessPool) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		done := p.reaperDone
+		p.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	p.closed = true
+	close(p.stopCh)
+	toClose := make([]*piSession, 0, len(p.sessions))
+	for k, s := range p.sessions {
+		delete(p.sessions, k)
+		toClose = append(toClose, s)
+	}
+	done := p.reaperDone
+	p.mu.Unlock()
+
+	p.poolCancel()
+	for _, s := range toClose {
+		s.requestClose()
+	}
+	for _, s := range toClose {
+		waitSessionClosed(s.closedCh)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (b *PiRPCBridge) probeCLI(ctx context.Context) (piProbeCaps, error) {
+	caps, _, _, err := b.probeCLIWithKey(ctx)
+	return caps, err
+}
+
+func (b *PiRPCBridge) probeCLIWithKey(ctx context.Context) (piProbeCaps, binaryProbeKey, bool, error) {
+	resolved, key, keyOK, err := resolveBinaryProbeKey("pi", b.BinaryPath, "pi")
+	if err != nil {
+		return piProbeCaps{}, binaryProbeKey{}, false, err
+	}
+	if b.probeCache != nil && keyOK {
+		if cached, cErr, hit := b.probeCache.getCaps(key); hit {
+			if cErr != nil {
+				return piProbeCaps{}, key, true, cErr
+			}
+			if caps, ok := cached.(piProbeCaps); ok {
+				return caps, key, true, nil
+			}
+		}
 	}
 	helpText, helpErr := runBoundedProbeCommand(ctx, resolved, []string{"--help"}, nil, defaultProbeLimit)
+	if isUncacheableProbeError(ctx, helpErr) {
+		if helpErr == nil {
+			helpErr = ctx.Err()
+		}
+		return piProbeCaps{}, key, keyOK, helpErr
+	}
 	if helpErr != nil || strings.TrimSpace(helpText) == "" {
-		return piProbeCaps{}, ErrCLIToolLockUnsupported
+		if b.probeCache != nil && keyOK {
+			b.probeCache.setCaps(ctx, key, nil, ErrCLIToolLockUnsupported)
+		}
+		return piProbeCaps{}, key, keyOK, ErrCLIToolLockUnsupported
 	}
 	if !hasHelpToken(helpText, "--mode") ||
 		!hasHelpToken(helpText, "--no-tools") ||
 		!hasHelpToken(helpText, "--no-extensions") ||
 		!hasHelpToken(helpText, "--no-mcp") {
-		return piProbeCaps{}, ErrCLIToolLockUnsupported
+		if b.probeCache != nil && keyOK {
+			b.probeCache.setCaps(ctx, key, nil, ErrCLIToolLockUnsupported)
+		}
+		return piProbeCaps{}, key, keyOK, ErrCLIToolLockUnsupported
 	}
-	return piProbeCaps{
+	caps := piProbeCaps{
 		ResolvedPath:    resolved,
 		Version:         probeCLIVersion(ctx, resolved),
 		HasNoExtensions: true,
 		HasNoMCP:        true,
 		HasNoSession:    hasHelpToken(helpText, "--no-session"),
 		HasModel:        hasHelpToken(helpText, "--model"),
-	}, nil
+	}
+	if b.probeCache != nil && keyOK {
+		b.probeCache.setCaps(ctx, key, caps, nil)
+	}
+	return caps, key, keyOK, nil
 }
 
 func (b *PiRPCBridge) Probe(ctx context.Context) ipc.CLIBridgeAgentStatus {
@@ -99,14 +647,20 @@ func (b *PiRPCBridge) TurnWithImage(ctx context.Context, modelID, prompt string,
 			return "", err
 		}
 	}
-	caps, err := b.probeCLI(ctx)
+	caps, binKey, hasBinKey, err := b.probeCLIWithKey(ctx)
 	if err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(modelID) != "" && !caps.HasModel {
 		return "", fmt.Errorf("%w: pi", ErrCLIModelUnsupported)
 	}
-	reply, err := b.runTurn(ctx, caps, modelID, prompt, imagePNG)
+	if len(imagePNG) > 0 && b.probeCache != nil && hasBinKey {
+		if _, negHit := b.probeCache.getVisionUnsupported("pi", modelID, binKey); negHit {
+			fallbackPrompt := prompt + "\nScreenshot omitted: Pi CLI model reported images are not supported (fell back to text-only mode).\n"
+			return b.runTurn(ctx, caps, binKey, hasBinKey, modelID, fallbackPrompt, nil)
+		}
+	}
+	reply, err := b.runTurn(ctx, caps, binKey, hasBinKey, modelID, prompt, imagePNG)
 	if err != nil && len(imagePNG) > 0 &&
 		!errors.Is(err, ErrCLIPermissionViolation) &&
 		!errors.Is(err, ErrCLIOutputTooLarge) &&
@@ -116,60 +670,94 @@ func (b *PiRPCBridge) TurnWithImage(ctx context.Context, modelID, prompt string,
 		!errors.Is(err, context.DeadlineExceeded) &&
 		isImageUnsupportedError(err.Error()) &&
 		ctx.Err() == nil {
+		if b.probeCache != nil && hasBinKey {
+			b.probeCache.setVisionUnsupported(ctx, "pi", modelID, binKey, err.Error(), defaultVisionUnsupportedTTL)
+		}
 		fallbackPrompt := prompt + "\nScreenshot omitted: Pi CLI model reported images are not supported (fell back to text-only mode).\n"
-		return b.runTurn(ctx, caps, modelID, fallbackPrompt, nil)
+		return b.runTurn(ctx, caps, binKey, hasBinKey, modelID, fallbackPrompt, nil)
 	}
 	return reply, err
 }
 
-func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, prompt string, imagePNG []byte) (string, error) {
-	workdir, cleanup, err := PrepareReadOnlyWorkdir()
-	if err != nil {
-		return "", err
+func (b *PiRPCBridge) effectiveTaskID(ctx context.Context) string {
+	if t := strings.TrimSpace(b.TaskID); t != "" {
+		return t
 	}
-	defer cleanup()
+	return cliBridgeTaskIDFromContext(ctx)
+}
 
-	args := []string{"--mode", "rpc", "--no-tools", "--no-extensions", "--no-mcp"}
-	if caps.HasNoSession {
-		args = append(args, "--no-session")
-	}
-	if m := strings.TrimSpace(modelID); m != "" && caps.HasModel {
-		args = append(args, "--model", m)
-	}
-
+func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, binKey binaryProbeKey, hasBinKey bool, modelID, prompt string, imagePNG []byte) (string, error) {
 	timeout := b.Timeout
 	if timeout <= 0 {
 		timeout = defaultCLITimeout
 	}
-	rctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	turnCtx, cancelTurn := context.WithTimeout(ctx, timeout)
+	defer cancelTurn()
 
-	cmd := exec.CommandContext(rctx, caps.ResolvedPath, args...)
-	configureIsolatedProcGroup(cmd)
-	cmd.Dir = workdir
-	cmd.Env = MinimalChildEnv(os.Environ())
+	taskID := b.effectiveTaskID(ctx)
+	normModel := strings.TrimSpace(modelID)
 
-	stdin, err := cmd.StdinPipe()
+	if b.pool != nil && taskID != "" {
+		poolKey := piPoolKey{taskID: taskID, modelID: normModel}
+		for attempt := 0; attempt < 2; attempt++ {
+			sess, pooled, reused, err := b.pool.acquire(caps, poolKey, binKey, hasBinKey, attempt > 0)
+			if err != nil {
+				return "", err
+			}
+			if sess == nil {
+				// Same (taskID, modelID) already has an active turn; isolate ephemerally.
+				break
+			}
+			reply, gotContent, reusable, turnErr := sess.runTurnWithContext(turnCtx, prompt, imagePNG)
+			if pooled {
+				b.pool.release(poolKey, sess, reusable && turnErr == nil)
+			} else {
+				sess.close()
+			}
+			if turnErr != nil && attempt == 0 && reused && !gotContent && !sess.isCloseRequested() && isCLITransportError(turnErr) && turnCtx.Err() == nil {
+				continue
+			}
+			return reply, turnErr
+		}
+	}
+
+	sess, err := startPiSession(turnCtx, caps, normModel, piPoolKey{taskID: taskID, modelID: normModel}, binKey, hasBinKey)
 	if err != nil {
 		return "", err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", err
+	defer sess.close()
+	reply, _, _, err := sess.runTurnWithContext(turnCtx, prompt, imagePNG)
+	return reply, err
+}
+
+func (s *piSession) runTurnWithContext(ctx context.Context, prompt string, imagePNG []byte) (string, bool, bool, error) {
+	perCallCtx, cancelPerCall := context.WithCancel(ctx)
+	defer cancelPerCall()
+	lineCh, ok := s.beginTurn(cancelPerCall)
+	if !ok {
+		if ctx.Err() != nil {
+			return "", false, false, ctx.Err()
+		}
+		return "", false, false, ErrCLITruncatedTurn
 	}
-	stderr := &lockedStderrBuffer{max: 16 * 1024}
-	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
-		return "", err
+	defer s.endTurn()
+
+	if s.stderr != nil {
+		s.stderr.Reset()
 	}
-	defer func() {
-		_ = stdin.Close()
-		killProcGroup(cmd)
-		_ = cmd.Wait()
-	}()
+
+	var killedByCtx atomic.Bool
+	stopWatch := context.AfterFunc(perCallCtx, func() {
+		killedByCtx.Store(true)
+		s.killNow()
+	})
+	defer stopWatch()
+
+	s.nextID++
+	reqID := fmt.Sprintf("%d", s.nextID)
 
 	payload := map[string]any{
-		"id":      "1",
+		"id":      reqID,
 		"type":    "prompt",
 		"message": prompt,
 	}
@@ -182,22 +770,34 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 			},
 		}
 	}
-	if err := writeJSONLine(stdin, payload); err != nil {
-		return "", err
+	if err := writeJSONLine(s.stdin, payload); err != nil {
+		if ctx.Err() != nil {
+			return "", false, false, ctx.Err()
+		}
+		if killedByCtx.Load() && perCallCtx.Err() != nil {
+			return "", false, false, perCallCtx.Err()
+		}
+		return "", false, false, fmt.Errorf("%w: %w", errCLITransportWrite, err)
 	}
 
-	reader := bufio.NewReaderSize(stdout, 16*1024)
 	var reply strings.Builder
+	var gotContent bool
 	for {
-		line, err := readBoundedLine(reader, maxCLIOutputBytes)
+		line, err := s.readLine(perCallCtx, lineCh)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				if errText := stderr.String(); strings.TrimSpace(errText) != "" {
-					return "", formatCLIBridgeErrorWithStderr("pi", ErrCLITruncatedTurn.Error(), errText, ErrCLITruncatedTurn)
-				}
-				return "", ErrCLITruncatedTurn
+			if ctx.Err() != nil {
+				return "", gotContent, false, ctx.Err()
 			}
-			return "", err
+			if killedByCtx.Load() && perCallCtx.Err() != nil {
+				return "", gotContent, false, perCallCtx.Err()
+			}
+			if errors.Is(err, io.EOF) {
+				if errText := s.stderr.String(); strings.TrimSpace(errText) != "" {
+					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", ErrCLITruncatedTurn.Error(), errText, ErrCLITruncatedTurn)
+				}
+				return "", gotContent, false, ErrCLITruncatedTurn
+			}
+			return "", gotContent, false, err
 		}
 		if len(line) == 0 {
 			continue
@@ -233,14 +833,42 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 		}
 		switch evt.Type {
 		case "tool_execution_start", "tool_execution_update", "tool_execution_end", "tool_call", "extension_ui_request":
-			killProcGroup(cmd)
-			return "", ErrCLIPermissionViolation
+			s.killNow()
+			return "", gotContent, false, ErrCLIPermissionViolation
+		case "response":
+			if evt.ID != reqID {
+				// Strictly ignore stale/unrelated response events.
+				continue
+			}
+			if evt.Success != nil && !*evt.Success {
+				if strings.TrimSpace(evt.Error) != "" {
+					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi error: %s", strings.TrimSpace(evt.Error)), s.stderr.String(), nil)
+				}
+				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", "cli-bridge pi returned error response", s.stderr.String(), nil)
+			}
+			if evt.Success != nil && *evt.Success {
+				if t := strings.TrimSpace(evt.Data.Text); t != "" {
+					// Returning early before draining up to agent_end/turn_end leaves unread frames
+					// on the stream; mark reusable=false so the pooled session is discarded.
+					return t, true, false, nil
+				}
+				if t := strings.TrimSpace(evt.Data.Reply); t != "" {
+					return t, true, false, nil
+				}
+			}
+			continue
+		}
+		if evt.ID != "" && evt.ID != reqID {
+			continue
+		}
+		switch evt.Type {
 		case "message_update":
 			if evt.AssistantMessageEvent.Type == "text_delta" && evt.AssistantMessageEvent.Delta != "" {
 				if reply.Len()+len(evt.AssistantMessageEvent.Delta) > maxCLIOutputBytes {
-					killProcGroup(cmd)
-					return "", ErrCLIOutputTooLarge
+					s.killNow()
+					return "", gotContent, false, ErrCLIOutputTooLarge
 				}
+				gotContent = true
 				reply.WriteString(evt.AssistantMessageEvent.Delta)
 			}
 		case "text_delta":
@@ -248,54 +876,43 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 			if chunk == "" {
 				chunk = evt.Text
 			}
-			if reply.Len()+len(chunk) > maxCLIOutputBytes {
-				killProcGroup(cmd)
-				return "", ErrCLIOutputTooLarge
+			if chunk != "" {
+				if reply.Len()+len(chunk) > maxCLIOutputBytes {
+					s.killNow()
+					return "", gotContent, false, ErrCLIOutputTooLarge
+				}
+				gotContent = true
+				reply.WriteString(chunk)
 			}
-			reply.WriteString(chunk)
 		case "message_end":
 			if reply.Len() == 0 && evt.Message.Role == "assistant" {
 				for _, c := range evt.Message.Content {
 					if c.Type == "text" {
 						if reply.Len()+len(c.Text) > maxCLIOutputBytes {
-							killProcGroup(cmd)
-							return "", ErrCLIOutputTooLarge
+							s.killNow()
+							return "", gotContent, false, ErrCLIOutputTooLarge
+						}
+						if c.Text != "" {
+							gotContent = true
 						}
 						reply.WriteString(c.Text)
-					}
-				}
-			}
-		case "response":
-			if evt.ID == "1" {
-				if evt.Success != nil && !*evt.Success {
-					if strings.TrimSpace(evt.Error) != "" {
-						return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi error: %s", strings.TrimSpace(evt.Error)), stderr.String(), nil)
-					}
-					return "", formatCLIBridgeErrorWithStderr("pi", "cli-bridge pi returned error response", stderr.String(), nil)
-				}
-				if evt.Success != nil && *evt.Success {
-					if t := strings.TrimSpace(evt.Data.Text); t != "" {
-						return t, nil
-					}
-					if t := strings.TrimSpace(evt.Data.Reply); t != "" {
-						return t, nil
 					}
 				}
 			}
 		case "agent_end", "turn_end":
 			if evt.Success != nil && !*evt.Success {
 				if strings.TrimSpace(evt.Error) != "" {
-					return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), stderr.String(), nil)
+					return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), s.stderr.String(), nil)
 				}
-				return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s reported failure", evt.Type), stderr.String(), nil)
+				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s reported failure", evt.Type), s.stderr.String(), nil)
 			}
 			if strings.TrimSpace(evt.Error) != "" {
-				return "", formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), stderr.String(), nil)
+				return "", gotContent, false, formatCLIBridgeErrorWithStderr("pi", fmt.Sprintf("cli-bridge pi %s error: %s", evt.Type, strings.TrimSpace(evt.Error)), s.stderr.String(), nil)
 			}
 			switch strings.ToLower(strings.TrimSpace(evt.Status)) {
 			case "", "ok", "completed", "complete", "done", "end_turn", "stop":
 			default:
-				return "", fmt.Errorf("cli-bridge pi %s ended with status %q", evt.Type, evt.Status)
+				return "", gotContent, false, fmt.Errorf("cli-bridge pi %s ended with status %q", evt.Type, evt.Status)
 			}
 			stopReason := strings.ToLower(strings.TrimSpace(evt.StopReason))
 			if stopReason == "" {
@@ -304,9 +921,9 @@ func (b *PiRPCBridge) runTurn(ctx context.Context, caps piProbeCaps, modelID, pr
 			switch stopReason {
 			case "", "stop", "end_turn", "completed":
 			default:
-				return "", fmt.Errorf("cli-bridge pi %s ended with stopReason %q", evt.Type, stopReason)
+				return "", gotContent, false, fmt.Errorf("cli-bridge pi %s ended with stopReason %q", evt.Type, stopReason)
 			}
-			return strings.TrimSpace(reply.String()), nil
+			return strings.TrimSpace(reply.String()), gotContent, true, nil
 		}
 	}
 }

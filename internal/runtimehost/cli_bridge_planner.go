@@ -186,7 +186,8 @@ func (p *cliBridgeClassicPlanner) Plan(ctx context.Context, req classic.PlanRequ
 		case p.executeFunc != nil:
 			return p.executeFunc(ctx, p.agentID, p.modelID, curPrompt, p.allowTier2)
 		case p.mgr != nil:
-			resp, mErr := p.mgr.ExecuteTurn(ctx, CLIBridgeTurnRequest{
+			turnCtx := WithCLIBridgeTaskID(ctx, req.TaskID)
+			resp, mErr := p.mgr.ExecuteTurn(turnCtx, CLIBridgeTurnRequest{
 				AgentID:          p.agentID,
 				ModelID:          p.modelID,
 				Prompt:           curPrompt,

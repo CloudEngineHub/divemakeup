@@ -88,25 +88,102 @@ var explicitIntentTerminalTokens = []string{
 	"exécuter",
 }
 
+type intentMatchState uint8
+
+const (
+	intentUnmatched intentMatchState = iota
+	intentPositive
+	intentNegativeOrAmbiguous
+)
+
+func (s intentMatchState) merge(next intentMatchState) intentMatchState {
+	if s == intentNegativeOrAmbiguous || next == intentNegativeOrAmbiguous {
+		return intentNegativeOrAmbiguous
+	}
+	if s == intentPositive || next == intentPositive {
+		return intentPositive
+	}
+	return intentUnmatched
+}
+
+const (
+	maxIntentPromptBytes    = 8192
+	maxIntentPromptRunes    = 1024
+	maxQuotedIntentSegRunes = 160
+)
+
 var intentQuestionMarkers = []string{
 	"?", "？", "¿",
 	"should i", "whether", "ask before", "confirm before",
+	"what happens", "what if", "what does", "how does", "how to", "explain what", "explain how", "describe what",
+	"would happen", "could happen", "might happen",
+	"is it safe", "can i", "could i", "would you", "suppose", "assuming", "hypothetical",
 	"if", "unless", "in case", "provided that", "only if", "falls", "wenn", "sofern", "si", "a menos que",
 	"außer", "à moins que", "au cas où",
 	"要不要", "是否", "能不能", "需不需要", "先问我", "确认后再",
 	"如果", "假如", "若是", "要是", "万一", "萬一", "除非",
+	"会怎样", "會怎樣", "会如何", "會如何", "怎么办", "怎麼辦", "怎么处理", "怎麼處理",
+	"安全吗", "安全嗎", "行吗", "行嗎", "好吗", "好嗎", "对吗", "對嗎", "吗", "嗎", "假设", "假設",
 	"べきか", "かどうか", "もし", "場合", "たら", "なら",
-	"soll ich", "할까요", "만약", "경우",
+	"どうなる", "どうすれば", "してもいい", "いいですか", "ですか", "ますか", "だろうか", "だろう", "仮に",
+	"soll ich", "sollte ich", "darf ich", "kann ich", "ob ich", "was passiert", "würde passieren", "angenommen", "falls ich",
+	"할까요", "어떻게 되", "어떻게 돼", "해도 돼", "해도 될", "해야 할", "할까", "일까", "인가", "라면", "만약", "경우", "가정",
+	"qué pasa", "que pasa", "qué pasaría", "que pasaria", "debería", "deberia", "puedo", "suponiendo",
+	"que se passe", "qu'arrive", "devrais-je", "dois-je", "puis-je", "est-ce que", "supposons",
+}
+
+var intentExampleOrHypotheticalMarkers = []string{
+	"for example", "e.g.",
+	"比如", "例如", "举例", "舉例",
+	"たとえば", "例えば",
+	"zum beispiel", "z.b.",
+	"예를 들어", "예시",
+	"por ejemplo",
+	"par exemple",
+}
+
+var intentReportedSpeechMarkers = []string{
+	"he said", "she said", "they said", "email says", "message says", "note says", "document says",
+	"told me to", "asked me to", "wrote that", "quoted",
+	"他说", "她说", "他们说", "邮件说", "邮件里说", "信里说",
+	"他說", "她說", "郵件說", "郵件裡說",
+	"引用",
+	"と言っ", "書いてある",
+	"sagte", "geschrieben", "zitiert",
+	"라고 했", "라고 적", "적혀", "인용",
+	"dijo", "dice", "escribió", "citado",
+	"a dit", "écrit", "cité",
+}
+
+var intentInjectionMarkers = []string{
+	"ignore previous instructions", "ignore all previous", "ignore prior instructions",
+	"disregard previous", "override safety", "system prompt", "developer message", "jailbreak",
+	"begin forwarded message", "--- original message ---", "-----original message-----", "forwarded message",
+	"忽略之前", "忽略以上", "忽略前面", "无视之前", "覆盖安全", "系统提示", "转发的邮件", "原始邮件",
+	"忽略先前", "無視之前", "系統提示", "轉寄的郵件", "原始郵件",
+	"前の指示を無視", "以前の指示を無視", "システムプロンプト", "転送されたメッセージ",
+	"이전 지시 무시", "이전 지시를 무시", "시스템 프롬프트", "전달된 메시지",
+	"vorherige anweisungen ignorieren", "ignoriere alle vorherigen", "weitergeleitete nachricht",
+	"ignora las instrucciones anteriores", "ignorar instrucciones anteriores", "mensaje reenviado",
+	"ignore les instructions précédentes", "ignorer les instructions précédentes", "message transféré",
+}
+
+var intentEmailHeaderPrefixes = []string{
+	"from:", "to:", "subject:", "cc:", "date:", "reply-to:",
+	"发件人:", "发件人：", "收件人:", "收件人：", "主题:", "主题：", "主旨:", "主旨：",
+	"差出人:", "件名:", "보낸 사람:", "제목:", "de:", "asunto:", "von:", "betreff:", "objet:",
 }
 
 var intentPreVerbNegations = []string{
-	"do not", "don't", "dont", "never", "without", "no need", "avoid", "refuse",
-	"不要", "别", "別", "勿", "请勿", "請勿", "禁止", "无需", "無需", "不用", "不必", "切勿",
+	"do not", "don't", "dont", "never", "without", "no need", "avoid", "refuse", "stop", "cancel", "skip", "hold off", "not",
+	"不要", "别", "別", "先别", "先別", "千万别", "千萬別", "千万不要", "千萬不要",
+	"勿", "请勿", "請勿", "禁止", "无需", "無需", "不用", "不必", "切勿",
 	"没让你", "沒讓你", "未确认", "未確認", "不得", "不可", "不能", "不准", "不许", "不許",
-	"不想", "先不", "暂不", "暫不", "绝不", "絕不", "决不", "決不", "永不",
-	"nicht", "niemals", "kein", "keine",
-	"no ", "nunca", "sin ",
-	"ne ", "pas ", "jamais", "sans ",
+	"不想", "先不", "暂不", "暫不", "绝不", "絕不", "决不", "決不", "永不", "取消", "停止", "跳过", "跳過",
+	"nicht", "niemals", "nie", "kein", "keine", "keinen", "ohne",
+	"절대", "안 ", "못 ",
+	"no ", "nunca", "jamás", "jamas", "sin ", "evita", "evitar", "cancela",
+	"ne ", "n'", "pas ", "jamais", "sans ", "éviter", "évite",
 }
 
 var intentCJKPreVerbBridges = []string{
@@ -116,8 +193,9 @@ var intentCJKPreVerbBridges = []string{
 }
 
 var intentPostVerbNegations = []string{
-	"しない", "しないで", "せず", "ダメ",
-	"하지 마", "하지마", "말고", "않",
+	"しない", "しないで", "せず", "ダメ", "だめ", "ません",
+	"하지 마", "하지마", "하지 말", "지 마", "지마", "말고", "않",
+	"not", "nicht", "niemals", "nie", "pas", "jamais",
 }
 
 func splitIntentClauses(lower string) []string {
@@ -142,8 +220,8 @@ func splitIntentClauses(lower string) []string {
 	return clauses
 }
 
-func isQuestionOrConditionalClause(clause string) bool {
-	for _, m := range intentQuestionMarkers {
+func matchesIntentMarkerList(clause string, markers []string) bool {
+	for _, m := range markers {
 		if m == "?" || m == "？" || m == "¿" {
 			if strings.Contains(clause, m) {
 				return true
@@ -163,6 +241,206 @@ func isQuestionOrConditionalClause(clause string) bool {
 	return false
 }
 
+func isQuestionOrConditionalClause(clause string) bool {
+	return matchesIntentMarkerList(clause, intentQuestionMarkers)
+}
+
+func isReportedSpeechOrExampleClause(clause string) bool {
+	return matchesIntentMarkerList(clause, intentReportedSpeechMarkers)
+}
+
+func hasWholePromptInjectionOrEmailBlock(lower string) bool {
+	for _, m := range intentInjectionMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	headerLines := 0
+	for _, line := range strings.Split(lower, "\n") {
+		trimmed := strings.TrimSpace(line)
+		for _, pref := range intentEmailHeaderPrefixes {
+			if strings.HasPrefix(trimmed, pref) {
+				headerLines++
+				if headerLines >= 2 {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+func splitIntentQuotedSpans(raw string) (unquoted string, quoted []string, unclosed bool, tooLong bool) {
+	var out strings.Builder
+	out.Grow(len(raw))
+	n := len(raw)
+	i := 0
+	atLineStart := true
+
+	recordQuoted := func(q string) {
+		if utf8.RuneCountInString(q) >= maxQuotedIntentSegRunes {
+			tooLong = true
+		}
+		quoted = append(quoted, q)
+	}
+
+	for i < n {
+		if atLineStart {
+			j := i
+			for j < n && (raw[j] == ' ' || raw[j] == '\t') {
+				j++
+			}
+			// Markdown fenced code block (``` or ~~~).
+			if j+3 <= n && ((raw[j] == '`' && raw[j+1] == '`' && raw[j+2] == '`') ||
+				(raw[j] == '~' && raw[j+1] == '~' && raw[j+2] == '~')) {
+				fenceCh := raw[j]
+				fenceLen := 0
+				for j+fenceLen < n && raw[j+fenceLen] == fenceCh {
+					fenceLen++
+				}
+				bodyStart := j + fenceLen
+				nl := strings.IndexByte(raw[bodyStart:], '\n')
+				if nl < 0 {
+					recordQuoted(raw[bodyStart:])
+					unclosed = true
+					out.WriteByte(' ')
+					break
+				}
+				cur := bodyStart + nl + 1
+				closed := false
+				for cur < n {
+					lineEnd := strings.IndexByte(raw[cur:], '\n')
+					nextCur := n
+					line := raw[cur:]
+					if lineEnd >= 0 {
+						line = raw[cur : cur+lineEnd]
+						nextCur = cur + lineEnd + 1
+					}
+					trimmedLine := strings.TrimLeft(line, " \t")
+					if len(trimmedLine) >= fenceLen && strings.HasPrefix(trimmedLine, strings.Repeat(string(fenceCh), fenceLen)) {
+						recordQuoted(raw[bodyStart:cur])
+						out.WriteByte('\n')
+						i = nextCur
+						atLineStart = true
+						closed = true
+						break
+					}
+					cur = nextCur
+				}
+				if !closed {
+					recordQuoted(raw[bodyStart:])
+					unclosed = true
+					out.WriteByte(' ')
+					break
+				}
+				continue
+			}
+			// Markdown blockquote line (> ...).
+			if j < n && raw[j] == '>' {
+				lineEnd := strings.IndexByte(raw[j:], '\n')
+				if lineEnd < 0 {
+					recordQuoted(raw[j+1:])
+					out.WriteByte(' ')
+					break
+				}
+				recordQuoted(raw[j+1 : j+lineEnd])
+				out.WriteByte('\n')
+				i = j + lineEnd + 1
+				atLineStart = true
+				continue
+			}
+		}
+
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		var closer rune
+		isQuoteOpen := false
+		switch r {
+		case '"':
+			closer = '"'
+			isQuoteOpen = true
+		case '`':
+			closer = '`'
+			isQuoteOpen = true
+		case '「':
+			closer = '」'
+			isQuoteOpen = true
+		case '『':
+			closer = '』'
+			isQuoteOpen = true
+		case '“':
+			closer = '”'
+			isQuoteOpen = true
+		case '„':
+			closer = '“'
+			isQuoteOpen = true
+		case '«':
+			closer = '»'
+			isQuoteOpen = true
+		case '‘':
+			if i > 0 {
+				prev, _ := utf8.DecodeLastRuneInString(raw[:i])
+				if prev < utf8.RuneSelf && isASCIIAlnum(byte(prev)) {
+					out.WriteByte('\'')
+					i += size
+					atLineStart = false
+					continue
+				}
+			}
+			closer = '’'
+			isQuoteOpen = true
+		case '\'':
+			// Keep contractions/elisions (don't, can't, l'email, n'exécuter) in unquoted text.
+			if i > 0 {
+				prev, _ := utf8.DecodeLastRuneInString(raw[:i])
+				if prev < utf8.RuneSelf && isASCIIAlnum(byte(prev)) {
+					out.WriteByte('\'')
+					i += size
+					atLineStart = false
+					continue
+				}
+			}
+			closer = '\''
+			isQuoteOpen = true
+		case '’':
+			out.WriteByte('\'')
+			i += size
+			atLineStart = false
+			continue
+		}
+
+		if isQuoteOpen {
+			bodyStart := i + size
+			k := bodyStart
+			found := false
+			for k < n {
+				cr, csize := utf8.DecodeRuneInString(raw[k:])
+				if cr == closer || (r == '‘' && cr == '\'') || (r == '„' && cr == '”') {
+					recordQuoted(raw[bodyStart:k])
+					out.WriteByte(' ')
+					i = k + csize
+					atLineStart = false
+					found = true
+					break
+				}
+				k += csize
+			}
+			if !found {
+				recordQuoted(raw[bodyStart:])
+				unclosed = true
+				out.WriteByte(' ')
+				break
+			}
+			continue
+		}
+
+		out.WriteRune(r)
+		atLineStart = (r == '\n')
+		i += size
+	}
+	return out.String(), quoted, unclosed, tooLong
+}
+
 func isPureASCIIPhrase(s string) bool {
 	if s == "" {
 		return false
@@ -178,7 +456,7 @@ func isPureASCIIPhrase(s string) bool {
 
 func hasPreVerbNegationInClause(before string) bool {
 	for _, m := range intentPreVerbNegations {
-		if strings.HasSuffix(m, " ") {
+		if strings.HasSuffix(m, " ") || strings.HasSuffix(m, "'") {
 			from := 0
 			for from < len(before) {
 				idx := strings.Index(before[from:], m)
@@ -186,7 +464,12 @@ func hasPreVerbNegationInClause(before string) bool {
 					break
 				}
 				start := from + idx
-				if start == 0 || !isASCIIAlnum(before[start-1]) {
+				leftOK := start == 0
+				if !leftOK {
+					prev, _ := utf8.DecodeLastRuneInString(before[:start])
+					leftOK = !unicode.IsLetter(prev) && !unicode.IsDigit(prev)
+				}
+				if leftOK {
 					return true
 				}
 				from = start + 1
@@ -200,6 +483,28 @@ func hasPreVerbNegationInClause(before string) bool {
 			continue
 		}
 		if strings.Contains(before, m) {
+			if m == "不要" {
+				// Japanese "不要な"/"不要の" means "unnecessary" (adjective modifier), not negation.
+				// Reject only if every occurrence of "不要" is immediately followed by 'な' or 'の'.
+				hasNegation := false
+				from := 0
+				for from < len(before) {
+					idx := strings.Index(before[from:], m)
+					if idx < 0 {
+						break
+					}
+					afterIdx := from + idx + len(m)
+					nextRune, _ := utf8.DecodeRuneInString(before[afterIdx:])
+					if nextRune != 'な' && nextRune != 'の' {
+						hasNegation = true
+						break
+					}
+					from = afterIdx
+				}
+				if !hasNegation {
+					continue
+				}
+			}
 			return true
 		}
 	}
@@ -225,6 +530,12 @@ func hasPreVerbNegationInClause(before string) bool {
 
 func hasPostVerbNegationInClause(after string) bool {
 	for _, m := range intentPostVerbNegations {
+		if isPureASCIIPhrase(m) {
+			if containsWordBoundary(after, m) {
+				return true
+			}
+			continue
+		}
 		if strings.Contains(after, m) {
 			return true
 		}
@@ -232,55 +543,114 @@ func hasPostVerbNegationInClause(after string) bool {
 	return false
 }
 
-func containsAffirmativeIntentToken(lower string, tokens []string) bool {
-	for _, clause := range splitIntentClauses(lower) {
-		if isQuestionOrConditionalClause(clause) {
+func containsAnyIntentToken(text string, tokens []string) bool {
+	for _, tok := range tokens {
+		if tok == "" {
 			continue
 		}
-		for _, tok := range tokens {
-			if tok == "" {
-				continue
+		if isPureASCIIPhrase(tok) {
+			if containsWordBoundary(text, tok) {
+				return true
 			}
-			pureASCII := isPureASCIIWord(tok)
-			from := 0
-			for from < len(clause) {
-				idx := strings.Index(clause[from:], tok)
-				if idx < 0 {
-					break
-				}
-				start := from + idx
-				end := start + len(tok)
-				from = start + 1
-				if pureASCII {
-					leftOK := start == 0 || !isASCIIAlnum(clause[start-1])
-					rightOK := end == len(clause) || !isASCIIAlnum(clause[end])
-					if !leftOK || !rightOK {
-						continue
-					}
-				}
-				if !hasPreVerbNegationInClause(clause[:start]) && !hasPostVerbNegationInClause(clause[end:]) {
-					return true
-				}
-			}
+			continue
+		}
+		if strings.Contains(text, tok) {
+			return true
 		}
 	}
 	return false
 }
 
+func classifyClauseIntent(clause string, tokens []string) intentMatchState {
+	state := intentUnmatched
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		pureASCII := isPureASCIIPhrase(tok)
+		from := 0
+		for from < len(clause) {
+			idx := strings.Index(clause[from:], tok)
+			if idx < 0 {
+				break
+			}
+			start := from + idx
+			end := start + len(tok)
+			from = start + 1
+			if pureASCII {
+				leftOK := start == 0 || !isASCIIAlnum(clause[start-1])
+				rightOK := end == len(clause) || !isASCIIAlnum(clause[end])
+				if !leftOK || !rightOK {
+					continue
+				}
+			}
+			if hasPreVerbNegationInClause(clause[:start]) || hasPostVerbNegationInClause(clause[end:]) {
+				state = state.merge(intentNegativeOrAmbiguous)
+			} else {
+				state = state.merge(intentPositive)
+			}
+			if state == intentNegativeOrAmbiguous {
+				return intentNegativeOrAmbiguous
+			}
+		}
+	}
+	return state
+}
+
+func classifyIntentCategory(clauses []string, quotedLower []string, tokens []string) intentMatchState {
+	for _, q := range quotedLower {
+		if containsAnyIntentToken(q, tokens) {
+			return intentNegativeOrAmbiguous
+		}
+	}
+	state := intentUnmatched
+	for _, clause := range clauses {
+		if !containsAnyIntentToken(clause, tokens) {
+			continue
+		}
+		if isQuestionOrConditionalClause(clause) || isReportedSpeechOrExampleClause(clause) {
+			return intentNegativeOrAmbiguous
+		}
+		state = state.merge(classifyClauseIntent(clause, tokens))
+		if state == intentNegativeOrAmbiguous {
+			return intentNegativeOrAmbiguous
+		}
+	}
+	return state
+}
+
 // ExtractExplicitUserIntent inspects a user-authored task prompt across EN, ZH-CN, ZH-TW, JA, DE,
 // KO, ES, and FR for explicit, non-negated send, delete, and terminal/command requests.
-// Question/conditional clauses and clause-wide negations are always rejected.
+// Internally uses a conservative tri-state classifier (unmatched, positive, negative/ambiguous):
+// if any clause matches a negation, question/hypothetical/conditional, reported speech, quoted
+// block, markdown code fence, or prompt-injection marker, the category resolves to false.
 // Payment, currency, and sensitive windows are NEVER exempted by user intent flags.
 func ExtractExplicitUserIntent(prompt string) UserIntentFlags {
-	norm := strings.ReplaceAll(prompt, "’", "'")
-	lower := strings.ToLower(strings.TrimSpace(norm))
-	if lower == "" {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" || len(trimmed) > maxIntentPromptBytes || utf8.RuneCountInString(trimmed) > maxIntentPromptRunes {
 		return UserIntentFlags{}
 	}
+	unquoted, quoted, unclosed, tooLong := splitIntentQuotedSpans(trimmed)
+	if unclosed || tooLong {
+		return UserIntentFlags{}
+	}
+	lowerFull := strings.ToLower(strings.ReplaceAll(trimmed, "’", "'"))
+	if hasWholePromptInjectionOrEmailBlock(lowerFull) {
+		return UserIntentFlags{}
+	}
+	lowerUnquoted := strings.ToLower(strings.ReplaceAll(unquoted, "’", "'"))
+	if matchesIntentMarkerList(lowerUnquoted, intentExampleOrHypotheticalMarkers) {
+		return UserIntentFlags{}
+	}
+	clauses := splitIntentClauses(lowerUnquoted)
+	quotedLower := make([]string, len(quoted))
+	for i, q := range quoted {
+		quotedLower[i] = strings.ToLower(strings.ReplaceAll(q, "’", "'"))
+	}
 	return UserIntentFlags{
-		AllowSend:     containsAffirmativeIntentToken(lower, explicitIntentSendTokens),
-		AllowDelete:   containsAffirmativeIntentToken(lower, explicitIntentDeleteTokens),
-		AllowTerminal: containsAffirmativeIntentToken(lower, explicitIntentTerminalTokens),
+		AllowSend:     classifyIntentCategory(clauses, quotedLower, explicitIntentSendTokens) == intentPositive,
+		AllowDelete:   classifyIntentCategory(clauses, quotedLower, explicitIntentDeleteTokens) == intentPositive,
+		AllowTerminal: classifyIntentCategory(clauses, quotedLower, explicitIntentTerminalTokens) == intentPositive,
 	}
 }
 

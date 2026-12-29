@@ -358,6 +358,20 @@ type ActionProposal struct {
 	Deadline           time.Time
 }
 
+// Normalized machine-readable error codes shared across SafetyBroker, authenticated IPC, and MCP.
+const (
+	ErrCodeTakeoverQuietPeriod      = "TAKEOVER_QUIET_PERIOD"
+	ErrCodeObservationStale         = "OBSERVATION_STALE"
+	ErrCodeTargetOutsideBounds      = "TARGET_OUTSIDE_BOUNDS"
+	ErrCodeWriteLeaseBusy           = "WRITE_LEASE_BUSY"
+	ErrCodeApprovalDenied           = "APPROVAL_DENIED"
+	ErrCodeApprovalExpired          = "APPROVAL_EXPIRED"
+	ErrCodeApprovalChannelUnavail   = "APPROVAL_CHANNEL_UNAVAILABLE"
+	ErrCodeSensitiveSurfaceRedacted = "SENSITIVE_SURFACE_REDACTED"
+	ErrCodeLedgerDegraded           = "LEDGER_DEGRADED"
+	ErrCodeReadOnlyMode             = "READ_ONLY_MODE"
+)
+
 // ActionResult is the structured broker outcome returned after handling a proposal.
 type ActionResult struct {
 	ActionID            string
@@ -366,6 +380,8 @@ type ActionResult struct {
 	ApprovalRequired    bool
 	ChallengeID         string
 	Reason              string
+	ErrorCode           string `json:"error_code,omitempty"`
+	RetryAfterMs        int64  `json:"retry_after_ms,omitempty"`
 	SubmittedAt         time.Time
 	CompletedAt         time.Time
 	DispatchedRunes     int  `json:"dispatched_runes,omitempty"`

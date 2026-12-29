@@ -117,6 +117,9 @@ type MicStats struct {
 	MaxDurationHits uint64
 	RecoveredCount  uint64
 	Closed          bool
+	SysActive       bool
+	SysDegraded     bool
+	SysOnly         bool
 }
 
 // ListMicrophones enumerates ONLY physical/virtual microphone devices (filtering out ALL
@@ -1158,6 +1161,12 @@ func (m *MicCapturer) Frames() <-chan MicFrame {
 
 // Stats returns a non-PII telemetry snapshot.
 func (m *MicCapturer) Stats() MicStats {
+	closed := m.closed.Load()
+	includeSys := !closed && m.includeSystemAudio.Load()
+	hasSysRec := !closed && m.sysRecPtr.Load() != nil
+	sysDegraded := includeSys && m.sysDegraded.Load()
+	sysOnly := includeSys && m.sysOnly.Load() && hasSysRec && !sysDegraded
+	sysActive := includeSys && hasSysRec && !sysDegraded
 	return MicStats{
 		ActiveEpoch:     m.activeEpoch.Load(),
 		SampleRate:      m.framer.SampleRate(),
@@ -1166,7 +1175,10 @@ func (m *MicCapturer) Stats() MicStats {
 		DroppedFrames:   m.droppedFrames.Load(),
 		MaxDurationHits: m.maxDurationHits.Load(),
 		RecoveredCount:  m.recoveredCount.Load(),
-		Closed:          m.closed.Load(),
+		Closed:          closed,
+		SysActive:       sysActive,
+		SysDegraded:     sysDegraded,
+		SysOnly:         sysOnly,
 	}
 }
 

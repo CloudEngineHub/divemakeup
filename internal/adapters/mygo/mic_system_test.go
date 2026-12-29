@@ -1053,3 +1053,173 @@ func TestMicCapturerDisableMixedModePreservesMicFramesAndFramer(t *testing.T) {
 		t.Fatalf("expected 2 frames after completing preserved partial mic frame, got %d", got)
 	}
 }
+
+func TestMicStatsDualAudioTransitions(t *testing.T) {
+	// 1. Disabled system audio: all 3 flags false.
+	plainBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	plain, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: false,
+		Backend:            plainBackend,
+	})
+	if err != nil {
+		t.Fatalf("plain NewMicCapturer: %v", err)
+	}
+	if st := plain.Stats(); st.SysActive || st.SysDegraded || st.SysOnly {
+		t.Fatalf("plain stats got active=%v degraded=%v only=%v, want all false", st.SysActive, st.SysDegraded, st.SysOnly)
+	}
+	_ = plain.Close()
+
+	if !systemAudioAllowedOnBuild() {
+		// Store build: even with IncludeSystemAudio=true, all 3 flags MUST remain false.
+		smc, err := NewMicCapturer(MicOptions{
+			SampleRate:         16000,
+			FrameDuration:      20 * time.Millisecond,
+			IncludeSystemAudio: true,
+			Backend:            plainBackend,
+		})
+		if err != nil {
+			t.Fatalf("store NewMicCapturer: %v", err)
+		}
+		defer smc.Close()
+		if st := smc.Stats(); st.SysActive || st.SysDegraded || st.SysOnly {
+			t.Fatalf("store stats got active=%v degraded=%v only=%v, want all false", st.SysActive, st.SysDegraded, st.SysOnly)
+		}
+		return
+	}
+
+	// 2. Direct mixed mode -> live disable (must NOT look degraded) -> live re-enable -> Close.
+	mixBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	mc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            mixBackend,
+	})
+	if err != nil {
+		t.Fatalf("mix NewMicCapturer: %v", err)
+	}
+	if err := mc.Start(1); err != nil {
+		t.Fatalf("mix Start(1): %v", err)
+	}
+	if st := mc.Stats(); !st.SysActive || st.SysDegraded || st.SysOnly {
+		t.Fatalf("mixed stats got active=%v degraded=%v only=%v, want active=true degraded=false only=false", st.SysActive, st.SysDegraded, st.SysOnly)
+	}
+	mc.SetIncludeSystemAudio(false)
+	if st := mc.Stats(); st.SysActive || st.SysDegraded || st.SysOnly {
+		t.Fatalf("after deliberate disable got active=%v degraded=%v only=%v, want all false", st.SysActive, st.SysDegraded, st.SysOnly)
+	}
+	mc.SetIncludeSystemAudio(true)
+	if st := mc.Stats(); !st.SysActive || st.SysDegraded || st.SysOnly {
+		t.Fatalf("after re-enable got active=%v degraded=%v only=%v, want active=true degraded=false only=false", st.SysActive, st.SysDegraded, st.SysOnly)
+	}
+	_ = mc.Close()
+	if st := mc.Stats(); st.SysActive || st.SysDegraded || st.SysOnly || !st.Closed {
+		t.Fatalf("after Close got active=%v degraded=%v only=%v closed=%v, want false/false/false/true", st.SysActive, st.SysDegraded, st.SysOnly, st.Closed)
+	}
+
+	// 3. Direct loopback open failure -> SysDegraded=true, SysActive=false, SysOnly=false.
+	degradeBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				return nil, errors.New("loopback denied")
+			}
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	dmc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            degradeBackend,
+	})
+	if err != nil {
+		t.Fatalf("degrade NewMicCapturer: %v", err)
+	}
+	defer dmc.Close()
+	if err := dmc.Start(1); err != nil {
+		t.Fatalf("degrade Start(1) should fall back to mic-only, got %v", err)
+	}
+	if st := dmc.Stats(); st.SysActive || !st.SysDegraded || st.SysOnly {
+		t.Fatalf("degrade stats got active=%v degraded=%v only=%v, want active=false degraded=true only=false", st.SysActive, st.SysDegraded, st.SysOnly)
+	}
+
+	// 4. Direct mic-less fallback -> SysActive=true, SysDegraded=false, SysOnly=true.
+	sysOnlyBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if !req.SystemAudio {
+				return nil, errors.New("no microphone")
+			}
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	omc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            sysOnlyBackend,
+	})
+	if err != nil {
+		t.Fatalf("sysOnly NewMicCapturer: %v", err)
+	}
+	defer omc.Close()
+	if err := omc.Start(2); err != nil {
+		t.Fatalf("sysOnly Start(2): %v", err)
+	}
+	if st := omc.Stats(); !st.SysActive || st.SysDegraded || !st.SysOnly {
+		t.Fatalf("sysOnly stats got active=%v degraded=%v only=%v, want active=true degraded=false only=true", st.SysActive, st.SysDegraded, st.SysOnly)
+	}
+
+	// 5. Direct runtime loopback error -> SysDegraded=true, SysActive=false, SysOnly=false.
+	noticeCh := make(chan error, 1)
+	rtBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, failErr: errors.New("tap revoked")}, nil
+			}
+			return &blockingIdleStream{format: audiocapture.PresetSpeech, stopCh: make(chan struct{})}, nil
+		},
+	)
+	rmc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            rtBackend,
+		OnSystemAudioNotice: func(err error) {
+			select {
+			case noticeCh <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("rt NewMicCapturer: %v", err)
+	}
+	defer rmc.Close()
+	if err := rmc.Start(3); err != nil {
+		t.Fatalf("rt Start(3): %v", err)
+	}
+	select {
+	case <-noticeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runtime loopback error notice")
+	}
+	rmc.WaitCallbacks()
+	if st := rmc.Stats(); st.SysActive || !st.SysDegraded || st.SysOnly {
+		t.Fatalf("runtime degraded stats got active=%v degraded=%v only=%v, want active=false degraded=true only=false", st.SysActive, st.SysDegraded, st.SysOnly)
+	}
+}

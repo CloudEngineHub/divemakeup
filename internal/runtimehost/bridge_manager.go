@@ -18,6 +18,7 @@ import (
 
 type activeTurnEntry struct {
 	id        uint64
+	taskID    string
 	cancel    context.CancelFunc
 	cancelled bool
 }
@@ -28,17 +29,81 @@ type BridgeManager struct {
 	BinaryOverrides map[string]string
 	Timeout         time.Duration
 
-	mu       sync.Mutex
-	nextTurn uint64
-	active   map[string]*activeTurnEntry
-	closed   bool
-	dedup    map[string]*FrameDeduper
+	mu         sync.Mutex
+	nextTurn   uint64
+	active     map[string]*activeTurnEntry
+	closed     bool
+	dedup      map[string]*FrameDeduper
+	probeCache *cliProbeCache
+	piPool     *piProcessPool
+	codexPool  *codexProcessPool
 }
 
 func NewBridgeManager() *BridgeManager {
 	return &BridgeManager{
-		active: make(map[string]*activeTurnEntry),
-		dedup:  make(map[string]*FrameDeduper),
+		active:     make(map[string]*activeTurnEntry),
+		dedup:      make(map[string]*FrameDeduper),
+		probeCache: newCLIProbeCache(),
+		piPool:     newPiProcessPool(),
+		codexPool:  newCodexProcessPool(),
+	}
+}
+
+func (m *BridgeManager) getProbeCache() *cliProbeCache {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.probeCache == nil {
+		m.probeCache = newCLIProbeCache()
+	}
+	return m.probeCache
+}
+
+func (m *BridgeManager) getPiPool() *piProcessPool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	if m.piPool == nil {
+		m.piPool = newPiProcessPool()
+	}
+	return m.piPool
+}
+
+func (m *BridgeManager) getCodexPool() *codexProcessPool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	if m.codexPool == nil {
+		m.codexPool = newCodexProcessPool()
+	}
+	return m.codexPool
+}
+
+// InvalidateProbeCache clears cached binary capability probes and vision negative-cache entries.
+// Pass no arguments (or "") to clear all agents; pass one or more agent IDs to clear only those.
+func (m *BridgeManager) InvalidateProbeCache(agentIDs ...string) {
+	m.mu.Lock()
+	pc := m.probeCache
+	m.mu.Unlock()
+	if pc != nil {
+		pc.invalidate(agentIDs...)
+	}
+}
+
+// CloseTask immediately terminates and removes all task-scoped warm CLI subprocesses for taskID.
+func (m *BridgeManager) CloseTask(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	m.mu.Lock()
+	pool := m.piPool
+	m.mu.Unlock()
+	if pool != nil {
+		pool.closeTask(taskID)
 	}
 }
 
@@ -68,6 +133,10 @@ func (m *BridgeManager) timeout() time.Duration {
 }
 
 func (m *BridgeManager) registerActive(tag string, cancel context.CancelFunc) (uint64, error) {
+	return m.registerActiveWithTask(tag, "", cancel)
+}
+
+func (m *BridgeManager) registerActiveWithTask(tag, taskID string, cancel context.CancelFunc) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -80,6 +149,7 @@ func (m *BridgeManager) registerActive(tag string, cancel context.CancelFunc) (u
 	id := m.nextTurn
 	m.active[tag] = &activeTurnEntry{
 		id:     id,
+		taskID: strings.TrimSpace(taskID),
 		cancel: cancel,
 	}
 	return id, nil
@@ -97,19 +167,24 @@ func (m *BridgeManager) cancelTag(tag string) bool {
 	m.mu.Lock()
 	entry, ok := m.active[tag]
 	var cancel context.CancelFunc
+	var taskID string
 	if ok && !entry.cancelled {
 		entry.cancelled = true
 		cancel = entry.cancel
+		taskID = entry.taskID
 	}
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
+		if taskID != "" {
+			m.CloseTask(taskID)
+		}
 		return true
 	}
 	return false
 }
 
-// Close cancels all active in-flight CLI bridge turns immediately.
+// Close cancels all active in-flight CLI bridge turns and shuts down all warm process pools immediately.
 func (m *BridgeManager) Close() {
 	m.mu.Lock()
 	m.closed = true
@@ -121,9 +196,19 @@ func (m *BridgeManager) Close() {
 		}
 		delete(m.active, tag)
 	}
+	piPool := m.piPool
+	m.piPool = nil
+	codexPool := m.codexPool
+	m.codexPool = nil
 	m.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
+	}
+	if piPool != nil {
+		piPool.Close()
+	}
+	if codexPool != nil {
+		codexPool.Close()
 	}
 }
 
@@ -292,15 +377,18 @@ func (m *BridgeManager) probeAgent(ctx context.Context, id string, allowTier2 bo
 		cbe := newCLIBridgeError(CLIBridgeErrorUnavailable, id, 0, false, ErrCLITier2NotOptedIn.Error(), ErrCLITier2NotOptedIn)
 		return ipc.CLIBridgeAgentStatus{ID: id, Tier: 2, ErrorKind: string(cbe.Kind), ErrorText: cbe.Error()}, cbe
 	}
+	// Explicit manual Probe always clears relevant cached capabilities and vision negative cache.
+	pc := m.getProbeCache()
+	pc.invalidate(id)
 	switch id {
 	case "codex":
-		b := &CodexAppServerBridge{BinaryPath: m.binOverride("codex"), Timeout: m.timeout(), Deduper: m.deduperFor("codex")}
+		b := &CodexAppServerBridge{BinaryPath: m.binOverride("codex"), Timeout: m.timeout(), Deduper: m.deduperFor("codex"), probeCache: pc}
 		return b.Probe(ctx), nil
 	case "claude":
-		b := &ClaudeCLIBridge{BinaryPath: m.binOverride("claude"), Timeout: m.timeout(), Deduper: m.deduperFor("claude")}
+		b := &ClaudeCLIBridge{BinaryPath: m.binOverride("claude"), Timeout: m.timeout(), Deduper: m.deduperFor("claude"), probeCache: pc}
 		return b.Probe(ctx), nil
 	case "pi":
-		b := &PiRPCBridge{BinaryPath: m.binOverride("pi"), Timeout: m.timeout(), Deduper: m.deduperFor("pi")}
+		b := &PiRPCBridge{BinaryPath: m.binOverride("pi"), Timeout: m.timeout(), Deduper: m.deduperFor("pi"), probeCache: pc}
 		return b.Probe(ctx), nil
 	default:
 		spec, ok := acpAgentSpecs[id]
@@ -334,23 +422,52 @@ func (m *BridgeManager) runTurn(ctx context.Context, req ipc.CLIBridgeRequest) (
 	if len(req.ImagePNG) > 0 && !req.PrivacyCertified {
 		return "", errors.New("cli-bridge: image attachment refused (privacy exclusion not certified)")
 	}
+	pc := m.getProbeCache()
 	switch id {
 	case "codex":
-		b := &CodexAppServerBridge{BinaryPath: m.binOverride("codex"), Timeout: m.timeout(), Deduper: m.deduperFor("codex")}
+		b := &CodexAppServerBridge{
+			BinaryPath: m.binOverride("codex"),
+			Timeout:    m.timeout(),
+			Deduper:    m.deduperFor("codex"),
+			probeCache: pc,
+			pool:       m.getCodexPool(),
+		}
 		return b.Turn(ctx, req.ModelID, req.Prompt, req.ImagePNG, req.ImageSHA256)
 	case "claude":
-		b := &ClaudeCLIBridge{BinaryPath: m.binOverride("claude"), Timeout: m.timeout(), Deduper: m.deduperFor("claude")}
+		b := &ClaudeCLIBridge{
+			BinaryPath: m.binOverride("claude"),
+			Timeout:    m.timeout(),
+			Deduper:    m.deduperFor("claude"),
+			probeCache: pc,
+		}
 		return b.TurnWithImage(ctx, req.Prompt, req.ModelID, req.ImagePNG, req.ImageSHA256)
 	case "pi":
-		b := &PiRPCBridge{BinaryPath: m.binOverride("pi"), Timeout: m.timeout(), Deduper: m.deduperFor("pi")}
+		b := &PiRPCBridge{
+			BinaryPath: m.binOverride("pi"),
+			Timeout:    m.timeout(),
+			Deduper:    m.deduperFor("pi"),
+			TaskID:     cliBridgeTaskIDFromContext(ctx),
+			probeCache: pc,
+			pool:       m.getPiPool(),
+		}
 		return b.TurnWithImage(ctx, req.ModelID, req.Prompt, req.ImagePNG, req.ImageSHA256)
 	default:
 		spec, ok := acpAgentSpecs[id]
 		if !ok {
 			return "", fmt.Errorf("cli-bridge: unsupported agent %q", id)
 		}
+		_, binKey, hasBinKey, binErr := resolveBinaryProbeKey(id, m.binOverride(id), spec.DefaultBin)
+		if len(req.ImagePNG) > 0 && binErr == nil && hasBinKey {
+			if _, negHit := pc.getVisionUnsupported(id, req.ModelID, binKey); negHit {
+				return "", ErrCLIVisionUnsupported
+			}
+		}
 		c := &ACPClient{Spec: spec, BinaryPath: m.binOverride(id), Timeout: m.timeout()}
-		return c.Turn(ctx, req.ModelID, req.Prompt, req.ImagePNG, req.ImageSHA256)
+		reply, err := c.Turn(ctx, req.ModelID, req.Prompt, req.ImagePNG, req.ImageSHA256)
+		if err != nil && errors.Is(err, ErrCLIVisionUnsupported) && binErr == nil && hasBinKey && ctx.Err() == nil {
+			pc.setVisionUnsupported(ctx, id, req.ModelID, binKey, err.Error(), defaultVisionUnsupportedTTL)
+		}
+		return reply, err
 	}
 }
 
@@ -410,12 +527,13 @@ func (m *BridgeManager) Handle(ctx context.Context, req ipc.CLIBridgeRequest) ip
 
 	case "turn":
 		id := normalizeCLIBridgeID(req.AgentID)
+		taskID := cliBridgeTaskIDFromContext(ctx)
 		tag := strings.TrimSpace(req.RequestTag)
 		if tag == "" {
 			tag = randomRequestTag()
 		}
 		turnCtx, cancel := context.WithCancel(ctx)
-		turnID, err := m.registerActive(tag, cancel)
+		turnID, err := m.registerActiveWithTask(tag, taskID, cancel)
 		if err != nil {
 			cancel()
 			cbe := classifyCLIBridgeError(id, err)
@@ -432,6 +550,9 @@ func (m *BridgeManager) Handle(ctx context.Context, req ipc.CLIBridgeRequest) ip
 		}()
 		reply, err := m.runTurn(turnCtx, req)
 		if err != nil {
+			if taskID != "" {
+				m.CloseTask(taskID)
+			}
 			cbe := classifyCLIBridgeError(id, err)
 			return ipc.CLIBridgeResponse{
 				SupportedOnBuild: true,

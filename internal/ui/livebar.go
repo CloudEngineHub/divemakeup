@@ -35,6 +35,12 @@ const (
 	liveBarResumeH          = 44
 	liveBarSkillGuideH      = 52 // 44px compact active skill strip + 8px container gap
 	liveBarDragThresholdDIP = 4.0
+
+	// AudioBadgeMode values for the compact dual-audio status pill on LiveBar (Direct builds only).
+	AudioBadgeModeNone        = ""
+	AudioBadgeModeMicSys      = "mic_sys"
+	AudioBadgeModeSysOnly     = "sys_only"
+	AudioBadgeModeSysDegraded = "sys_degraded"
 )
 
 // pointerWindowDragSession implements thresholded manual window dragging for clickable
@@ -238,6 +244,7 @@ type LiveBarState struct {
 	VoiceTranscribing        *ui.Signal[bool]
 	SingleWin                *ui.Signal[bool]
 	LockedAppLabel           *ui.Signal[string]
+	AudioBadgeMode           *ui.Signal[string]
 	MenuOpen                 *ui.Signal[bool]
 	StatusText               *ui.Signal[string]
 	Phase                    *ui.Signal[control.SessionPhase]
@@ -364,6 +371,7 @@ func NewLiveBarStateWithLang(langSig *ui.Signal[Language], initialEpoch uint64) 
 		VoiceTranscribing:   ui.NewSignal(false),
 		SingleWin:           ui.NewSignal(false),
 		LockedAppLabel:      ui.NewSignal(""),
+		AudioBadgeMode:      ui.NewSignal(AudioBadgeModeNone),
 		MenuOpen:            ui.NewSignal(false),
 		StatusText:          ui.NewSignal(c.ModeTutor),
 		Phase:               ui.NewSignal(control.SessionPhaseActive),
@@ -585,6 +593,121 @@ func execModeBadgeVisual(lang Language, execMode bool, tier string) execModeBadg
 		fg:     tokStatusOKFg,
 		border: s.LightDark(s.Hex("#A7F3D0"), s.RGBA(91, 214, 154, 0.38)),
 	}
+}
+
+func (st *LiveBarState) audioBadgeModeValue() string {
+	if buildflags.IsStoreBuild() || st == nil || st.AudioBadgeMode == nil {
+		return AudioBadgeModeNone
+	}
+	switch m := st.AudioBadgeMode.Get(); m {
+	case AudioBadgeModeMicSys, AudioBadgeModeSysOnly, AudioBadgeModeSysDegraded:
+		return m
+	default:
+		return AudioBadgeModeNone
+	}
+}
+
+func audioBadgeLabel(lang Language, mode string) string {
+	switch mode {
+	case AudioBadgeModeMicSys:
+		return v092Label(lang, "livebar_audio_mic_sys")
+	case AudioBadgeModeSysOnly:
+		return v092Label(lang, "livebar_audio_sys_only")
+	case AudioBadgeModeSysDegraded:
+		return v092Label(lang, "livebar_audio_sys_degraded")
+	default:
+		return ""
+	}
+}
+
+func (st *LiveBarState) audioBadgeExtraWidth() int {
+	mode := st.audioBadgeModeValue()
+	if mode == AudioBadgeModeNone {
+		return 0
+	}
+	lang := LangZH
+	if st.Lang != nil {
+		lang = st.Lang.Get()
+	}
+	lbl := audioBadgeLabel(lang, mode)
+	if lbl == "" {
+		return 0
+	}
+	// Conservative width estimate at FontSize(11) Semibold + 14px horiz padding + 2px border + 8px gap/buffer.
+	w := 24
+	for _, r := range lbl {
+		if r > 0x7F {
+			w += 12
+		} else {
+			w += 7
+		}
+	}
+	return w
+}
+
+type audioBadgeVisualSpec struct {
+	label  string
+	bg     s.Color
+	fg     s.Color
+	border s.Color
+}
+
+func audioBadgeVisual(lang Language, mode string) audioBadgeVisualSpec {
+	switch mode {
+	case AudioBadgeModeSysDegraded:
+		return audioBadgeVisualSpec{
+			label:  v092Label(lang, "livebar_audio_sys_degraded"),
+			bg:     tokStatusWarnBg,
+			fg:     tokStatusWarnFg,
+			border: s.LightDark(s.Hex("#FDE68A"), s.RGBA(245, 158, 11, 0.38)),
+		}
+	case AudioBadgeModeSysOnly:
+		return audioBadgeVisualSpec{
+			label:  v092Label(lang, "livebar_audio_sys_only"),
+			bg:     tokStatusOKBg,
+			fg:     tokStatusOKFg,
+			border: s.LightDark(s.Hex("#A7F3D0"), s.RGBA(91, 214, 154, 0.38)),
+		}
+	case AudioBadgeModeMicSys:
+		return audioBadgeVisualSpec{
+			label:  v092Label(lang, "livebar_audio_mic_sys"),
+			bg:     tokAccentSoft,
+			fg:     tokAccentInk,
+			border: tokAccent,
+		}
+	default:
+		return audioBadgeVisualSpec{}
+	}
+}
+
+func renderAudioBadgePill(langSig *ui.Signal[Language], modeSig *ui.Signal[string]) {
+	if buildflags.IsStoreBuild() || modeSig == nil {
+		return
+	}
+	specFn := func() audioBadgeVisualSpec {
+		lang := LangZH
+		if langSig != nil {
+			lang = langSig.Get()
+		}
+		return audioBadgeVisual(lang, modeSig.Get())
+	}
+	ui.Box().Style(
+		s.Padding(s.Pad(3, 7)),
+		s.Radius(999),
+		s.NoShrink(true),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Background(func() s.Color { return specFn().bg }),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color { return specFn().border }),
+	).Label(func() string { return specFn().label }).Children(func() {
+		ui.Text(func() string { return specFn().label }).Style(
+			s.FontSize(11),
+			s.FontWeight(s.Semibold),
+			s.TextColor(func() s.Color { return specFn().fg }),
+			s.NoWrap(true),
+		)
+	})
 }
 
 func renderWindowLockPillBadge(langSig *ui.Signal[Language], labelSig *ui.Signal[string], onClick func()) {
@@ -831,12 +954,7 @@ func (st *LiveBarState) DesiredSize() (int, int) {
 	}
 	extra := st.extraLayersHeight()
 	if st.CompactIsland != nil && st.CompactIsland.Get() {
-		if extra > 0 {
-			return liveBarWindowWidth, liveBarCompactHeight + extra + 8
-		}
-		if st.CollapsedMini != nil && st.CollapsedMini.Get() {
-			return liveBarMiniSize, liveBarMiniSize
-		}
+		badgeExtra := st.audioBadgeExtraWidth()
 		w := liveBarCompactWidth
 		if st.showExecModeBadge() {
 			w = liveBarCompactExecWidth
@@ -844,7 +962,25 @@ func (st *LiveBarState) DesiredSize() (int, int) {
 		if st.SingleWin != nil && st.SingleWin.Get() {
 			w += liveBarSingleWinExtraW
 		}
+		w += badgeExtra
+		if extra > 0 {
+			winW := liveBarWindowWidth
+			if badgeExtra > 0 && w > winW {
+				winW = w
+			}
+			return winW, liveBarCompactHeight + extra + 8
+		}
+		if st.CollapsedMini != nil && st.CollapsedMini.Get() {
+			return liveBarMiniSize, liveBarMiniSize
+		}
 		return w, liveBarCompactHeight
+	}
+	if extra := st.audioBadgeExtraWidth(); extra > 0 {
+		winW := liveBarWindowWidth
+		if w := liveBarCompactWidth + extra; w > winW {
+			winW = w
+		}
+		return winW, liveBarCompactH + extra
 	}
 	return liveBarWindowWidth, liveBarCompactH + extra
 }
@@ -1409,6 +1545,9 @@ func RenderLiveBar(state *LiveBarState) {
 				if singleWinOn {
 					compactW += liveBarSingleWinExtraW
 				}
+				capsuleWFn := func() float32 {
+					return float32(compactW + state.audioBadgeExtraWidth())
+				}
 				capsuleWater := diveWater{
 					Radius: liveBarCapsuleRadius, Mood: seaMoodFn, RMS: micRMSFn, Bands: micBandsFn,
 					Orb: state.currentOrbState, Reduce: reduceFn,
@@ -1451,7 +1590,7 @@ func RenderLiveBar(state *LiveBarState) {
 				// Executing: same strip of water, 小潜 at work, the live step beside the stage text, and Stop.
 				if execBandActive {
 					execCapsule := ui.Row().DragWindow().Style(
-						s.Width(compactW),
+						s.Width(capsuleWFn),
 						s.Height(liveBarCapsuleHeight),
 						s.Margin(s.Pad(liveBarHeadroom, 0, 0, 0)),
 						s.Padding(s.Pad(0, 6, 0, 6)),
@@ -1476,6 +1615,11 @@ func RenderLiveBar(state *LiveBarState) {
 					AttachDiveWater(execCapsule, execWater).Children(func() {
 						renderGrip()
 						renderMascotTarget()
+						ui.Show(func() bool {
+							return state.audioBadgeModeValue() != AudioBadgeModeNone
+						}, func() {
+							renderAudioBadgePill(state.Lang, state.AudioBadgeMode)
+						})
 
 						ui.Row().Style(
 							s.Grow(1), s.MinWidth(0), s.Height(32), s.Gap(6),
@@ -1549,7 +1693,7 @@ func RenderLiveBar(state *LiveBarState) {
 					return tokSkyInk
 				}
 				capsule := ui.Row().DragWindow().Style(
-					s.Width(compactW),
+					s.Width(capsuleWFn),
 					s.Height(liveBarCapsuleHeight),
 					s.Margin(s.Pad(liveBarHeadroom, 0, 0, 0)),
 					s.Padding(s.Pad(0, 6, 0, 6)),
@@ -1575,6 +1719,11 @@ func RenderLiveBar(state *LiveBarState) {
 							openSheet(IslandModeSettings)
 						})
 					}
+					ui.Show(func() bool {
+						return state.audioBadgeModeValue() != AudioBadgeModeNone
+					}, func() {
+						renderAudioBadgePill(state.Lang, state.AudioBadgeMode)
+					})
 
 					// Center prompt trigger (thresholded manual drag >= 4 DIP; short tap opens IslandSheet / Task Panel).
 					ui.Row().Style(
@@ -1824,6 +1973,11 @@ func RenderLiveBar(state *LiveBarState) {
 							openSheet(IslandModeSettings)
 						})
 					}
+					ui.Show(func() bool {
+						return state.audioBadgeModeValue() != AudioBadgeModeNone
+					}, func() {
+						renderAudioBadgePill(state.Lang, state.AudioBadgeMode)
+					})
 					ui.Spacer()
 				})
 

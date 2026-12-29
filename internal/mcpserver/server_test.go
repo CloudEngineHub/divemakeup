@@ -835,7 +835,7 @@ func TestV0110ProposeActionSingleCallAutoFieldsAndFailClosed(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("explicit proposal mutated: %+v", gotProps[2])
 	}
-	// 4. Redacted observation MUST fail closed without calling ProposeAction.
+	// 4. Redacted observation MUST fail closed (isError=false with SENSITIVE_SURFACE_REDACTED) without calling ProposeAction.
 	nextObs = ipc.BrokerObserveResponse{ObservationID: "obs-redacted", Redacted: true}
 	mu.Unlock()
 
@@ -843,8 +843,13 @@ func TestV0110ProposeActionSingleCallAutoFieldsAndFailClosed(t *testing.T) {
 		Name:      "divemakeup_propose_action",
 		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
 	})
-	if err == nil && (resRed == nil || !resRed.IsError) {
-		t.Fatalf("expected redacted observation to fail closed, got res=%+v err=%v", resRed, err)
+	if err != nil || resRed == nil || resRed.IsError {
+		t.Fatalf("expected Option 3A structured rejection for redacted observation, got res=%+v err=%v", resRed, err)
+	}
+	var redOut mcpserver.ProposeActionOutput
+	rawRed, _ := json.Marshal(resRed.StructuredContent)
+	if err := json.Unmarshal(rawRed, &redOut); err != nil || redOut.Outcome != "rejected" || redOut.ErrorCode != domain.ErrCodeSensitiveSurfaceRedacted || redOut.Retryable {
+		t.Fatalf("unexpected redacted rejection output: %+v raw=%s err=%v", redOut, string(rawRed), err)
 	}
 
 	// 5. Empty observation_id MUST fail closed without calling ProposeAction.
@@ -986,15 +991,21 @@ func TestV0110ProposeActionAutoLeaseReleaseAndIdempotencySchema(t *testing.T) {
 		t.Fatalf("expected 1 detached-deadline ReleaseLease after terminal success, got n=%d err=%v hasDL=%v", n, rErr, hasDL)
 	}
 
-	// 2. Observe redacted releases auto-acquired lease.
+	// 2. Observe redacted returns Option 3A structured rejection and releases auto-acquired lease.
 	mu.Lock()
 	obsResp, obsErr = ipc.BrokerObserveResponse{ObservationID: "obs-red", Redacted: true}, nil
 	mu.Unlock()
 	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "divemakeup_propose_action",
 		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
-	}); err == nil && (res == nil || !res.IsError) {
-		t.Fatalf("expected error on redacted observe, got res=%+v", res)
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("expected Option 3A structured rejection on redacted observe, got res=%+v err=%v", res, err)
+	} else {
+		var redOut mcpserver.ProposeActionOutput
+		rawRed, _ := json.Marshal(res.StructuredContent)
+		if uErr := json.Unmarshal(rawRed, &redOut); uErr != nil || redOut.Outcome != "rejected" || redOut.ErrorCode != domain.ErrCodeSensitiveSurfaceRedacted {
+			t.Fatalf("unexpected redacted observe rejection: %+v raw=%s err=%v", redOut, string(rawRed), uErr)
+		}
 	}
 	if n, _, _ := getReleases(); n != 2 {
 		t.Fatalf("expected ReleaseLease after redacted observe (count 2), got %d", n)
@@ -1364,7 +1375,154 @@ func TestV0110Wave1A2AutoScopedPreexistingAndEndToEndRelease(t *testing.T) {
 	}); err != nil || res == nil || res.IsError {
 		t.Fatalf("sess1 propose under explicit lease: res=%+v err=%v", res, err)
 	}
-	if res2, err := sess2.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_acquire_lease", Arguments: map[string]any{}}); err == nil && !res2.IsError {
-		t.Fatalf("expected sess2 acquire to fail while sess1 holds explicit lease, got %+v", res2)
+	res2, err := sess2.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_acquire_lease", Arguments: map[string]any{}})
+	if err != nil || res2 == nil || res2.IsError {
+		t.Fatalf("expected Option 3A WRITE_LEASE_BUSY rejection while sess1 holds explicit lease, got res=%+v err=%v", res2, err)
+	}
+	var busyOut mcpserver.LeaseToolOutput
+	rawBusy, _ := json.Marshal(res2.StructuredContent)
+	if uErr := json.Unmarshal(rawBusy, &busyOut); uErr != nil || busyOut.Acquired || busyOut.ErrorCode != domain.ErrCodeWriteLeaseBusy || !busyOut.Retryable {
+		t.Fatalf("unexpected WRITE_LEASE_BUSY output: %+v raw=%s err=%v", busyOut, string(rawBusy), uErr)
+	}
+}
+
+func TestWave3ObserveReasonAndFreshActionIDGuidance(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		obsErr  error
+		propErr error
+	)
+	backend := &recordingMCPBackend{
+		onObserve: func(_ ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return ipc.BrokerObserveResponse{}, obsErr
+		},
+		onPropose: func(p domain.ActionProposal) (domain.ActionResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if propErr != nil {
+				return domain.ActionResult{}, propErr
+			}
+			return domain.ActionResult{ActionID: p.ActionID, Epoch: p.Epoch, Outcome: domain.OutcomeVerified}, nil
+		},
+	}
+
+	srv, err := mcpserver.NewServer(backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	stT, clT := mcp.NewInMemoryTransports()
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx, stT) }()
+	cli := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, nil)
+	session, err := cli.Connect(ctx, clT, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-done
+	}()
+
+	// 1. action_id schema clarifies fresh action_id after pre-dispatch rejection vs reuse on polling/timeout.
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var actionIDDesc string
+	for _, tool := range listed.Tools {
+		if tool.Name != "divemakeup_propose_action" {
+			continue
+		}
+		raw, _ := json.Marshal(tool.InputSchema)
+		var schema map[string]any
+		_ = json.Unmarshal(raw, &schema)
+		props, _ := schema["properties"].(map[string]any)
+		aid, _ := props["action_id"].(map[string]any)
+		actionIDDesc, _ = aid["description"].(string)
+	}
+	lowerDesc := strings.ToLower(actionIDDesc)
+	if !strings.Contains(lowerDesc, "fresh action_id") || !strings.Contains(lowerDesc, "pre-dispatch rejection") || !strings.Contains(lowerDesc, "divemakeup_action_result") {
+		t.Fatalf("action_id schema missing fresh action_id / pre-dispatch rejection guidance: %q", actionIDDesc)
+	}
+
+	// 2. Recoverable divemakeup_observe error preserves outcome="rejected" and reason.
+	mu.Lock()
+	obsErr = &ipc.RemoteError{
+		Code:         domain.ErrCodeTakeoverQuietPeriod,
+		RetryAfterMs: 1200,
+		Message:      "broker: human quiet period active",
+	}
+	mu.Unlock()
+	obsRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "divemakeup_observe", Arguments: map[string]any{}})
+	if err != nil || obsRes == nil || obsRes.IsError {
+		t.Fatalf("expected Option 3A recoverable observe rejection, got res=%+v err=%v", obsRes, err)
+	}
+	var obsOut mcpserver.ObserveToolOutput
+	rawObs, _ := json.Marshal(obsRes.StructuredContent)
+	if uErr := json.Unmarshal(rawObs, &obsOut); uErr != nil {
+		t.Fatalf("unmarshal ObserveToolOutput: %v (%s)", uErr, string(rawObs))
+	}
+	if obsOut.Outcome != "rejected" || !strings.Contains(obsOut.Reason, "human quiet period active") || obsOut.ErrorCode != domain.ErrCodeTakeoverQuietPeriod || obsOut.RetryAfterMs != 1200 {
+		t.Fatalf("unexpected ObserveToolOutput: %+v", obsOut)
+	}
+
+	// 3. Pre-dispatch rejection codes instruct callers to use a fresh action_id.
+	codes := []string{
+		domain.ErrCodeObservationStale,
+		domain.ErrCodeTargetOutsideBounds,
+		domain.ErrCodeSensitiveSurfaceRedacted,
+		domain.ErrCodeApprovalDenied,
+		domain.ErrCodeApprovalExpired,
+	}
+	for _, code := range codes {
+		mu.Lock()
+		propErr = &ipc.RemoteError{Code: code, Message: "rejected: " + code}
+		mu.Unlock()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "divemakeup_propose_action",
+			Arguments: map[string]any{
+				"session_id":     "sess-w3",
+				"epoch":          1,
+				"observation_id": "obs-w3",
+				"kind":           "move",
+				"x":              10,
+				"y":              10,
+			},
+		})
+		if err != nil || res == nil || res.IsError {
+			t.Fatalf("code %s: expected Option 3A rejection, got res=%+v err=%v", code, res, err)
+		}
+		var out mcpserver.ProposeActionOutput
+		raw, _ := json.Marshal(res.StructuredContent)
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			t.Fatalf("code %s: unmarshal failed: %v", code, uErr)
+		}
+		if !strings.Contains(strings.ToLower(out.SuggestedAction), "fresh action_id") {
+			t.Fatalf("code %s: suggested_action missing 'fresh action_id': %q", code, out.SuggestedAction)
+		}
+	}
+
+	// 4. fatalToolResult aligns all error metadata keys including retry_after_ms.
+	fatalRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "bogus_kind"},
+	})
+	if err != nil || fatalRes == nil || !fatalRes.IsError {
+		t.Fatalf("expected fatalToolResult IsError=true, got res=%+v err=%v", fatalRes, err)
+	}
+	sc, ok := fatalRes.StructuredContent.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map StructuredContent on fatalToolResult, got %T", fatalRes.StructuredContent)
+	}
+	for _, key := range []string{"outcome", "error_code", "retryable", "retry_after_ms", "suggested_action", "reason"} {
+		if _, exists := sc[key]; !exists {
+			t.Fatalf("fatalToolResult missing key %q in %+v", key, sc)
+		}
 	}
 }

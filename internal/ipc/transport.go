@@ -240,8 +240,26 @@ func (s *Server) acceptLoop() {
 	}
 }
 
-func (s *Server) writeSignedResponse(cw *connWriter, principalID, reqID, reqNonceHex, msgType string, ok bool, errMsg string, payload []byte) error {
-	sig, err := s.cfg.Authenticator.SignResponse(principalID, reqID, reqNonceHex, msgType, ok, errMsg, payload)
+func extractErrorCode(err error) (string, int64) {
+	if err == nil {
+		return "", 0
+	}
+	var ce CodedError
+	if errors.As(err, &ce) && ce != nil {
+		retryMs := ce.IPCRetryAfterMs()
+		if retryMs < 0 {
+			retryMs = 0
+		}
+		return ce.IPCErrorCode(), retryMs
+	}
+	return "", 0
+}
+
+func (s *Server) writeSignedResponse(cw *connWriter, principalID, reqID, reqNonceHex, msgType string, ok bool, errMsg, errCode string, retryAfterMs int64, payload []byte) error {
+	if retryAfterMs < 0 {
+		retryAfterMs = 0
+	}
+	sig, err := s.cfg.Authenticator.SignResponse(principalID, reqID, reqNonceHex, msgType, ok, errMsg, errCode, retryAfterMs, payload)
 	if err != nil {
 		sig = ""
 	}
@@ -250,6 +268,8 @@ func (s *Server) writeSignedResponse(cw *connWriter, principalID, reqID, reqNonc
 		RequestID:      reqID,
 		OK:             ok,
 		Error:          errMsg,
+		ErrorCode:      errCode,
+		RetryAfterMs:   retryAfterMs,
 		ResponseSigHex: sig,
 		Payload:        payload,
 	}, s.cfg.IODeadline)
@@ -347,7 +367,7 @@ func (s *Server) serveConn(conn net.Conn) {
 			// When HMAC + OS peer verified cleanly and ONLY role policy rejected the message type,
 			// return a mutually authenticated ErrForbiddenRole response (Codex P1-04).
 			if errors.Is(vErr, ErrForbiddenRole) {
-				_ = s.writeSignedResponse(cw, msg.Envelope.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, vErr.Error(), nil)
+				_ = s.writeSignedResponse(cw, msg.Envelope.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, vErr.Error(), "", 0, nil)
 			} else {
 				_ = cw.write(WireMessage{
 					Kind:      "response",
@@ -374,13 +394,13 @@ func (s *Server) serveConn(conn net.Conn) {
 
 		if msg.Envelope.MessageType == MsgApprovalSubscribe {
 			if vp.Role != domain.RoleApproval {
-				_ = s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, ErrForbiddenRole.Error(), nil)
+				_ = s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, ErrForbiddenRole.Error(), "", 0, nil)
 				continue
 			}
 			s.mu.Lock()
 			if s.hasApproval && s.approvalConn != cw {
 				s.mu.Unlock()
-				_ = s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, ErrApprovalAlreadyOpen.Error(), nil)
+				_ = s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, ErrApprovalAlreadyOpen.Error(), "", 0, nil)
 				continue
 			}
 			s.approvalConn = cw
@@ -392,7 +412,7 @@ func (s *Server) serveConn(conn net.Conn) {
 			if s.cfg.OnApprovalConnected != nil {
 				s.cfg.OnApprovalConnected(vp)
 			}
-			if err := s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, true, "", nil); err != nil {
+			if err := s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, true, "", "", 0, nil); err != nil {
 				return
 			}
 			continue
@@ -410,7 +430,7 @@ func (s *Server) serveConn(conn net.Conn) {
 		select {
 		case sem <- struct{}{}:
 		default:
-			_ = s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, "ipc: too many concurrent requests on connection", nil)
+			_ = s.writeSignedResponse(cw, vp.PrincipalID, msg.RequestID, msg.Envelope.NonceHex, msg.Envelope.MessageType, false, "ipc: too many concurrent requests on connection", "", 0, nil)
 			continue
 		}
 
@@ -429,7 +449,8 @@ func (s *Server) serveConn(conn net.Conn) {
 			respObj, hErr := s.cfg.Handler(connCtx, reqPrincipal, msgType, reqPayload)
 			clear(reqPayload)
 			if hErr != nil {
-				_ = s.writeSignedResponse(cw, reqPrincipal.PrincipalID, reqID, reqNonce, msgType, false, hErr.Error(), nil)
+				errCode, retryAfterMs := extractErrorCode(hErr)
+				_ = s.writeSignedResponse(cw, reqPrincipal.PrincipalID, reqID, reqNonce, msgType, false, hErr.Error(), errCode, retryAfterMs, nil)
 				if s.cfg.OnPostResponse != nil {
 					s.cfg.OnPostResponse(reqPrincipal, msgType, false)
 				}
@@ -440,14 +461,14 @@ func (s *Server) serveConn(conn net.Conn) {
 				var mErr error
 				respBytes, mErr = json.Marshal(respObj)
 				if mErr != nil {
-					_ = s.writeSignedResponse(cw, reqPrincipal.PrincipalID, reqID, reqNonce, msgType, false, "ipc: encode handler response failed", nil)
+					_ = s.writeSignedResponse(cw, reqPrincipal.PrincipalID, reqID, reqNonce, msgType, false, "ipc: encode handler response failed", "", 0, nil)
 					if s.cfg.OnPostResponse != nil {
 						s.cfg.OnPostResponse(reqPrincipal, msgType, false)
 					}
 					return
 				}
 			}
-			if wErr := s.writeSignedResponse(cw, reqPrincipal.PrincipalID, reqID, reqNonce, msgType, true, "", respBytes); wErr != nil {
+			if wErr := s.writeSignedResponse(cw, reqPrincipal.PrincipalID, reqID, reqNonce, msgType, true, "", "", 0, respBytes); wErr != nil {
 				_ = conn.Close()
 				return
 			}
@@ -608,10 +629,15 @@ func (c *Client) Call(ctx context.Context, msgType string, reqObj any, out any) 
 			return io.EOF
 		}
 		if !resp.OK {
-			if resp.Error == "" {
-				return errors.New("ipc: broker rejected request")
+			errMsg := resp.Error
+			if errMsg == "" {
+				errMsg = "ipc: broker rejected request"
 			}
-			return errors.New(resp.Error)
+			return &RemoteError{
+				Message:      errMsg,
+				Code:         resp.ErrorCode,
+				RetryAfterMs: resp.RetryAfterMs,
+			}
 		}
 		if out != nil && len(resp.Payload) > 0 {
 			if err := decodeStrictJSON(resp.Payload, out); err != nil {
@@ -789,10 +815,12 @@ func (c *Client) readLoop() {
 				delete(c.pending, msg.RequestID)
 			}
 			c.pendingMu.Unlock()
-			// Mutual server authentication bound to (principalID, requestID, reqNonce, msgType, ok, error, payload) (Codex P1-04).
-			vErr := VerifyResponseMAC(secretCopy, c.principalID, msg.RequestID, pc.nonceHex, pc.msgType, msg.OK, msg.Error, msg.Payload, msg.ResponseSigHex)
+			// Mutual server authentication bound to (principalID, requestID, reqNonce, msgType, ok, error, errorCode, retryAfterMs, payload) (Codex P1-04).
+			vErr := VerifyResponseMAC(secretCopy, c.principalID, msg.RequestID, pc.nonceHex, pc.msgType, msg.OK, msg.Error, msg.ErrorCode, msg.RetryAfterMs, msg.Payload, msg.ResponseSigHex)
 			clear(secretCopy)
 			if vErr != nil {
+				msg.ErrorCode = ""
+				msg.RetryAfterMs = 0
 				if msg.OK || msg.ResponseSigHex != "" {
 					msg.OK = false
 					msg.Payload = nil

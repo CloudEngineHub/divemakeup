@@ -210,6 +210,7 @@ type mygoMicAdapter struct {
 	openedWithFallback        bool
 	onError                   func(error)
 	onSystemAudioNotice       func(error)
+	onAudioStateChange        func()
 	shouldGateSystemAudio     func() bool
 	rmsMeter                  *AtomicRMSMeter
 	seaBands                  *AtomicSeaBands
@@ -305,6 +306,7 @@ func (a *mygoMicAdapter) SetIncludeSystemAudio(enabled bool) {
 			liveCap.SetIncludeSystemAudio(liveWant)
 		}
 		a.sysToggleMu.Unlock()
+		a.notifyAudioStateChange()
 		return
 	}
 	if a.activeIncludeSystemAudio == want {
@@ -330,6 +332,33 @@ func (a *mygoMicAdapter) SetIncludeSystemAudio(enabled bool) {
 		if doneCh != nil {
 			<-doneCh
 		}
+	}
+	a.notifyAudioStateChange()
+}
+
+// Stats returns the underlying MicCapturer's non-PII telemetry snapshot (zero-value if not opened).
+func (a *mygoMicAdapter) Stats() mygoadapter.MicStats {
+	if a == nil {
+		return mygoadapter.MicStats{}
+	}
+	a.mu.Lock()
+	capHandle := a.capturer
+	a.mu.Unlock()
+	if capHandle == nil {
+		return mygoadapter.MicStats{}
+	}
+	return capHandle.Stats()
+}
+
+func (a *mygoMicAdapter) notifyAudioStateChange() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	cb := a.onAudioStateChange
+	a.mu.Unlock()
+	if cb != nil {
+		cb()
 	}
 }
 
@@ -608,6 +637,7 @@ func (a *mygoMicAdapter) Start(sessionID string, epoch uint64) error {
 		}
 		a.mu.Unlock()
 	}
+	a.notifyAudioStateChange()
 	return err
 }
 
@@ -661,6 +691,7 @@ func (a *mygoMicAdapter) StartHandsFreeStream(sessionID string, epoch uint64) (<
 		}
 		a.mu.Unlock()
 	}
+	a.notifyAudioStateChange()
 	return ch, nil
 }
 
@@ -713,6 +744,7 @@ func (a *mygoMicAdapter) StopAndCommit() ([]tutor.AudioFrame, error) {
 	if notifyFn != nil {
 		notifyFn(0)
 	}
+	a.notifyAudioStateChange()
 
 	if capHit {
 		return nil, ErrPTTBlockedSafety
@@ -778,6 +810,7 @@ func (a *mygoMicAdapter) Abort() {
 	if capHandle != nil {
 		capHandle.Abort()
 	}
+	a.notifyAudioStateChange()
 }
 
 func (a *mygoMicAdapter) Close() error {
@@ -1375,6 +1408,11 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 				a.handleSystemAudioNotice(err)
 			}
 		}
+		micAdapter.onAudioStateChange = func() {
+			if a := appRef.Load(); a != nil {
+				a.syncLiveBarAudioBadgeFromCurrent()
+			}
+		}
 	}
 
 	core := NewSessionCore(SessionCoreOptions{
@@ -1685,6 +1723,7 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 						app.LiveBar.MicRMS.Set(0)
 					}
 				})
+				app.postLiveBarAudioBadge(active)
 				app.Dispatcher.Post(WindowRoleQuickInput, func() {
 					if app.QuickInput == nil {
 						return
@@ -17682,6 +17721,49 @@ func formatQuickSettingsCloudSummary(lang Language, providers []ThirdPartyAIProv
 	return names
 }
 
+func resolveAudioBadgeMode(cfgEnabled, listening bool, stats mygoadapter.MicStats) string {
+	if buildflags.IsStoreBuild() || !cfgEnabled || !listening {
+		return AudioBadgeModeNone
+	}
+	if stats.SysDegraded {
+		return AudioBadgeModeSysDegraded
+	}
+	if stats.SysOnly {
+		return AudioBadgeModeSysOnly
+	}
+	if stats.SysActive {
+		return AudioBadgeModeMicSys
+	}
+	return AudioBadgeModeNone
+}
+
+func (a *DesktopApp) syncLiveBarAudioBadgeFromCurrent() {
+	if a == nil {
+		return
+	}
+	listening := a.currentActiveMicEpoch() != 0
+	if !listening && a.micAdapter != nil && a.micAdapter.Stats().ActiveEpoch != 0 {
+		listening = true
+	}
+	a.postLiveBarAudioBadge(listening)
+}
+
+func (a *DesktopApp) postLiveBarAudioBadge(listening bool) {
+	if a == nil || a.Dispatcher == nil || a.LiveBar == nil || a.LiveBar.AudioBadgeMode == nil {
+		return
+	}
+	mode := AudioBadgeModeNone
+	if !buildflags.IsStoreBuild() && listening && a.Core != nil && a.micAdapter != nil {
+		cfgEnabled := a.Core.Config().Audio.EffectiveSystemAudioEnabled()
+		mode = resolveAudioBadgeMode(cfgEnabled, listening, a.micAdapter.Stats())
+	}
+	a.Dispatcher.Post(WindowRoleLiveBar, func() {
+		if a.LiveBar != nil && a.LiveBar.AudioBadgeMode != nil && a.LiveBar.AudioBadgeMode.Get() != mode {
+			a.LiveBar.AudioBadgeMode.Set(mode)
+		}
+	})
+}
+
 func (a *DesktopApp) handleSystemAudioNotice(err error) {
 	if a == nil || err == nil {
 		return
@@ -17706,6 +17788,7 @@ func (a *DesktopApp) handleSystemAudioNotice(err error) {
 				a.LiveBar.SetTranscript(msg)
 			}
 		})
+		a.syncLiveBarAudioBadgeFromCurrent()
 	}
 }
 

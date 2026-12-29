@@ -1158,6 +1158,9 @@ func executeClassicTaskWithPrepared(
 	if taskID == "" {
 		taskID = fmt.Sprintf("task_rt_%d", time.Now().UnixNano())
 	}
+	if req.BridgeManager != nil {
+		defer req.BridgeManager.CloseTask(taskID)
+	}
 	sessionID := strings.TrimSpace(req.SessionID)
 	if sessionID == "" {
 		sessionID = fmt.Sprintf("session_rt_%d", time.Now().UnixNano())

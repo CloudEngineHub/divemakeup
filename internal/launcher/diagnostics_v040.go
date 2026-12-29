@@ -31,13 +31,14 @@ type DoctorCheck struct {
 
 // DoctorReport is emitted by `dive-launcher --doctor --json`.
 type DoctorReport struct {
-	Version     string        `json:"version"`
-	GOOS        string        `json:"goos"`
-	GOARCH      string        `json:"goarch"`
-	GeneratedAt string        `json:"generated_at"`
-	AllOK       bool          `json:"all_ok"`
-	Checks      []DoctorCheck `json:"checks"`
-	FixCommands []string      `json:"fix_commands,omitempty"`
+	Version          string                     `json:"version"`
+	GOOS             string                     `json:"goos"`
+	GOARCH           string                     `json:"goarch"`
+	GeneratedAt      string                     `json:"generated_at"`
+	AllOK            bool                       `json:"all_ok"`
+	Checks           []DoctorCheck              `json:"checks"`
+	FixCommands      []string                   `json:"fix_commands,omitempty"`
+	ActionStageStats telemetry.ActionStageStats `json:"action_stage_stats"`
 }
 
 func appendUniqueFixCommand(dst []string, cmd string) []string {
@@ -245,18 +246,20 @@ func RunDoctorReport() DoctorReport {
 		}
 	}
 
+	rep.ActionStageStats = telemetry.DefaultActionStageRecorder().Snapshot()
 	return rep
 }
 
 // BenchReport summarizes local pipeline latency, zero-DOM <canvas> click precision,
 // and speech-draw stall rate (emitted by `dive-launcher --bench --json`).
 type BenchReport struct {
-	Version                   string  `json:"version"`
-	SampleCount               int     `json:"sample_count"`
-	DSLParseP50Ms             float64 `json:"dsl_parse_p50_ms"`
-	DSLParseP95Ms             float64 `json:"dsl_parse_p95_ms"`
-	CanvasZeroDOMClickErrorPx float64 `json:"canvas_zero_dom_click_error_px"`
-	SpeechDrawStallRatePct    float64 `json:"speech_draw_stall_rate_pct"`
+	Version                   string                     `json:"version"`
+	SampleCount               int                        `json:"sample_count"`
+	DSLParseP50Ms             float64                    `json:"dsl_parse_p50_ms"`
+	DSLParseP95Ms             float64                    `json:"dsl_parse_p95_ms"`
+	CanvasZeroDOMClickErrorPx float64                    `json:"canvas_zero_dom_click_error_px"`
+	SpeechDrawStallRatePct    float64                    `json:"speech_draw_stall_rate_pct"`
+	ActionStageStats          telemetry.ActionStageStats `json:"action_stage_stats"`
 }
 
 // RunDeterministicBench runs a fast offline local benchmark measuring:
@@ -323,6 +326,7 @@ func RunDeterministicBench() BenchReport {
 		DSLParseP95Ms:             math.Round(p95*1000) / 1000,
 		CanvasZeroDOMClickErrorPx: math.Round(maxErrPx*1000) / 1000,
 		SpeechDrawStallRatePct:    math.Round((float64(stalls)/float64(samples))*10000) / 100,
+		ActionStageStats:          telemetry.DefaultActionStageRecorder().Snapshot(),
 	}
 }
 

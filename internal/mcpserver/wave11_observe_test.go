@@ -54,7 +54,7 @@ func TestWave11MCPObserveInlineAndSingleUseRejection(t *testing.T) {
 	rawLease, _ := json.Marshal(leaseRes.StructuredContent)
 	_ = json.Unmarshal(rawLease, &lease)
 
-	// 1. Unknown observation_id rejected fail-closed.
+	// 1. Unknown observation_id rejected fail-closed with Option 3A OBSERVATION_STALE.
 	badRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "divemakeup_propose_action",
 		Arguments: map[string]any{
@@ -67,8 +67,13 @@ func TestWave11MCPObserveInlineAndSingleUseRejection(t *testing.T) {
 			"y":              50,
 		},
 	})
-	if err == nil && !badRes.IsError {
-		t.Fatal("expected unknown observation_id to fail closed")
+	if err != nil || badRes == nil || badRes.IsError {
+		t.Fatalf("expected Option 3A OBSERVATION_STALE for unknown observation_id, got res=%+v err=%v", badRes, err)
+	}
+	var badOut mcpserver.ProposeActionOutput
+	rawBad, _ := json.Marshal(badRes.StructuredContent)
+	if uErr := json.Unmarshal(rawBad, &badOut); uErr != nil || badOut.Outcome != "rejected" || badOut.ErrorCode != domain.ErrCodeObservationStale || !badOut.Retryable {
+		t.Fatalf("unexpected unknown observation_id output: %+v raw=%s err=%v", badOut, string(rawBad), uErr)
 	}
 
 	// 2. Call divemakeup_observe, then propose with observe:true to receive NextObservation inline!
@@ -107,7 +112,7 @@ func TestWave11MCPObserveInlineAndSingleUseRejection(t *testing.T) {
 		t.Fatalf("expected fresh inline NextObservation, got %+v", propOut.NextObservation)
 	}
 
-	// 3. Replaying the already-consumed observation token MUST fail closed.
+	// 3. Replaying the already-consumed observation token MUST fail closed with Option 3A OBSERVATION_STALE.
 	replayRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "divemakeup_propose_action",
 		Arguments: map[string]any{
@@ -120,8 +125,13 @@ func TestWave11MCPObserveInlineAndSingleUseRejection(t *testing.T) {
 			"y":              70,
 		},
 	})
-	if err == nil && !replayRes.IsError {
-		t.Fatal("expected replayed observation token to be rejected")
+	if err != nil || replayRes == nil || replayRes.IsError {
+		t.Fatalf("expected Option 3A OBSERVATION_STALE for replayed observation token, got res=%+v err=%v", replayRes, err)
+	}
+	var replayOut mcpserver.ProposeActionOutput
+	rawReplay, _ := json.Marshal(replayRes.StructuredContent)
+	if uErr := json.Unmarshal(rawReplay, &replayOut); uErr != nil || replayOut.Outcome != "rejected" || replayOut.ErrorCode != domain.ErrCodeObservationStale || !replayOut.Retryable {
+		t.Fatalf("unexpected replay observation_id output: %+v raw=%s err=%v", replayOut, string(rawReplay), uErr)
 	}
 
 	// 4. Reusing NextObservation from inline observe succeeds for the follow-up action!

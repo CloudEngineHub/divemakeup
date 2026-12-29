@@ -93,25 +93,28 @@ const (
 // ResumeFromCheckpoint refuses to resume whenever HasAmbiguousPending is true or any
 // transcript step is unverified-submitted, pending, or unknown (Codex P0-3).
 type CheckpointState struct {
-	SchemaVersion          int              `json:"schema_version,omitempty"`
-	TaskID                 string           `json:"task_id"`
-	Prompt                 string           `json:"prompt"`
-	NextSeq                int              `json:"next_seq"`
-	Transcript             []StepTranscript `json:"transcript"`
-	HasAmbiguousPending    bool             `json:"has_ambiguous_pending"`
-	SafeToResume           bool             `json:"safe_to_resume"`
-	ConsecutiveUnchanged   int              `json:"consecutive_unchanged,omitempty"`
-	SameActionUnchanged    int              `json:"same_action_unchanged,omitempty"`
-	LastUnchangedActionKey string           `json:"last_unchanged_action_key,omitempty"`
-	AntiRepeatAdvisory     string           `json:"anti_repeat_advisory,omitempty"`
-	LastOpenedBrowser      string           `json:"last_opened_browser,omitempty"`
-	DoneRejections         int              `json:"done_rejections,omitempty"`
-	ReflectorCalls         int              `json:"reflector_calls,omitempty"`
-	VerifiedMutatingSteps  int              `json:"verified_mutating_steps,omitempty"`
-	TotalImageBytesSent    int64            `json:"total_image_bytes_sent,omitempty"`
-	UniqueImagesSent       int              `json:"unique_images_sent,omitempty"`
-	ConversationMode       string           `json:"conversation_mode,omitempty"`
-	ReflectMode            string           `json:"reflect_mode,omitempty"`
+	SchemaVersion                int              `json:"schema_version,omitempty"`
+	TaskID                       string           `json:"task_id"`
+	Prompt                       string           `json:"prompt"`
+	NextSeq                      int              `json:"next_seq"`
+	Transcript                   []StepTranscript `json:"transcript"`
+	HasAmbiguousPending          bool             `json:"has_ambiguous_pending"`
+	SafeToResume                 bool             `json:"safe_to_resume"`
+	ConsecutiveUnchanged         int              `json:"consecutive_unchanged,omitempty"`
+	SameActionUnchanged          int              `json:"same_action_unchanged,omitempty"`
+	LastUnchangedActionKey       string           `json:"last_unchanged_action_key,omitempty"`
+	LastUnconfirmedTextKey       string           `json:"last_unconfirmed_text_key,omitempty"`
+	LastUnconfirmedTextWindowID  string           `json:"last_unconfirmed_text_window_id,omitempty"`
+	LastUnconfirmedTextTargetRev uint64           `json:"last_unconfirmed_text_target_rev,omitempty"`
+	AntiRepeatAdvisory           string           `json:"anti_repeat_advisory,omitempty"`
+	LastOpenedBrowser            string           `json:"last_opened_browser,omitempty"`
+	DoneRejections               int              `json:"done_rejections,omitempty"`
+	ReflectorCalls               int              `json:"reflector_calls,omitempty"`
+	VerifiedMutatingSteps        int              `json:"verified_mutating_steps,omitempty"`
+	TotalImageBytesSent          int64            `json:"total_image_bytes_sent,omitempty"`
+	UniqueImagesSent             int              `json:"unique_images_sent,omitempty"`
+	ConversationMode             string           `json:"conversation_mode,omitempty"`
+	ReflectMode                  string           `json:"reflect_mode,omitempty"`
 }
 
 // ValidateForResume fails closed if checkpoint metadata is invalid, NextSeq regresses below
@@ -163,9 +166,9 @@ func (c CheckpointState) ValidateForResume() error {
 				return ErrCheckpointAmbiguousPending
 			}
 		case outcomeSubmittedSoftUnchanged:
-			// Scroll soft-unchanged step completed Broker dispatch with valid post-scroll observation
-			// and no confirmed directional shift; strictly scroll-only and unverified.
-			if st.Verified || domain.ActionKind(st.ActionKind) != domain.ActionScroll {
+			// Scroll and text soft-unchanged steps completed Broker dispatch with valid post-action
+			// observation and no confirmed change; strictly unverified.
+			if st.Verified || (domain.ActionKind(st.ActionKind) != domain.ActionScroll && domain.ActionKind(st.ActionKind) != domain.ActionText) {
 				return ErrCheckpointAmbiguousPending
 			}
 		case "rejected", "failed":
@@ -184,6 +187,18 @@ func (c CheckpointState) ValidateForResume() error {
 			if c.ConsecutiveUnchanged < 1 || strings.TrimSpace(c.LastUnchangedActionKey) == "" {
 				return ErrCheckpointAmbiguousPending
 			}
+		}
+	}
+	if c.LastUnconfirmedTextKey != "" {
+		if !strings.HasPrefix(c.LastUnconfirmedTextKey, "text-unconfirmed:") {
+			return errors.New("classic: invalid checkpoint last_unconfirmed_text_key prefix")
+		}
+		digest := strings.TrimPrefix(c.LastUnconfirmedTextKey, "text-unconfirmed:")
+		if len(digest) != 64 {
+			return errors.New("classic: invalid checkpoint last_unconfirmed_text_key digest length")
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			return fmt.Errorf("classic: invalid checkpoint last_unconfirmed_text_key digest: %w", err)
 		}
 	}
 	if strings.TrimSpace(c.LastOpenedBrowser) != "" {
@@ -473,12 +488,14 @@ func (e *Engine) captureSafeObservation(ctx context.Context, epoch uint64) (doma
 		return domain.ObservationSnapshot{}, errors.New("classic: capture self-exclusion unverified (fail-closed)")
 	}
 
+	tObs := time.Now()
 	snap, err := e.cfg.Observer.Capture(ctx, ports.CaptureRequest{
 		SessionID:            e.cfg.SessionID,
 		Epoch:                epoch,
 		ShareMode:            e.cfg.ShareMode,
 		AuthorizedDisplayIDs: e.cfg.AuthorizedDisplayIDs,
 	})
+	telemetry.DefaultActionStageRecorder().Record(telemetry.StageObserve, time.Since(tObs))
 	if err != nil {
 		return domain.ObservationSnapshot{}, err
 	}
@@ -532,17 +549,20 @@ func formatSanitizedSurfaceDiag(win domain.WindowIdentity) string {
 }
 
 type resumeAntiRepeatState struct {
-	consecutiveUnchanged   int
-	sameActionUnchanged    int
-	lastUnchangedActionKey string
-	antiRepeatAdvisory     string
-	lastOpenedBrowser      string
-	doneRejections         int
-	reflectorCalls         int
-	verifiedMutatingSteps  int
-	totalImageBytesSent    int64
-	uniqueImagesSent       int
-	cp                     CheckpointState
+	consecutiveUnchanged         int
+	sameActionUnchanged          int
+	lastUnchangedActionKey       string
+	lastUnconfirmedTextKey       string
+	lastUnconfirmedTextWindowID  string
+	lastUnconfirmedTextTargetRev uint64
+	antiRepeatAdvisory           string
+	lastOpenedBrowser            string
+	doneRejections               int
+	reflectorCalls               int
+	verifiedMutatingSteps        int
+	totalImageBytesSent          int64
+	uniqueImagesSent             int
+	cp                           CheckpointState
 }
 
 // Run executes up to cfg.MaxSteps bounded iterations for taskID starting at startEpoch.
@@ -565,17 +585,20 @@ func (e *Engine) ResumeFromCheckpoint(ctx context.Context, cp CheckpointState, s
 		}, err
 	}
 	rs := &resumeAntiRepeatState{
-		consecutiveUnchanged:   cp.ConsecutiveUnchanged,
-		sameActionUnchanged:    cp.SameActionUnchanged,
-		lastUnchangedActionKey: cp.LastUnchangedActionKey,
-		antiRepeatAdvisory:     cp.AntiRepeatAdvisory,
-		lastOpenedBrowser:      cp.LastOpenedBrowser,
-		doneRejections:         cp.DoneRejections,
-		reflectorCalls:         cp.ReflectorCalls,
-		verifiedMutatingSteps:  cp.VerifiedMutatingSteps,
-		totalImageBytesSent:    cp.TotalImageBytesSent,
-		uniqueImagesSent:       cp.UniqueImagesSent,
-		cp:                     cp,
+		consecutiveUnchanged:         cp.ConsecutiveUnchanged,
+		sameActionUnchanged:          cp.SameActionUnchanged,
+		lastUnchangedActionKey:       cp.LastUnchangedActionKey,
+		lastUnconfirmedTextKey:       cp.LastUnconfirmedTextKey,
+		lastUnconfirmedTextWindowID:  cp.LastUnconfirmedTextWindowID,
+		lastUnconfirmedTextTargetRev: cp.LastUnconfirmedTextTargetRev,
+		antiRepeatAdvisory:           cp.AntiRepeatAdvisory,
+		lastOpenedBrowser:            cp.LastOpenedBrowser,
+		doneRejections:               cp.DoneRejections,
+		reflectorCalls:               cp.ReflectorCalls,
+		verifiedMutatingSteps:        cp.VerifiedMutatingSteps,
+		totalImageBytesSent:          cp.TotalImageBytesSent,
+		uniqueImagesSent:             cp.UniqueImagesSent,
+		cp:                           cp,
 	}
 	return e.runInternal(ctx, cp.TaskID, cp.Prompt, startEpoch, cp.NextSeq, cp.Transcript, rs)
 }
@@ -808,11 +831,22 @@ func (e *Engine) runInternal(
 	advisoryHint := ""
 	textInterruptNotePending := ""
 	softUnchangedAntiRepeatActive := false
+	lastUnconfirmedTextKey := ""
+	lastUnconfirmedTextWindowID := ""
+	lastUnconfirmedTextTargetRev := uint64(0)
+	clearUnconfirmedTextGuard := func() {
+		lastUnconfirmedTextKey = ""
+		lastUnconfirmedTextWindowID = ""
+		lastUnconfirmedTextTargetRev = 0
+	}
 	lastOpenedBrowser := ""
 	if resumeState != nil {
 		consecutiveUnchanged = resumeState.consecutiveUnchanged
 		sameActionUnchanged = resumeState.sameActionUnchanged
 		lastUnchangedActionKey = resumeState.lastUnchangedActionKey
+		lastUnconfirmedTextKey = resumeState.lastUnconfirmedTextKey
+		lastUnconfirmedTextWindowID = resumeState.lastUnconfirmedTextWindowID
+		lastUnconfirmedTextTargetRev = resumeState.lastUnconfirmedTextTargetRev
 		advisoryHint = resumeState.antiRepeatAdvisory
 		if strings.TrimSpace(resumeState.lastOpenedBrowser) != "" {
 			if b, err := domain.ValidateOpenURLBrowserTarget(resumeState.lastOpenedBrowser, runtime.GOOS); err == nil {
@@ -847,25 +881,28 @@ func (e *Engine) runInternal(
 			curPrompt = prompt
 		}
 		return CheckpointState{
-			SchemaVersion:          CheckpointSchemaVersion,
-			TaskID:                 taskID,
-			Prompt:                 curPrompt,
-			NextSeq:                nextSeq,
-			Transcript:             slices.Clone(res.Transcript),
-			HasAmbiguousPending:    ambiguous,
-			SafeToResume:           safe && !ambiguous,
-			ConsecutiveUnchanged:   consecutiveUnchanged,
-			SameActionUnchanged:    sameActionUnchanged,
-			LastUnchangedActionKey: lastUnchangedActionKey,
-			AntiRepeatAdvisory:     advisoryHint,
-			LastOpenedBrowser:      lastOpenedBrowser,
-			DoneRejections:         doneRejections,
-			ReflectorCalls:         metrics.ReflectorCalls,
-			VerifiedMutatingSteps:  metrics.VerifiedMutatingSteps,
-			TotalImageBytesSent:    metrics.TotalImageBytesSent,
-			UniqueImagesSent:       metrics.UniqueImagesSent,
-			ConversationMode:       conversationMode,
-			ReflectMode:            reflectMode,
+			SchemaVersion:                CheckpointSchemaVersion,
+			TaskID:                       taskID,
+			Prompt:                       curPrompt,
+			NextSeq:                      nextSeq,
+			Transcript:                   slices.Clone(res.Transcript),
+			HasAmbiguousPending:          ambiguous,
+			SafeToResume:                 safe && !ambiguous,
+			ConsecutiveUnchanged:         consecutiveUnchanged,
+			SameActionUnchanged:          sameActionUnchanged,
+			LastUnchangedActionKey:       lastUnchangedActionKey,
+			LastUnconfirmedTextKey:       lastUnconfirmedTextKey,
+			LastUnconfirmedTextWindowID:  lastUnconfirmedTextWindowID,
+			LastUnconfirmedTextTargetRev: lastUnconfirmedTextTargetRev,
+			AntiRepeatAdvisory:           advisoryHint,
+			LastOpenedBrowser:            lastOpenedBrowser,
+			DoneRejections:               doneRejections,
+			ReflectorCalls:               metrics.ReflectorCalls,
+			VerifiedMutatingSteps:        metrics.VerifiedMutatingSteps,
+			TotalImageBytesSent:          metrics.TotalImageBytesSent,
+			UniqueImagesSent:             metrics.UniqueImagesSent,
+			ConversationMode:             conversationMode,
+			ReflectMode:                  reflectMode,
 		}
 	}
 
@@ -1348,6 +1385,10 @@ func (e *Engine) runInternal(
 		if before.ObservationID == "" {
 			before.ObservationID = fmt.Sprintf("%s-obs-%03d", taskID, seq)
 		}
+		if lastUnconfirmedTextKey != "" &&
+			(before.ActiveWindow.WindowID != lastUnconfirmedTextWindowID || before.TargetRevision != lastUnconfirmedTextTargetRev) {
+			clearUnconfirmedTextGuard()
+		}
 		frameCapturedMS := max(time.Since(taskStartMono).Milliseconds(), 0)
 		activeWaitMotionMeta := nextWaitMotionMeta
 		activeWaitMotionJPEG := activeWaitMotionMeta.jpeg
@@ -1410,6 +1451,7 @@ func (e *Engine) runInternal(
 						sameActionUnchanged = 0
 						lastUnchangedActionKey = ""
 						softUnchangedAntiRepeatActive = false
+						clearUnconfirmedTextGuard()
 						advisoryHint = "User revised the task goal; preserve already verified steps and continue toward the updated goal."
 						continue
 					case reflectStatusOK:
@@ -1807,6 +1849,7 @@ func (e *Engine) runInternal(
 						stepBefore.DisplayRevision == before.DisplayRevision {
 						groundObs.EncodedJPEG = turn1RedInkJPEG
 					}
+					tGround := time.Now()
 					desktopPt, dispID, source, gErr := resolveGroundedActionPointWithWebPref(
 						ctx,
 						e.cfg.VLMGrounder,
@@ -1819,6 +1862,7 @@ func (e *Engine) runInternal(
 						runtime.GOOS,
 						preferWeb,
 					)
+					telemetry.DefaultActionStageRecorder().Record(telemetry.StageGrounding, time.Since(tGround))
 					if gErr != nil {
 						return domain.Action{}, false, gErr
 					}
@@ -2168,6 +2212,7 @@ func (e *Engine) runInternal(
 				}
 			}
 			infDur := time.Since(tInf)
+			telemetry.DefaultActionStageRecorder().Record(telemetry.StageModelRTT, infDur)
 			lastPlannerRTTMS = max(infDur.Milliseconds(), 0)
 			if e.cfg.Clocks != nil {
 				e.cfg.Clocks.Record(telemetry.ClockInf, infDur)
@@ -2896,6 +2941,34 @@ func (e *Engine) runInternal(
 				res.Checkpoint = buildCheckpoint(false, true)
 				return res, nil
 			}
+			if lastUnconfirmedTextKey != "" {
+				if stepBefore.ActiveWindow.WindowID != lastUnconfirmedTextWindowID || stepBefore.TargetRevision != lastUnconfirmedTextTargetRev {
+					clearUnconfirmedTextGuard()
+				} else if act.Kind == domain.ActionText &&
+					unconfirmedTextGuardKey(stepBefore.ActiveWindow.WindowID, stepBefore.TargetRevision, act.Text) == lastUnconfirmedTextKey {
+					consecutiveUnchanged++
+					sameActionUnchanged++
+					lastUnchangedActionKey = lastUnconfirmedTextKey
+					softUnchangedAntiRepeatActive = true
+					lastStepWasVerifiedProgress = false
+					lastActionUnconfirmedHighRisk = false
+					batchTurnOutcome = "rejected"
+					batchTurnVerified = false
+					batchHasNonWait = true
+					pendingVerifiedBefore = nil
+					advisoryHint = appendAdvisoryIfMissing(
+						fmt.Sprintf("Reflection [Level %d/3]: Previous text input produced no confirmed focus, value, or local pixel change (progress_unconfirmed); repeated identical text input in the same window and target revision was blocked before dispatch — click/focus the input field first or choose another strategy.", min(consecutiveUnchanged, 2)),
+						textInterruptNotePending,
+					)
+					if consecutiveUnchanged >= e.cfg.UnchangedScreenLimit {
+						res.Status = RunPausedUnchangedScreen
+						res.Detail = fmt.Sprintf("repeated unconfirmed text input blocked deterministically after %d unchanged attempts (progress_unconfirmed); click/focus the input field first or choose another strategy", consecutiveUnchanged)
+						res.Checkpoint = buildCheckpoint(false, true)
+						return res, nil
+					}
+					break batchLoop
+				}
+			}
 			explicitOrTaskBrowser := ""
 			if act.Kind == domain.ActionOpenURL {
 				intent := domain.AnalyzePromptBrowserIntent(curPrompt, runtime.GOOS)
@@ -3004,7 +3077,9 @@ func (e *Engine) runInternal(
 					prop.ObservedAtUnixNano = stepBefore.CapturedAt.UTC().UnixNano()
 				}
 			}
+			tAct := time.Now()
 			propRes, propErr := e.cfg.Proposer.Propose(ctx, prop)
+			telemetry.DefaultActionStageRecorder().Record(telemetry.StageActExec, time.Since(tAct))
 			dispDur := time.Since(t0)
 			if e.cfg.Clocks != nil {
 				e.cfg.Clocks.Record(telemetry.ClockDisp, dispDur)
@@ -3189,7 +3264,9 @@ func (e *Engine) runInternal(
 				// Durable approval continuation: keep step pending in StepPersistence while awaiting
 				// broker-authoritative resolution (NEVER re-propose the same actionID).
 				e.emitProgress("awaiting_approval", seq, propRes.Reason)
+				tApp := time.Now()
 				waited, wErr := e.cfg.WaitApproval(ctx, prop.ActionID, startEpoch)
+				telemetry.DefaultActionStageRecorder().Record(telemetry.StageApprovalWait, time.Since(tApp))
 				latencyMS = float64(time.Since(t0).Microseconds()) / 1000.0
 				if wErr != nil {
 					_ = finalize(domain.OutcomeUnknown, false, textInterruptNote)
@@ -3329,6 +3406,9 @@ func (e *Engine) runInternal(
 				lastNonWaitActionKey = lastBatchActionKey
 				lastActionUnconfirmedHighRisk = (act.Irreversible || act.BaseRisk >= domain.RiskL3HighRisk) && propRes.ProgressUnconfirmed
 				lastStepWasVerifiedProgress = !lastActionUnconfirmedHighRisk && hasObservedChangeFromBaseline(before)
+				if lastStepWasVerifiedProgress {
+					clearUnconfirmedTextGuard()
+				}
 				allowAAARepeat := isLinearProgressActionKind(act.Kind) && lastStepWasVerifiedProgress
 				prevConsecOsc := recordActionForOscillation(lastBatchActionKey, allowAAARepeat)
 				if prevConsecOsc > 0 && !oscillating && lastStepWasVerifiedProgress {
@@ -3424,12 +3504,14 @@ func (e *Engine) runInternal(
 				}
 				e.emitProgress("verifying", seq, act.Summary)
 				var pvRes PostVerifyResult
+				tVerify := time.Now()
 				if e.cfg.PostVerifierEx != nil {
 					pvRes = e.cfg.PostVerifierEx(ctx, stepBefore, after, act)
 				} else {
 					vOK, vDetail := e.cfg.PostVerifier(ctx, stepBefore, after, act)
 					pvRes = PostVerifyResult{OK: vOK, Detail: vDetail}
 				}
+				telemetry.DefaultActionStageRecorder().Record(telemetry.StagePostVerify, time.Since(tVerify))
 				if pvRes.LatestSnapshot != nil && !pvRes.LatestSnapshot.SelfPolluted &&
 					(len(stepBefore.EncodedJPEG) == 0 || len(pvRes.LatestSnapshot.EncodedJPEG) > 0) {
 					after = *pvRes.LatestSnapshot
@@ -3513,14 +3595,65 @@ func (e *Engine) runInternal(
 						break batchLoop
 					}
 				}
+				if ok && pvRes.SoftUnchanged && act.Kind == domain.ActionText && (act.Irreversible || act.BaseRisk >= domain.RiskL3HighRisk) {
+					propRes.ProgressUnconfirmed = true
+					stepNote := textInterruptNote
+					if stepNote == "" {
+						stepNote = "progress_unconfirmed: " + firstNonEmpty(detail, "high-risk or irreversible text input produced no confirmed focus, value, or local pixel change")
+					}
+					if fErr := finalizeWithLabel(domain.OutcomeSubmitted, outcomeSubmittedSoftUnchanged, false, stepNote); fErr != nil {
+						res.Status = RunPausedUnknown
+						res.Detail = fmt.Sprintf("finalize soft-unchanged high-risk text step failed: %v", fErr)
+						res.Checkpoint = buildCheckpoint(true, false)
+						return res, fErr
+					}
+					bucket := unconfirmedTextGuardKey(stepBefore.ActiveWindow.WindowID, stepBefore.TargetRevision, act.Text)
+					if after.ActiveWindow.WindowID == stepBefore.ActiveWindow.WindowID &&
+						after.TargetRevision == stepBefore.TargetRevision {
+						lastUnconfirmedTextKey = bucket
+						lastUnconfirmedTextWindowID = stepBefore.ActiveWindow.WindowID
+						lastUnconfirmedTextTargetRev = stepBefore.TargetRevision
+					} else {
+						clearUnconfirmedTextGuard()
+					}
+					consecutiveUnchanged++
+					if lastUnchangedActionKey == bucket {
+						sameActionUnchanged++
+					} else {
+						sameActionUnchanged = 1
+						lastUnchangedActionKey = bucket
+					}
+					softUnchangedAntiRepeatActive = true
+					lastStepWasVerifiedProgress = false
+					lastActionUnconfirmedHighRisk = true
+					seq++
+					nextSeq = seq
+					res.Status = RunPausedUnverified
+					res.Detail = firstNonEmpty(detail, "high-risk or irreversible text input produced no confirmed focus, value, or local pixel change; paused")
+					if !strings.Contains(res.Detail, "progress_unconfirmed") {
+						res.Detail = "progress_unconfirmed: " + res.Detail
+					}
+					if textInterruptNote != "" {
+						res.Detail = res.Detail + "; " + textInterruptNote
+					}
+					res.Checkpoint = buildCheckpoint(true, false)
+					return res, nil
+				}
 				if ok && pvRes.SoftUnchanged && !act.Irreversible && act.BaseRisk < domain.RiskL3HighRisk {
 					softLabel := outcomeSubmittedSoftUnchanged
 					if isDiscretePointerClick(act.Kind) {
 						softLabel = outcomeSubmittedNoVisualDelta
-					} else if act.Kind != domain.ActionScroll {
+					} else if act.Kind != domain.ActionScroll && act.Kind != domain.ActionText {
 						softLabel = string(domain.OutcomeSubmitted)
 					}
-					if fErr := finalizeWithLabel(domain.OutcomeSubmitted, softLabel, false, textInterruptNote); fErr != nil {
+					stepNote := textInterruptNote
+					if act.Kind == domain.ActionText {
+						propRes.ProgressUnconfirmed = true
+						if stepNote == "" {
+							stepNote = "progress_unconfirmed: " + firstNonEmpty(detail, "text input produced no confirmed focus, value, or local pixel change")
+						}
+					}
+					if fErr := finalizeWithLabel(domain.OutcomeSubmitted, softLabel, false, stepNote); fErr != nil {
 						res.Status = RunPausedUnknown
 						res.Detail = fmt.Sprintf("finalize soft-unchanged step failed: %v", fErr)
 						res.Checkpoint = buildCheckpoint(true, false)
@@ -3535,6 +3668,17 @@ func (e *Engine) runInternal(
 					seq++
 					nextSeq = seq
 					bucket := actionBucketKey(act)
+					if act.Kind == domain.ActionText {
+						bucket = unconfirmedTextGuardKey(stepBefore.ActiveWindow.WindowID, stepBefore.TargetRevision, act.Text)
+						if after.ActiveWindow.WindowID == stepBefore.ActiveWindow.WindowID &&
+							after.TargetRevision == stepBefore.TargetRevision {
+							lastUnconfirmedTextKey = bucket
+							lastUnconfirmedTextWindowID = stepBefore.ActiveWindow.WindowID
+							lastUnconfirmedTextTargetRev = stepBefore.TargetRevision
+						} else {
+							clearUnconfirmedTextGuard()
+						}
+					}
 					consecutiveUnchanged++
 					if lastUnchangedActionKey == bucket {
 						sameActionUnchanged++
@@ -3561,7 +3705,11 @@ func (e *Engine) runInternal(
 					pendingVerifiedBefore = nil
 					if consecutiveUnchanged >= e.cfg.UnchangedScreenLimit {
 						res.Status = RunPausedUnchangedScreen
-						res.Detail = fmt.Sprintf("screen unchanged across %d consecutive soft-unchanged steps (%s)", consecutiveUnchanged, detail)
+						if act.Kind == domain.ActionText {
+							res.Detail = fmt.Sprintf("text input unconfirmed (progress_unconfirmed) across %d consecutive soft-unchanged steps (%s)", consecutiveUnchanged, detail)
+						} else {
+							res.Detail = fmt.Sprintf("screen unchanged across %d consecutive soft-unchanged steps (%s)", consecutiveUnchanged, detail)
+						}
 						res.Checkpoint = buildCheckpoint(false, true)
 						return res, nil
 					}
@@ -3571,10 +3719,17 @@ func (e *Engine) runInternal(
 						res.Checkpoint = buildCheckpoint(false, true)
 						return res, nil
 					}
-					advisoryHint = appendAdvisoryIfMissing(
-						fmt.Sprintf("Reflection [Level %d/3]: Previous %s produced no confirmed directional change (%s); do NOT repeat the exact same action — try inspect_roi (2x zoom), wait (for page load/animation), a keyboard shortcut, a different scroll area/boundary, switching window focus, or finish if the goal is already satisfied.", min(consecutiveUnchanged, 2), act.Kind, detail),
-						textInterruptNote,
-					)
+					if act.Kind == domain.ActionText {
+						advisoryHint = appendAdvisoryIfMissing(
+							fmt.Sprintf("Reflection [Level %d/3]: Previous text input produced no confirmed focus, value, or local pixel change (progress_unconfirmed); do NOT repeat the same text — click/focus the input field first or choose another strategy.", min(consecutiveUnchanged, 2)),
+							textInterruptNote,
+						)
+					} else {
+						advisoryHint = appendAdvisoryIfMissing(
+							fmt.Sprintf("Reflection [Level %d/3]: Previous %s produced no confirmed directional change (%s); do NOT repeat the exact same action — try inspect_roi (2x zoom), wait (for page load/animation), a keyboard shortcut, a different scroll area/boundary, switching window focus, or finish if the goal is already satisfied.", min(consecutiveUnchanged, 2), act.Kind, detail),
+							textInterruptNote,
+						)
+					}
 					// Always exit the current micro-batch when an action produced no confirmed change
 					// so subsequent actions (e.g. a click assuming a scroll shifted the page) re-observe first.
 					break batchLoop
@@ -3651,6 +3806,9 @@ func (e *Engine) runInternal(
 				lastNonWaitActionKey = lastBatchActionKey
 				lastActionUnconfirmedHighRisk = (act.Irreversible || act.BaseRisk >= domain.RiskL3HighRisk) && (propRes.ProgressUnconfirmed || pvRes.SoftUnchanged)
 				lastStepWasVerifiedProgress = ok && !pvRes.SoftUnchanged && !lastActionUnconfirmedHighRisk && changed
+				if lastStepWasVerifiedProgress {
+					clearUnconfirmedTextGuard()
+				}
 				allowAAARepeat := isLinearProgressActionKind(act.Kind) && lastStepWasVerifiedProgress
 				prevConsecOsc := recordActionForOscillation(lastBatchActionKey, allowAAARepeat)
 				if prevConsecOsc > 0 && !oscillating && lastStepWasVerifiedProgress {
@@ -4728,6 +4886,13 @@ func actionBucketKey(act domain.Action) string {
 		strings.TrimSpace(act.Text),
 		strings.Join(act.Keys, "+"),
 	)
+}
+
+func unconfirmedTextGuardKey(windowID string, targetRevision uint64, rawText string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(rawText), "\r\n", "\n")
+	payload := fmt.Sprintf("%s\x00%d\x00%s", strings.TrimSpace(windowID), targetRevision, norm)
+	sum := sha256.Sum256([]byte(payload))
+	return "text-unconfirmed:" + hex.EncodeToString(sum[:])
 }
 
 const maxBatchAXDriftPx = 20.0

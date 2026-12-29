@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -60,7 +61,7 @@ type LeaseInput struct {
 // ProposeActionInput submits a bounded, typed desktop action proposal to SafetyBroker.
 // Principal identity is NEVER accepted from MCP callers; SafetyBroker stamps ipc.VerifiedPrincipal.
 type ProposeActionInput struct {
-	ActionID       string   `json:"action_id,omitempty" jsonschema:"Optional globally unique idempotency ID for this desktop action (auto-generated when omitted; callers retrying side-effectful calls should reuse action_id for idempotency)"`
+	ActionID       string   `json:"action_id,omitempty" jsonschema:"Optional globally unique idempotency ID for this desktop action (auto-generated when omitted; reuse the same action_id only for polling divemakeup_action_result or retrying an unknown/in-flight transport timeout, and use a fresh action_id when re-proposing after a pre-dispatch rejection)"`
 	SessionID      string   `json:"session_id,omitempty" jsonschema:"Optional active SafetyBroker session ID (auto-acquired via broker lease when omitted)"`
 	Epoch          uint64   `json:"epoch,omitempty" jsonschema:"Optional SafetyBroker monotonic epoch (auto-acquired via broker lease when omitted or 0)"`
 	ObservationID  string   `json:"observation_id,omitempty" jsonschema:"Optional fresh observation snapshot ID grounding this action (auto-observed without image when omitted)"`
@@ -82,6 +83,35 @@ type ProposeActionInput struct {
 	IncludeImage   bool     `json:"include_image,omitempty" jsonschema:"When observe is true, request a privacy-filtered base64 JPEG in next_observation"`
 }
 
+// StatusToolOutput wraps BrokerStatusResponse with optional structured error metadata.
+type StatusToolOutput struct {
+	ipc.BrokerStatusResponse
+	Reason          string `json:"reason,omitempty" jsonschema:"Human-readable rejection or error reason"`
+	ErrorCode       string `json:"error_code,omitempty" jsonschema:"Normalized machine-readable error code when unavailable"`
+	Retryable       bool   `json:"retryable,omitempty" jsonschema:"Whether the caller may retry"`
+	RetryAfterMs    int64  `json:"retry_after_ms,omitempty" jsonschema:"Suggested delay in milliseconds before retrying"`
+	SuggestedAction string `json:"suggested_action,omitempty" jsonschema:"Recommended next action for the caller"`
+}
+
+// ObserveToolOutput wraps BrokerObserveResponse with optional structured recovery metadata.
+type ObserveToolOutput struct {
+	ipc.BrokerObserveResponse
+	Outcome         string `json:"outcome,omitempty" jsonschema:"Outcome status when the observation was rejected"`
+	Reason          string `json:"reason,omitempty" jsonschema:"Human-readable rejection or error reason"`
+	Retryable       bool   `json:"retryable,omitempty" jsonschema:"Whether the caller may retry after waiting or surface change"`
+	SuggestedAction string `json:"suggested_action,omitempty" jsonschema:"Recommended next action for the caller"`
+}
+
+// LeaseToolOutput wraps LeaseResponse with optional structured recovery metadata.
+type LeaseToolOutput struct {
+	ipc.LeaseResponse
+	Reason          string `json:"reason,omitempty" jsonschema:"Human-readable rejection reason when lease was not acquired"`
+	ErrorCode       string `json:"error_code,omitempty" jsonschema:"Normalized machine-readable error code when rejected"`
+	Retryable       bool   `json:"retryable,omitempty" jsonschema:"Whether the caller may retry after waiting"`
+	RetryAfterMs    int64  `json:"retry_after_ms,omitempty" jsonschema:"Suggested delay in milliseconds before retrying"`
+	SuggestedAction string `json:"suggested_action,omitempty" jsonschema:"Recommended next action for the caller"`
+}
+
 // ProposeActionOutput returns the sanitized broker outcome (NEVER includes ChallengeNonce).
 type ProposeActionOutput struct {
 	ActionID            string                     `json:"action_id"`
@@ -90,6 +120,10 @@ type ProposeActionOutput struct {
 	ApprovalRequired    bool                       `json:"approval_required"`
 	ChallengeID         string                     `json:"challenge_id,omitempty"`
 	Reason              string                     `json:"reason,omitempty"`
+	ErrorCode           string                     `json:"error_code,omitempty" jsonschema:"Normalized machine-readable error code when rejected"`
+	Retryable           bool                       `json:"retryable,omitempty" jsonschema:"Whether the caller may retry after waiting or refreshing state"`
+	RetryAfterMs        int64                      `json:"retry_after_ms,omitempty" jsonschema:"Suggested delay in milliseconds before retrying"`
+	SuggestedAction     string                     `json:"suggested_action,omitempty" jsonschema:"Recommended next action for the caller"`
 	DispatchedRunes     int                        `json:"dispatched_runes,omitempty"`
 	ProgressUnconfirmed bool                       `json:"progress_unconfirmed,omitempty"`
 	NextObservation     *ipc.BrokerObserveResponse `json:"next_observation,omitempty"`
@@ -104,11 +138,15 @@ type ActionResultInput struct {
 // ActionResultOutput exposes the sanitized lifecycle state, outcome, and rejection reason
 // without ever returning approval secrets or ChallengeNonce values.
 type ActionResultOutput struct {
-	ActionID string `json:"action_id"`
-	State    string `json:"state"`
-	Outcome  string `json:"outcome"`
-	Reason   string `json:"reason,omitempty"`
-	Epoch    uint64 `json:"epoch"`
+	ActionID        string `json:"action_id"`
+	State           string `json:"state"`
+	Outcome         string `json:"outcome"`
+	Reason          string `json:"reason,omitempty"`
+	ErrorCode       string `json:"error_code,omitempty" jsonschema:"Normalized machine-readable error code when rejected"`
+	Retryable       bool   `json:"retryable,omitempty" jsonschema:"Whether the caller may retry after waiting or refreshing state"`
+	RetryAfterMs    int64  `json:"retry_after_ms,omitempty" jsonschema:"Suggested delay in milliseconds before retrying"`
+	SuggestedAction string `json:"suggested_action,omitempty" jsonschema:"Recommended next action for the caller"`
+	Epoch           uint64 `json:"epoch"`
 }
 
 // TaskListInput lists tasks owned by this authenticated MCP principal.
@@ -165,30 +203,85 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		Name:        "divemakeup_status",
 		Description: "Inspect sanitized SafetyBroker session state, current epoch, takeover monitor health, and write lease owner.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ StatusInput) (*mcp.CallToolResult, ipc.BrokerStatusResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ StatusInput) (*mcp.CallToolResult, StatusToolOutput, error) {
 		res, err := backend.Status(ctx)
-		return nil, res, err
+		if err != nil {
+			if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
+				retryable, suggested := errorMetadataForCode(code, retryMs)
+				return nil, StatusToolOutput{
+					Reason:          err.Error(),
+					ErrorCode:       code,
+					Retryable:       retryable,
+					RetryAfterMs:    retryMs,
+					SuggestedAction: suggested,
+				}, nil
+			}
+			return fatalToolResult("", err), StatusToolOutput{}, nil
+		}
+		return nil, StatusToolOutput{BrokerStatusResponse: res}, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "divemakeup_observe",
 		Description: "Capture a sanitized, privacy-redacted observation of the active desktop and mint a single-use 5m observation_id required before divemakeup_propose_action.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ObserveInput) (*mcp.CallToolResult, ipc.BrokerObserveResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ObserveInput) (*mcp.CallToolResult, ObserveToolOutput, error) {
 		res, err := backend.Observe(ctx, ipc.BrokerObserveRequest{
 			IncludeImage: in.IncludeImage,
 			MaxEdge:      in.MaxEdge,
 		})
-		return nil, res, err
+		if err != nil {
+			if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
+				retryable, suggested := errorMetadataForCode(code, retryMs)
+				return nil, ObserveToolOutput{
+					BrokerObserveResponse: ipc.BrokerObserveResponse{
+						ErrorCode:    code,
+						RetryAfterMs: retryMs,
+					},
+					Outcome:         "rejected",
+					Reason:          err.Error(),
+					Retryable:       retryable,
+					SuggestedAction: suggested,
+				}, nil
+			}
+			return fatalToolResult("", err), ObserveToolOutput{}, nil
+		}
+		out := ObserveToolOutput{BrokerObserveResponse: res}
+		if res.Redacted {
+			if !isRecoverableErrorCode(out.ErrorCode) {
+				out.ErrorCode = observeRedactionErrorCode(res.RedactionReason)
+			}
+			out.Retryable, out.SuggestedAction = errorMetadataForCode(out.ErrorCode, out.RetryAfterMs)
+		} else if out.ErrorCode != "" {
+			out.Retryable, out.SuggestedAction = errorMetadataForCode(out.ErrorCode, out.RetryAfterMs)
+		}
+		return nil, out, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "divemakeup_acquire_lease",
 		Description: "Acquire the sole login-session desktop write lease from SafetyBroker. Automatically revoked on disconnect.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LeaseInput) (*mcp.CallToolResult, ipc.LeaseResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LeaseInput) (*mcp.CallToolResult, LeaseToolOutput, error) {
 		res, err := backend.AcquireLease(ctx, in.SessionID)
-		return nil, res, err
+		if err != nil {
+			if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
+				retryable, suggested := errorMetadataForCode(code, retryMs)
+				return nil, LeaseToolOutput{
+					LeaseResponse: ipc.LeaseResponse{
+						SessionID: in.SessionID,
+						Acquired:  false,
+					},
+					Reason:          err.Error(),
+					ErrorCode:       code,
+					Retryable:       retryable,
+					RetryAfterMs:    retryMs,
+					SuggestedAction: suggested,
+				}, nil
+			}
+			return fatalToolResult("", err), LeaseToolOutput{}, nil
+		}
+		return nil, LeaseToolOutput{LeaseResponse: res}, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -197,7 +290,10 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ StatusInput) (*mcp.CallToolResult, ipc.LeaseResponse, error) {
 		res, err := backend.ReleaseLease(ctx)
-		return nil, res, err
+		if err != nil {
+			return fatalToolResult("", err), ipc.LeaseResponse{}, nil
+		}
+		return nil, res, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -207,7 +303,10 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ProposeActionInput) (*mcp.CallToolResult, ProposeActionOutput, error) {
 		kind := strings.TrimSpace(in.Kind)
 		if kind == "" {
-			return nil, ProposeActionOutput{}, errors.New("mcpserver: kind is required")
+			return fatalToolResult("INVALID_ARGUMENT", errors.New("mcpserver: kind is required")), ProposeActionOutput{}, nil
+		}
+		if !isKnownActionKind(kind) {
+			return fatalToolResult("INVALID_ARGUMENT", fmt.Errorf("mcpserver: unknown action kind %q", kind)), ProposeActionOutput{}, nil
 		}
 		actionID := strings.TrimSpace(in.ActionID)
 		if actionID == "" {
@@ -236,12 +335,25 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 				lease, err = backend.AcquireLease(ctx, sessionID)
 			}
 			if err != nil {
-				return nil, ProposeActionOutput{}, fmt.Errorf("mcpserver: auto-acquire write lease failed: %w", err)
+				if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
+					retryable, suggested := errorMetadataForCode(code, retryMs)
+					return nil, ProposeActionOutput{
+						ActionID:        actionID,
+						Epoch:           epoch,
+						Outcome:         "rejected",
+						Reason:          err.Error(),
+						ErrorCode:       code,
+						Retryable:       retryable,
+						RetryAfterMs:    retryMs,
+						SuggestedAction: suggested,
+					}, nil
+				}
+				return fatalToolResult("", fmt.Errorf("mcpserver: auto-acquire write lease failed: %w", err)), ProposeActionOutput{}, nil
 			}
 			autoAcquired = lease.Acquired && !lease.Preexisting
 			if !lease.Acquired || strings.TrimSpace(lease.SessionID) == "" || lease.Epoch == 0 {
 				releaseAutoLease()
-				return nil, ProposeActionOutput{}, errors.New("mcpserver: auto-acquire write lease did not grant an active session and epoch")
+				return fatalToolResult("IPC_ERROR", errors.New("mcpserver: auto-acquire write lease did not grant an active session and epoch")), ProposeActionOutput{}, nil
 			}
 			sessionID = strings.TrimSpace(lease.SessionID)
 			epoch = lease.Epoch
@@ -251,11 +363,42 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			obs, err := backend.Observe(ctx, ipc.BrokerObserveRequest{IncludeImage: false})
 			if err != nil {
 				releaseAutoLease()
-				return nil, ProposeActionOutput{}, fmt.Errorf("mcpserver: auto-observe failed: %w", err)
+				if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
+					retryable, suggested := errorMetadataForCode(code, retryMs)
+					return nil, ProposeActionOutput{
+						ActionID:        actionID,
+						Epoch:           epoch,
+						Outcome:         "rejected",
+						Reason:          err.Error(),
+						ErrorCode:       code,
+						Retryable:       retryable,
+						RetryAfterMs:    retryMs,
+						SuggestedAction: suggested,
+					}, nil
+				}
+				return fatalToolResult("", fmt.Errorf("mcpserver: auto-observe failed: %w", err)), ProposeActionOutput{}, nil
 			}
-			if obs.Redacted || strings.TrimSpace(obs.ObservationID) == "" {
+			if obs.Redacted {
 				releaseAutoLease()
-				return nil, ProposeActionOutput{}, errors.New("mcpserver: auto-observe returned redacted or empty observation_id (fail-closed)")
+				code := obs.ErrorCode
+				if !isRecoverableErrorCode(code) {
+					code = observeRedactionErrorCode(obs.RedactionReason)
+				}
+				retryable, suggested := errorMetadataForCode(code, obs.RetryAfterMs)
+				return nil, ProposeActionOutput{
+					ActionID:        actionID,
+					Epoch:           epoch,
+					Outcome:         "rejected",
+					Reason:          "mcpserver: auto-observe returned redacted observation (fail-closed)",
+					ErrorCode:       code,
+					Retryable:       retryable,
+					RetryAfterMs:    obs.RetryAfterMs,
+					SuggestedAction: suggested,
+				}, nil
+			}
+			if strings.TrimSpace(obs.ObservationID) == "" {
+				releaseAutoLease()
+				return fatalToolResult("IPC_ERROR", errors.New("mcpserver: auto-observe returned empty observation_id (fail-closed)")), ProposeActionOutput{}, nil
 			}
 			observationID = strings.TrimSpace(obs.ObservationID)
 		}
@@ -282,7 +425,20 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		res, err := backend.ProposeAction(ctx, prop)
 		if err != nil {
 			releaseAutoLease()
-			return nil, ProposeActionOutput{}, err
+			if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
+				retryable, suggested := errorMetadataForCode(code, retryMs)
+				return nil, ProposeActionOutput{
+					ActionID:        actionID,
+					Epoch:           epoch,
+					Outcome:         "rejected",
+					Reason:          err.Error(),
+					ErrorCode:       code,
+					Retryable:       retryable,
+					RetryAfterMs:    retryMs,
+					SuggestedAction: suggested,
+				}, nil
+			}
+			return fatalToolResult("", err), ProposeActionOutput{}, nil
 		}
 		out := ProposeActionOutput{
 			ActionID:            res.ActionID,
@@ -291,8 +447,13 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			ApprovalRequired:    res.ApprovalRequired,
 			ChallengeID:         res.ChallengeID,
 			Reason:              res.Reason,
+			ErrorCode:           res.ErrorCode,
+			RetryAfterMs:        res.RetryAfterMs,
 			DispatchedRunes:     res.DispatchedRunes,
 			ProgressUnconfirmed: res.ProgressUnconfirmed,
+		}
+		if out.ErrorCode != "" {
+			out.Retryable, out.SuggestedAction = errorMetadataForCode(out.ErrorCode, out.RetryAfterMs)
 		}
 		if in.Observe && !res.ApprovalRequired && (res.Outcome == domain.OutcomeVerified || res.Outcome == domain.OutcomeSubmitted) {
 			nextObs, obsErr := backend.Observe(ctx, ipc.BrokerObserveRequest{IncludeImage: in.IncludeImage})
@@ -313,19 +474,38 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ActionResultInput) (*mcp.CallToolResult, ActionResultOutput, error) {
 		actionID := strings.TrimSpace(in.ActionID)
 		if actionID == "" {
-			return nil, ActionResultOutput{}, errors.New("mcpserver: action_id is required")
+			return fatalToolResult("INVALID_ARGUMENT", errors.New("mcpserver: action_id is required")), ActionResultOutput{}, nil
 		}
 		res, err := backend.ActionResult(ctx, actionID)
 		if err != nil {
-			return nil, ActionResultOutput{}, err
+			if code, retryMs, ok := recoverableErrorCodeOf(err); ok {
+				retryable, suggested := errorMetadataForCode(code, retryMs)
+				return nil, ActionResultOutput{
+					ActionID:        actionID,
+					State:           "unknown",
+					Outcome:         "rejected",
+					Reason:          err.Error(),
+					ErrorCode:       code,
+					Retryable:       retryable,
+					RetryAfterMs:    retryMs,
+					SuggestedAction: suggested,
+				}, nil
+			}
+			return fatalToolResult("", err), ActionResultOutput{}, nil
 		}
-		return nil, ActionResultOutput{
-			ActionID: res.ActionID,
-			State:    res.State,
-			Outcome:  outcomeName(res.Outcome),
-			Reason:   res.Reason,
-			Epoch:    res.Epoch,
-		}, nil
+		out := ActionResultOutput{
+			ActionID:     res.ActionID,
+			State:        res.State,
+			Outcome:      outcomeName(res.Outcome),
+			Reason:       res.Reason,
+			ErrorCode:    res.ErrorCode,
+			RetryAfterMs: res.RetryAfterMs,
+			Epoch:        res.Epoch,
+		}
+		if out.ErrorCode != "" {
+			out.Retryable, out.SuggestedAction = errorMetadataForCode(out.ErrorCode, out.RetryAfterMs)
+		}
+		return nil, out, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -334,7 +514,10 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskListInput) (*mcp.CallToolResult, ipc.TaskListResponse, error) {
 		res, err := backend.ListTasks(ctx, in.Limit)
-		return nil, res, err
+		if err != nil {
+			return fatalToolResult("", err), ipc.TaskListResponse{}, nil
+		}
+		return nil, res, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -347,7 +530,10 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			Title:  strings.TrimSpace(in.Title),
 			Prompt: in.Prompt,
 		})
-		return nil, res, err
+		if err != nil {
+			return fatalToolResult("", err), ipc.TaskSummary{}, nil
+		}
+		return nil, res, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -356,7 +542,10 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in VFSReadInput) (*mcp.CallToolResult, ipc.VFSFileResponse, error) {
 		res, err := backend.ReadVFS(ctx, in.Path)
-		return nil, res, err
+		if err != nil {
+			return fatalToolResult("", err), ipc.VFSFileResponse{}, nil
+		}
+		return nil, res, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -370,10 +559,144 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			NewText:     in.NewText,
 			ExpectedRev: in.ExpectedRev,
 		})
-		return nil, res, err
+		if err != nil {
+			return fatalToolResult("", err), ipc.VFSFileResponse{}, nil
+		}
+		return nil, res, nil
 	})
 
 	return srv, nil
+}
+
+func isKnownActionKind(kind string) bool {
+	switch domain.ActionKind(kind) {
+	case domain.ActionMove,
+		domain.ActionClick,
+		domain.ActionDoubleClick,
+		domain.ActionRightClick,
+		domain.ActionDrag,
+		domain.ActionScroll,
+		domain.ActionPress,
+		domain.ActionHotkey,
+		domain.ActionText,
+		domain.ActionRelease,
+		domain.ActionFocusWindow,
+		domain.ActionOpenURL,
+		domain.ActionOpenApp,
+		domain.ActionWait:
+		return true
+	default:
+		return false
+	}
+}
+
+func observeRedactionErrorCode(redactionReason string) string {
+	switch redactionReason {
+	case "window_lock_focus_drifted", "window_lock_bounds_unverified", "window_lock_out_of_view":
+		return domain.ErrCodeTargetOutsideBounds
+	default:
+		return domain.ErrCodeSensitiveSurfaceRedacted
+	}
+}
+
+func isRecoverableErrorCode(code string) bool {
+	switch code {
+	case domain.ErrCodeTakeoverQuietPeriod,
+		domain.ErrCodeObservationStale,
+		domain.ErrCodeTargetOutsideBounds,
+		domain.ErrCodeWriteLeaseBusy,
+		domain.ErrCodeApprovalDenied,
+		domain.ErrCodeApprovalExpired,
+		domain.ErrCodeApprovalChannelUnavail,
+		domain.ErrCodeSensitiveSurfaceRedacted,
+		domain.ErrCodeLedgerDegraded,
+		domain.ErrCodeReadOnlyMode:
+		return true
+	default:
+		return false
+	}
+}
+
+func recoverableErrorCodeOf(err error) (code string, retryAfterMs int64, ok bool) {
+	code, retryAfterMs, found := ipc.ErrorCodeOf(err)
+	if !found || !isRecoverableErrorCode(code) {
+		return "", 0, false
+	}
+	return code, retryAfterMs, true
+}
+
+func errorMetadataForCode(code string, retryAfterMs int64) (retryable bool, suggestedAction string) {
+	switch code {
+	case domain.ErrCodeTakeoverQuietPeriod:
+		if retryAfterMs > 0 {
+			return true, fmt.Sprintf("wait %d ms for the human quiet period to expire, then re-observe and retry", retryAfterMs)
+		}
+		return true, "wait briefly for the human quiet period to expire, then re-observe and retry"
+	case domain.ErrCodeObservationStale:
+		return true, "call divemakeup_observe to obtain a fresh observation_id and re-propose with a fresh action_id"
+	case domain.ErrCodeTargetOutsideBounds:
+		return true, "re-observe the active window bounds, adjust target coordinates or window scope, and re-propose with a fresh action_id"
+	case domain.ErrCodeWriteLeaseBusy:
+		return true, "wait briefly for the active write lease holder to finish or release, then retry"
+	case domain.ErrCodeApprovalDenied:
+		return false, "do not retry the denied action without updated user instruction; if the user approves a new attempt, re-propose with a fresh action_id"
+	case domain.ErrCodeApprovalExpired:
+		return true, "re-observe and re-propose the action with a fresh action_id if the user still wants it executed"
+	case domain.ErrCodeApprovalChannelUnavail:
+		return true, "ensure the Dive Makeup approval UI is running and connected, then retry"
+	case domain.ErrCodeSensitiveSurfaceRedacted:
+		return false, "wait for the user to leave the sensitive, password, or locked screen before observing or re-proposing with a fresh action_id"
+	case domain.ErrCodeLedgerDegraded:
+		return false, "stop issuing write actions and ask the user to inspect or recover input state"
+	case domain.ErrCodeReadOnlyMode:
+		return false, "ask the user to leave read-only mode in Dive Makeup before retrying write actions"
+	default:
+		return false, "inspect the error message and fix the request or restore broker connectivity"
+	}
+}
+
+func fatalToolResult(errCode string, err error) *mcp.CallToolResult {
+	errMsg := "mcpserver: tool call failed"
+	if err != nil && strings.TrimSpace(err.Error()) != "" {
+		errMsg = err.Error()
+	}
+	var retryAfterMs int64
+	if errCode == "" {
+		if extracted, rms, ok := ipc.ErrorCodeOf(err); ok {
+			errCode = extracted
+			retryAfterMs = rms
+		} else {
+			errCode = "IPC_ERROR"
+		}
+	}
+	retryable, suggested := errorMetadataForCode(errCode, retryAfterMs)
+	switch errCode {
+	case "INVALID_ARGUMENT":
+		retryable = false
+		suggested = "fix the invalid tool arguments and retry"
+	case "IPC_ERROR":
+		retryable = false
+		suggested = "verify Dive Makeup broker IPC connectivity and retry"
+	}
+	structured := map[string]any{
+		"outcome":          "rejected",
+		"reason":           errMsg,
+		"error":            errMsg,
+		"error_code":       errCode,
+		"retryable":        retryable,
+		"retry_after_ms":   retryAfterMs,
+		"suggested_action": suggested,
+	}
+	raw, mErr := json.Marshal(structured)
+	text := errMsg
+	if mErr == nil {
+		text = string(raw)
+	}
+	return &mcp.CallToolResult{
+		IsError:           true,
+		Content:           []mcp.Content{&mcp.TextContent{Text: text}},
+		StructuredContent: structured,
+	}
 }
 
 func outcomeName(o domain.Outcome) string {

@@ -215,6 +215,8 @@ type actionRecord struct {
 	state                actionState
 	outcome              domain.Outcome
 	reason               string
+	errorCode            string
+	retryAfterMs         int64
 	epoch                uint64
 	irreversible         bool
 	principalID          string
@@ -1566,11 +1568,13 @@ func (b *SafetyBroker) QueryActionResult(caller ipc.VerifiedPrincipal, actionID 
 		epoch = b.epochs.Current()
 	}
 	return ipc.ActionResultResponse{
-		ActionID: actionID,
-		State:    state,
-		Outcome:  rec.outcome,
-		Reason:   sanitizeActionReason(rec.reason),
-		Epoch:    epoch,
+		ActionID:     actionID,
+		State:        state,
+		Outcome:      rec.outcome,
+		Reason:       sanitizeActionReason(rec.reason),
+		ErrorCode:    rec.errorCode,
+		RetryAfterMs: rec.retryAfterMs,
+		Epoch:        epoch,
 	}, nil
 }
 
@@ -2194,7 +2198,7 @@ func (b *SafetyBroker) HandleTakeover(reason domain.RevocationReason, detail str
 // with the OS/HMAC-verified principal and verifies lease instance generation before proposing.
 func (b *SafetyBroker) ProposeVerified(ctx context.Context, caller ipc.VerifiedPrincipal, proposal domain.ActionProposal) (domain.ActionResult, error) {
 	if caller.PrincipalID == "" || !validWriterRole(caller.Role) || caller.InstanceGen == 0 {
-		return b.rejected(proposal, ErrNoWriteLease.Error()), ErrNoWriteLease
+		return b.rejectedWithError(proposal, ErrNoWriteLease.Error(), ErrNoWriteLease), ErrNoWriteLease
 	}
 	proposal.PrincipalID = caller.PrincipalID
 	proposal.PrincipalRole = caller.Role
@@ -2286,11 +2290,11 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 
 	// Fast pre-flight checks before reserving ActionID or calling external Verifier/Decider.
 	if err := b.checkGlobalGates(proposal); err != nil {
-		return b.rejected(proposal, err.Error()), err
+		return b.rejectedWithError(proposal, err.Error(), err), err
 	}
 	// Enforce single-window lock action restrictions across ALL safety modes (incl. full_auto & relaxed_safe).
 	if err := isWindowLockAllowedAction(b.WindowLock(), proposal.Action); err != nil {
-		return b.rejected(proposal, err.Error()), err
+		return b.rejectedWithError(proposal, err.Error(), err), err
 	}
 	// Pre-flight unified cross-agent App & Domain Access Policy check for open_app / open_url
 	// across ALL safety modes (incl. relaxed_safe & full_auto) and ALL writer roles (RoleMCP & RoleRuntime).
@@ -2300,10 +2304,10 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 		}
 	}
 	if proposal.SessionID != b.sessionID {
-		return b.rejected(proposal, ErrNoWriteLease.Error()), ErrNoWriteLease
+		return b.rejectedWithError(proposal, ErrNoWriteLease.Error(), ErrNoWriteLease), ErrNoWriteLease
 	}
 	if proposal.PrincipalID == "" || !validWriterRole(proposal.PrincipalRole) {
-		return b.rejected(proposal, ErrNoWriteLease.Error()), ErrNoWriteLease
+		return b.rejectedWithError(proposal, ErrNoWriteLease.Error(), ErrNoWriteLease), ErrNoWriteLease
 	}
 	if strings.TrimSpace(proposal.ActionID) == "" {
 		return b.rejected(proposal, ErrMissingActionID.Error()), ErrMissingActionID
@@ -2324,12 +2328,12 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 		(checkInstGen && b.writeOwnerInstGen != callerInstGen) ||
 		(!checkInstGen && b.writeOwnerInstGen != 0) {
 		b.mu.Unlock()
-		return b.rejected(proposal, ErrNoWriteLease.Error()), ErrNoWriteLease
+		return b.rejectedWithError(proposal, ErrNoWriteLease.Error(), ErrNoWriteLease), ErrNoWriteLease
 	}
 	policyRev := b.policyRevision.Load()
 	if proposal.PolicyRevision != 0 && proposal.PolicyRevision != policyRev {
 		b.mu.Unlock()
-		return b.rejected(proposal, ErrInvalidApproval.Error()), ErrInvalidApproval
+		return b.rejectedWithError(proposal, ErrInvalidApproval.Error(), ErrInvalidApproval), ErrInvalidApproval
 	}
 	if _, exists := b.actions[proposal.ActionID]; exists {
 		b.mu.Unlock()
@@ -2363,10 +2367,11 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	b.mu.Unlock()
 
 	failReserved := func(reason string, retErr error) (domain.ActionResult, error) {
+		code, retryMs := b.classifyErrorWithReason(reason, retErr)
 		b.mu.Lock()
-		b.finishPendingActionWithReasonLocked(proposal.ActionID, domain.OutcomeRejected, reason)
+		b.finishPendingActionWithCodeLocked(proposal.ActionID, domain.OutcomeRejected, reason, code, retryMs)
 		b.mu.Unlock()
-		return b.rejected(proposal, reason), retErr
+		return b.rejectedWithCode(proposal, reason, code, retryMs), retErr
 	}
 
 	// Authoritative ObserveFirstGuard pre-check for RoleMCP (fast-fail before screen capture).
@@ -2730,7 +2735,7 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 	if !ok || ch.consumed || len(sub.ChallengeNonce) != len(ch.challengeNonce) ||
 		subtle.ConstantTimeCompare([]byte(sub.ChallengeNonce), []byte(ch.challengeNonce)) != 1 {
 		b.mu.Unlock()
-		return domain.ActionResult{Outcome: domain.OutcomeRejected, Reason: ErrInvalidApproval.Error()}, ErrInvalidApproval
+		return domain.ActionResult{Outcome: domain.OutcomeRejected, Reason: ErrInvalidApproval.Error(), ErrorCode: domain.ErrCodeApprovalExpired}, ErrInvalidApproval
 	}
 	if !isRejectOnly && !isReadOnly && (b.stopping.Load() || !b.monitorHealthy.Load()) {
 		if now.After(ch.expiresAt) || !b.epochs.IsValid(ch.epoch) {
@@ -2740,7 +2745,7 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 			emptySeq := b.challengeSeq
 			rec, hasRec := b.actions[ch.actionID]
 			if hasRec && rec.state == actionPending && rec.challengeID == ch.challengeID {
-				b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, ErrInvalidApproval.Error())
+				b.finishPendingActionWithCodeLocked(ch.actionID, domain.OutcomeRejected, ErrInvalidApproval.Error(), domain.ErrCodeApprovalExpired, 0)
 				b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 			}
 			cand := b.autoLeaseReleaseCandidateLocked(ch.principalID, ch.principalInstGen, ch.leaseGen)
@@ -2751,7 +2756,7 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 			if cand.needed {
 				b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 			}
-			return b.rejected(ch.proposal, ErrInvalidApproval.Error()), ErrInvalidApproval
+			return b.rejectedWithCode(ch.proposal, ErrInvalidApproval.Error(), domain.ErrCodeApprovalExpired, 0), ErrInvalidApproval
 		}
 		b.mu.Unlock()
 		return domain.ActionResult{Outcome: domain.OutcomeRejected, Reason: ErrMonitorUnhealthy.Error()}, ErrMonitorUnhealthy
@@ -2772,23 +2777,27 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 		if cand.needed {
 			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 		}
-		return b.rejected(ch.proposal, ErrInvalidApproval.Error()), ErrInvalidApproval
+		return b.rejectedWithCode(ch.proposal, ErrInvalidApproval.Error(), domain.ErrCodeApprovalExpired, 0), ErrInvalidApproval
 	}
 	b.mu.Unlock()
 	if emptyNow {
 		b.notifyChallengesEmptyIfStillEmpty(emptySeq)
 	}
 
-	failApproved := func(reason string, retErr error) (domain.ActionResult, error) {
+	failApprovedWithCode := func(reason, code string, retryMs int64, retErr error) (domain.ActionResult, error) {
 		b.mu.Lock()
-		b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, reason)
+		b.finishPendingActionWithCodeLocked(ch.actionID, domain.OutcomeRejected, reason, code, retryMs)
 		b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 		cand := b.autoLeaseReleaseCandidateLocked(ch.principalID, ch.principalInstGen, ch.leaseGen)
 		b.mu.Unlock()
 		if cand.needed {
 			b.ReleaseAutoScopedLeaseIfIdle(cand.principalID, cand.instGen, cand.leaseGen)
 		}
-		return b.rejected(ch.proposal, reason), retErr
+		return b.rejectedWithCode(ch.proposal, reason, code, retryMs), retErr
+	}
+	failApproved := func(reason string, retErr error) (domain.ActionResult, error) {
+		code, retryMs := b.classifyErrorWithReason(reason, retErr)
+		return failApprovedWithCode(reason, code, retryMs, retErr)
 	}
 
 	// Recompute and verify full binding digest over immutable stored proposal and target.
@@ -2834,12 +2843,12 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 		b.leaseGen++
 		b.mu.Unlock()
 		if modeErr != nil {
-			return failApproved(fmt.Sprintf("switched to read-only mode (persist failed: %v)", modeErr), modeErr)
+			return failApprovedWithCode(fmt.Sprintf("switched to read-only mode (persist failed: %v)", modeErr), domain.ErrCodeReadOnlyMode, 0, modeErr)
 		}
-		return failApproved("switched to read-only mode in approval window", nil)
+		return failApprovedWithCode("switched to read-only mode in approval window", domain.ErrCodeReadOnlyMode, 0, nil)
 	}
 	if !sub.Approved && reqMode == "" {
-		return failApproved("rejected by user in approval window", nil)
+		return failApprovedWithCode("rejected by user in approval window", domain.ErrCodeApprovalDenied, 0, nil)
 	}
 	// Pi P1-1: Enforce needsHand voice-approval ban authoritatively inside SafetyBroker
 	// BEFORE applying any tier change or dispatching.
@@ -2886,7 +2895,7 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 		}
 		activePolicyRev = b.policyRevision.Load()
 		if !sub.Approved {
-			return failApproved("rejected by user in approval window", nil)
+			return failApprovedWithCode("rejected by user in approval window", domain.ErrCodeApprovalDenied, 0, nil)
 		}
 	default:
 		return failApproved(ErrInvalidApprovalTier.Error(), ErrInvalidApprovalTier)
@@ -3370,18 +3379,19 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 	}
 	failDispatch := func(reason string, retErr error) (domain.ActionResult, error) {
 		releaseVerifyCancel()
+		code, retryMs := b.classifyErrorWithReason(reason, retErr)
 		targetChanged := fromApproval &&
 			errors.Is(retErr, ErrTargetVerification) &&
 			!errors.Is(retErr, context.Canceled) &&
 			!errors.Is(retErr, context.DeadlineExceeded)
 		b.mu.Lock()
-		b.finishPendingActionWithReasonLocked(proposal.ActionID, domain.OutcomeRejected, reason)
+		b.finishPendingActionWithCodeLocked(proposal.ActionID, domain.OutcomeRejected, reason, code, retryMs)
 		denyVisualIfPendingLocked(targetChanged)
 		b.mu.Unlock()
 		b.telemetry.Log(telemetry.TraceContext{SessionID: b.sessionID, Epoch: b.epochs.Current(), ActionID: proposal.ActionID}, "action_dispatch_rejected", map[string]string{
 			"note": sanitizeActionReason(reason),
 		})
-		return b.rejected(proposal, reason), retErr
+		return b.rejectedWithCode(proposal, reason, code, retryMs), retErr
 	}
 
 	// Unified pre-dispatch checks inside serial OS execution boundary.
@@ -3643,11 +3653,12 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		b.leaseGen == leaseGen
 	rec, hasRec := b.actions[proposal.ActionID]
 	if !leaseValid {
-		b.finishPendingActionWithReasonLocked(proposal.ActionID, domain.OutcomeRejected, ErrNoWriteLease.Error())
+		code, retryMs := b.classifyError(ErrNoWriteLease)
+		b.finishPendingActionWithCodeLocked(proposal.ActionID, domain.OutcomeRejected, ErrNoWriteLease.Error(), code, retryMs)
 		denyVisualIfPendingLocked(false)
 		b.mu.Unlock()
 		releaseVerifyCancel()
-		return b.rejected(proposal, ErrNoWriteLease.Error()), ErrNoWriteLease
+		return b.rejectedWithCode(proposal, ErrNoWriteLease.Error(), code, retryMs), ErrNoWriteLease
 	}
 	if !hasRec || rec.state != actionPending {
 		denyVisualIfPendingLocked(false)
@@ -3660,7 +3671,7 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 	b.actions[proposal.ActionID] = rec
 	b.mu.Unlock()
 
-	finishAction := func(outcome domain.Outcome, reason string) {
+	finishActionWithCode := func(outcome domain.Outcome, reason, code string, retryMs int64) {
 		b.mu.Lock()
 		state := actionFinished
 		if outcome == domain.OutcomeUnknown {
@@ -3670,6 +3681,8 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 			state:                state,
 			outcome:              outcome,
 			reason:               sanitizeActionReason(reason),
+			errorCode:            code,
+			retryAfterMs:         retryMs,
 			epoch:                proposal.Epoch,
 			irreversible:         irreversible,
 			principalID:          proposal.PrincipalID,
@@ -3678,6 +3691,10 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 			recordedAt:           b.nowFn(),
 		}
 		b.mu.Unlock()
+	}
+	finishAction := func(outcome domain.Outcome, reason string, retErr error) {
+		code, retryMs := b.classifyErrorWithReason(reason, retErr)
+		finishActionWithCode(outcome, reason, code, retryMs)
 	}
 
 	// Special-case ActionRelease: execute exclusively via InputLedger ownership release.
@@ -3688,18 +3705,21 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		completedAt := b.nowFn().UTC()
 		if relErr != nil {
 			b.markLedgerDegraded()
-			finishAction(domain.OutcomeFailed, relErr.Error())
+			code, retryMs := b.classifyError(relErr)
+			finishActionWithCode(domain.OutcomeFailed, relErr.Error(), code, retryMs)
 			return domain.ActionResult{
-				ActionID:    proposal.ActionID,
-				Epoch:       proposal.Epoch,
-				Outcome:     domain.OutcomeFailed,
-				Reason:      relErr.Error(),
-				SubmittedAt: submittedAt,
-				CompletedAt: completedAt,
+				ActionID:     proposal.ActionID,
+				Epoch:        proposal.Epoch,
+				Outcome:      domain.OutcomeFailed,
+				Reason:       relErr.Error(),
+				ErrorCode:    code,
+				RetryAfterMs: retryMs,
+				SubmittedAt:  submittedAt,
+				CompletedAt:  completedAt,
 			}, relErr
 		}
 		b.clearLedgerDegradedIfClean()
-		finishAction(domain.OutcomeVerified, "")
+		finishActionWithCode(domain.OutcomeVerified, "", "", 0)
 		return domain.ActionResult{
 			ActionID:    proposal.ActionID,
 			Epoch:       proposal.Epoch,
@@ -3729,8 +3749,8 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 	if proposal.Action.Hold {
 		if b.ledgerDegraded.Load() {
 			denyVisualIfPending()
-			finishAction(domain.OutcomeRejected, ErrLedgerDegraded.Error())
-			return b.rejected(proposal, ErrLedgerDegraded.Error()), ErrLedgerDegraded
+			finishAction(domain.OutcomeRejected, ErrLedgerDegraded.Error(), ErrLedgerDegraded)
+			return b.rejectedWithError(proposal, ErrLedgerDegraded.Error(), ErrLedgerDegraded), ErrLedgerDegraded
 		}
 		for _, k := range proposal.Action.Keys {
 			gen, err := b.ledger.BeginKeyHold(proposal.Epoch, k)
@@ -3739,8 +3759,8 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				b.markLedgerDegraded()
 				denyVisualIfPending()
 				reason := fmt.Sprintf("ledger persistence failed: %v", err)
-				finishAction(domain.OutcomeFailed, reason)
-				return b.rejected(proposal, reason), err
+				finishAction(domain.OutcomeFailed, reason, err)
+				return b.rejectedWithError(proposal, reason, err), err
 			}
 			keyHolds = append(keyHolds, pendingHold{name: k, gen: gen})
 		}
@@ -3753,8 +3773,8 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				b.markLedgerDegraded()
 				denyVisualIfPending()
 				reason := fmt.Sprintf("ledger persistence failed: %v", err)
-				finishAction(domain.OutcomeFailed, reason)
-				return b.rejected(proposal, reason), err
+				finishAction(domain.OutcomeFailed, reason, err)
+				return b.rejectedWithError(proposal, reason, err), err
 			}
 			btnHold = &pendingHold{name: holdBtn, gen: gen}
 		}
@@ -3768,8 +3788,8 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		releaseVerifyCancel()
 		rollbackPendingHolds()
 		denyVisualIfPending()
-		finishAction(domain.OutcomeRejected, "context cancelled")
-		return b.rejected(proposal, "context cancelled"), err
+		finishAction(domain.OutcomeRejected, "context cancelled", err)
+		return b.rejectedWithError(proposal, "context cancelled", err), err
 	}
 	execCtx, cancel := context.WithCancel(ctx)
 	b.cancelMu.Lock()
@@ -3791,19 +3811,19 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		rollbackPendingHolds()
 		denyVisualIfPending()
 		if drainingNow {
-			finishAction(domain.OutcomeRejected, ErrBrokerDraining.Error())
-			return b.rejected(proposal, ErrBrokerDraining.Error()), ErrBrokerDraining
+			finishAction(domain.OutcomeRejected, ErrBrokerDraining.Error(), ErrBrokerDraining)
+			return b.rejectedWithError(proposal, ErrBrokerDraining.Error(), ErrBrokerDraining), ErrBrokerDraining
 		}
 		if staleNow {
-			finishAction(domain.OutcomeRejected, ErrStaleEpoch.Error())
-			return b.rejected(proposal, ErrStaleEpoch.Error()), ErrStaleEpoch
+			finishAction(domain.OutcomeRejected, ErrStaleEpoch.Error(), ErrStaleEpoch)
+			return b.rejectedWithError(proposal, ErrStaleEpoch.Error(), ErrStaleEpoch), ErrStaleEpoch
 		}
 		if quietAbort {
-			finishAction(domain.OutcomeRejected, ErrQuietPeriodActive.Error())
-			return b.rejected(proposal, ErrQuietPeriodActive.Error()), ErrQuietPeriodActive
+			finishAction(domain.OutcomeRejected, ErrQuietPeriodActive.Error(), ErrQuietPeriodActive)
+			return b.rejectedWithError(proposal, ErrQuietPeriodActive.Error(), ErrQuietPeriodActive), ErrQuietPeriodActive
 		}
-		finishAction(domain.OutcomeRejected, "policy revision changed before execute")
-		return b.rejected(proposal, "policy revision changed before execute"), ErrInvalidApproval
+		finishAction(domain.OutcomeRejected, "policy revision changed before execute", ErrInvalidApproval)
+		return b.rejectedWithError(proposal, "policy revision changed before execute", ErrInvalidApproval), ErrInvalidApproval
 	}
 	b.inflightCancel = cancel
 	b.inflightActionID = proposal.ActionID
@@ -3959,12 +3979,15 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 	if err != nil {
 		finalReason = err.Error()
 	}
-	finishAction(outcome, finalReason)
+	finalCode, finalRetryMs := b.classifyError(err)
+	finishActionWithCode(outcome, finalReason, finalCode, finalRetryMs)
 
 	res := domain.ActionResult{
 		ActionID:            proposal.ActionID,
 		Epoch:               proposal.Epoch,
 		Outcome:             outcome,
+		ErrorCode:           finalCode,
+		RetryAfterMs:        finalRetryMs,
 		SubmittedAt:         submittedAt,
 		CompletedAt:         completedAt,
 		DispatchedRunes:     prog.DispatchedRunes,
@@ -4752,10 +4775,24 @@ func (b *SafetyBroker) finishPendingActionLocked(actionID string, outcome domain
 }
 
 func (b *SafetyBroker) finishPendingActionWithReasonLocked(actionID string, outcome domain.Outcome, reason string) {
+	b.finishPendingActionWithCodeLocked(actionID, outcome, reason, classifyBrokerReason(reason), 0)
+}
+
+func (b *SafetyBroker) finishPendingActionWithCodeLocked(actionID string, outcome domain.Outcome, reason, errorCode string, retryAfterMs int64) {
 	if rec, ok := b.actions[actionID]; ok && rec.state == actionPending {
 		rec.state = actionFinished
 		rec.outcome = outcome
 		rec.reason = sanitizeActionReason(reason)
+		if errorCode == "" || errorCode == domain.ErrCodeApprovalExpired {
+			if reasonCode := classifyBrokerReason(reason); reasonCode != "" {
+				errorCode = reasonCode
+			}
+		}
+		if retryAfterMs < 0 {
+			retryAfterMs = 0
+		}
+		rec.errorCode = errorCode
+		rec.retryAfterMs = retryAfterMs
 		b.actions[actionID] = rec
 	}
 }
@@ -4905,11 +4942,136 @@ func (b *SafetyBroker) cancelInflight() bool {
 }
 
 func (b *SafetyBroker) rejected(proposal domain.ActionProposal, reason string) domain.ActionResult {
+	return b.rejectedWithCode(proposal, reason, classifyBrokerReason(reason), 0)
+}
+
+func (b *SafetyBroker) rejectedWithError(proposal domain.ActionProposal, reason string, err error) domain.ActionResult {
+	code, retryMs := b.classifyErrorWithReason(reason, err)
+	return b.rejectedWithCode(proposal, reason, code, retryMs)
+}
+
+func (b *SafetyBroker) classifyErrorWithReason(reason string, err error) (code string, retryAfterMs int64) {
+	if errors.Is(err, ErrInvalidApproval) {
+		if reasonCode := classifyBrokerReason(reason); reasonCode != "" {
+			return reasonCode, 0
+		}
+	}
+	code, retryMs := b.classifyError(err)
+	if code == "" {
+		code = classifyBrokerReason(reason)
+	}
+	return code, retryMs
+}
+
+func (b *SafetyBroker) rejectedWithCode(proposal domain.ActionProposal, reason, code string, retryAfterMs int64) domain.ActionResult {
+	if retryAfterMs < 0 {
+		retryAfterMs = 0
+	}
 	return domain.ActionResult{
-		ActionID: proposal.ActionID,
-		Epoch:    proposal.Epoch,
-		Outcome:  domain.OutcomeRejected,
-		Reason:   reason,
+		ActionID:     proposal.ActionID,
+		Epoch:        proposal.Epoch,
+		Outcome:      domain.OutcomeRejected,
+		Reason:       reason,
+		ErrorCode:    code,
+		RetryAfterMs: retryAfterMs,
+	}
+}
+
+func (b *SafetyBroker) classifyError(err error) (code string, retryAfterMs int64) {
+	if err == nil {
+		return "", 0
+	}
+	if errors.Is(err, ErrNoWriteLease) && b != nil && b.readOnlyLocked.Load() {
+		return domain.ErrCodeReadOnlyMode, 0
+	}
+	var quietRem time.Duration
+	if errors.Is(err, ErrQuietPeriodActive) && b != nil {
+		quietRem = b.QuietRemaining()
+	}
+	return classifyBrokerError(err, quietRem)
+}
+
+func classifyBrokerError(err error, quietRem time.Duration) (code string, retryAfterMs int64) {
+	if err == nil {
+		return "", 0
+	}
+	var re *ipc.RemoteError
+	if errors.As(err, &re) && re != nil && re.Code != "" {
+		retryMs := re.RetryAfterMs
+		if retryMs < 0 {
+			retryMs = 0
+		}
+		return re.Code, retryMs
+	}
+	switch {
+	case errors.Is(err, ErrQuietPeriodActive):
+		var ms int64
+		if quietRem > 0 {
+			ms = quietRem.Milliseconds()
+			if ms <= 0 {
+				ms = 1
+			}
+		}
+		return domain.ErrCodeTakeoverQuietPeriod, ms
+	case errors.Is(err, ErrObserveTokenUnknown),
+		errors.Is(err, ErrObserveTokenUsed),
+		errors.Is(err, ErrObserveTokenExpired),
+		errors.Is(err, ErrObserveTokenStale),
+		errors.Is(err, ErrStaleEpoch),
+		errors.Is(err, ErrDeadlineExpired):
+		return domain.ErrCodeObservationStale, 0
+	case errors.Is(err, ErrWindowLockActionOutsideScope),
+		errors.Is(err, ErrWindowLockFocusDrifted):
+		return domain.ErrCodeTargetOutsideBounds, 0
+	case errors.Is(err, ErrTargetVerification):
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "outside") || strings.Contains(msg, "out of bounds") || strings.Contains(msg, "not in authorized layout") {
+			return domain.ErrCodeTargetOutsideBounds, 0
+		}
+		return domain.ErrCodeObservationStale, 0
+	case errors.Is(err, ErrWriteLeaseConflict):
+		return domain.ErrCodeWriteLeaseBusy, 0
+	case errors.Is(err, ErrApprovalSinkMissing),
+		errors.Is(err, ipc.ErrApprovalUnavailable):
+		return domain.ErrCodeApprovalChannelUnavail, 0
+	case errors.Is(err, ErrInvalidApproval):
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "policy revision changed") || strings.Contains(msg, "epoch revoked") {
+			return domain.ErrCodeObservationStale, 0
+		}
+		return domain.ErrCodeApprovalExpired, 0
+	case errors.Is(err, ErrObserveTokenRedacted),
+		errors.Is(err, privacy.ErrCaptureBlockedSensitive),
+		errors.Is(err, privacy.ErrSelfPollutedCapture):
+		return domain.ErrCodeSensitiveSurfaceRedacted, 0
+	case errors.Is(err, ErrLedgerDegraded):
+		return domain.ErrCodeLedgerDegraded, 0
+	default:
+		return "", 0
+	}
+}
+
+func classifyBrokerReason(reason string) string {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case lower == "":
+		return ""
+	case strings.Contains(lower, "rejected by user in approval window"):
+		return domain.ErrCodeApprovalDenied
+	case strings.HasPrefix(lower, "switched to read-only mode"):
+		return domain.ErrCodeReadOnlyMode
+	case strings.Contains(lower, "approval challenge expired"):
+		return domain.ErrCodeApprovalExpired
+	case strings.Contains(lower, "approval push delivery failed"),
+		strings.Contains(lower, "approval subscriber disconnected"),
+		strings.Contains(lower, "ipc server unavailable"):
+		return domain.ErrCodeApprovalChannelUnavail
+	case strings.Contains(lower, "policy revision changed"),
+		strings.Contains(lower, "epoch revoked"),
+		strings.Contains(lower, "broker takeover revoked"):
+		return domain.ErrCodeObservationStale
+	default:
+		return ""
 	}
 }
 

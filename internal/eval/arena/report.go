@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	stagetel "github.com/web-casa/divemakeup/internal/telemetry"
 )
 
 // RunMetadata records the exact binary/commit and runtime configuration for an
@@ -112,18 +114,19 @@ type CacheTelemetrySummary struct {
 // AggregatedReport is the full redacted evaluation artifact produced by
 // dive-eval aggregate.
 type AggregatedReport struct {
-	SchemaVersion              string                `json:"schema_version"`
-	GeneratedAt                string                `json:"generated_at"`
-	UpstreamRepo               string                `json:"upstream_repo"`
-	UpstreamCommit             string                `json:"upstream_commit"`
-	Metadata                   RunMetadata           `json:"metadata"`
-	Tasks                      []TaskResult          `json:"tasks"`
-	Categories                 []CategorySummary     `json:"categories"`
-	OverallSupportedValidCount int                   `json:"overall_supported_valid_count"`
-	OverallSupportedMean       *float64              `json:"overall_supported_mean,omitempty"`
-	CoreSubsetValidCount       int                   `json:"core_subset_valid_count"`
-	CoreSubsetMean             *float64              `json:"core_subset_mean,omitempty"`
-	CacheSummary               CacheTelemetrySummary `json:"cache_summary"`
+	SchemaVersion              string                     `json:"schema_version"`
+	GeneratedAt                string                     `json:"generated_at"`
+	UpstreamRepo               string                     `json:"upstream_repo"`
+	UpstreamCommit             string                     `json:"upstream_commit"`
+	Metadata                   RunMetadata                `json:"metadata"`
+	Tasks                      []TaskResult               `json:"tasks"`
+	Categories                 []CategorySummary          `json:"categories"`
+	OverallSupportedValidCount int                        `json:"overall_supported_valid_count"`
+	OverallSupportedMean       *float64                   `json:"overall_supported_mean,omitempty"`
+	CoreSubsetValidCount       int                        `json:"core_subset_valid_count"`
+	CoreSubsetMean             *float64                   `json:"core_subset_mean,omitempty"`
+	CacheSummary               CacheTelemetrySummary      `json:"cache_summary"`
+	ActionStageStats           *stagetel.ActionStageStats `json:"action_stage_stats,omitempty"`
 }
 
 // TaskDelta captures the A/B score change for a single task when both runs
@@ -731,6 +734,11 @@ func ValidateReport(r *AggregatedReport) error {
 			return errors.New("cache_summary.step_latency_p95_ms must be finite and non-negative")
 		}
 	}
+	if r.ActionStageStats != nil {
+		if err := stagetel.ValidateActionStageStats(*r.ActionStageStats); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1177,6 +1185,11 @@ func Aggregate(exports []*ParsedExport, telemetry map[string]*TaskTelemetry, met
 		cacheSum.StepLatencyP95MS = &p95
 	}
 
+	var stageStats *stagetel.ActionStageStats
+	if snap := stagetel.DefaultActionStageRecorder().Snapshot(); snap.HasSamples() {
+		stageStats = &snap
+	}
+
 	return &AggregatedReport{
 		SchemaVersion:              ReportSchemaVersion,
 		GeneratedAt:                time.Now().UTC().Format(time.RFC3339),
@@ -1190,6 +1203,7 @@ func Aggregate(exports []*ParsedExport, telemetry map[string]*TaskTelemetry, met
 		CoreSubsetValidCount:       coreValid,
 		CoreSubsetMean:             coreMean,
 		CacheSummary:               cacheSum,
+		ActionStageStats:           stageStats,
 	}, nil
 }
 
@@ -1373,6 +1387,21 @@ func RenderReportMarkdown(r *AggregatedReport) string {
 		r.CacheSummary.TotalReflectorCalls,
 		r.CacheSummary.TotalReflectorDoneRejections,
 		r.CacheSummary.TotalPrefixCompactions)
+
+	if r.ActionStageStats != nil && r.ActionStageStats.HasSamples() {
+		fmt.Fprintf(&b, "## Action Stage Latency (Zero-PII)\n\n")
+		fmt.Fprintf(&b, "| Stage | Count | Last (ms) | P50 (ms) | P95 (ms) | Max (ms) |\n")
+		fmt.Fprintf(&b, "| :--- | :---: | :---: | :---: | :---: | :---: |\n")
+		for _, stage := range stagetel.ActionStages {
+			m, ok := r.ActionStageStats.Stage(stage)
+			if !ok || m.Count <= 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "| `%s` | %d | %.2f | %.2f | %.2f | %.2f |\n",
+				stage, m.Count, m.LastMs, m.P50Ms, m.P95Ms, m.MaxMs)
+		}
+		fmt.Fprintf(&b, "\n")
+	}
 
 	fmt.Fprintf(&b, "## Categories\n\n")
 	fmt.Fprintf(&b, "| Category | Name | Valid | Voided | Missing | Unsupported | Mean Score |\n")

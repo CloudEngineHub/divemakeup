@@ -39,26 +39,27 @@ type DoctorDisplayInfo struct {
 // DoctorReport summarizes offline environment, permission, display, and config readiness.
 // Strictly ZERO raw secrets, screenshots, or API keys are ever included (AGENTS.md §3.10).
 type DoctorReport struct {
-	TimestampUTC         string              `json:"timestamp_utc"`
-	GoVersion            string              `json:"go_version"`
-	GOOS                 string              `json:"goos"`
-	GOARCH               string              `json:"goarch"`
-	ConfigPath           string              `json:"config_path"`
-	ConfigValid          bool                `json:"config_valid"`
-	ConfigErr            string              `json:"config_err,omitempty"`
-	ActiveProvider       string              `json:"active_provider"`
-	ShareMode            string              `json:"share_mode"`
-	AuthorizedDisplayIDs []string            `json:"authorized_display_ids,omitempty"`
-	MissingDisplayIDs    []string            `json:"missing_display_ids,omitempty"`
-	ScreenRecording      string              `json:"screen_recording_permission"`
-	Microphone           string              `json:"microphone_permission"`
-	DisplayCount         int                 `json:"display_count"`
-	Displays             []DoctorDisplayInfo `json:"displays,omitempty"`
-	DisplayErr           string              `json:"display_err,omitempty"`
-	KeyEnvPresent        map[string]bool     `json:"key_env_present"`
-	SandboxCount         int                 `json:"sandbox_count"`
-	FixCommands          []string            `json:"fix_commands,omitempty"`
-	Healthy              bool                `json:"healthy"`
+	TimestampUTC         string                     `json:"timestamp_utc"`
+	GoVersion            string                     `json:"go_version"`
+	GOOS                 string                     `json:"goos"`
+	GOARCH               string                     `json:"goarch"`
+	ConfigPath           string                     `json:"config_path"`
+	ConfigValid          bool                       `json:"config_valid"`
+	ConfigErr            string                     `json:"config_err,omitempty"`
+	ActiveProvider       string                     `json:"active_provider"`
+	ShareMode            string                     `json:"share_mode"`
+	AuthorizedDisplayIDs []string                   `json:"authorized_display_ids,omitempty"`
+	MissingDisplayIDs    []string                   `json:"missing_display_ids,omitempty"`
+	ScreenRecording      string                     `json:"screen_recording_permission"`
+	Microphone           string                     `json:"microphone_permission"`
+	DisplayCount         int                        `json:"display_count"`
+	Displays             []DoctorDisplayInfo        `json:"displays,omitempty"`
+	DisplayErr           string                     `json:"display_err,omitempty"`
+	KeyEnvPresent        map[string]bool            `json:"key_env_present"`
+	SandboxCount         int                        `json:"sandbox_count"`
+	FixCommands          []string                   `json:"fix_commands,omitempty"`
+	ActionStageStats     telemetry.ActionStageStats `json:"action_stage_stats"`
+	Healthy              bool                       `json:"healthy"`
 }
 
 func appendUniqueDoctorFixCommand(dst []string, cmd string) []string {
@@ -270,6 +271,7 @@ func RunDoctor(ctx context.Context, configPath string) DoctorReport {
 		fixIn.waylandPortalOK = doctorLinuxWaylandPortalPresent()
 	}
 	rep.FixCommands = collectDoctorFixCommands(fixIn)
+	rep.ActionStageStats = telemetry.DefaultActionStageRecorder().Snapshot()
 
 	rep.Healthy = rep.ConfigValid &&
 		rep.SandboxCount == 3 &&
@@ -429,26 +431,27 @@ func RunOfflineEval(ctx context.Context) EvalReport {
 // file export and read-only UI inspection (v0.5.1 Batch 2.6, Gate 2d compliant — zero mygo.Clipboard,
 // zero free text, zero raw error strings, zero custom hostnames or custom model names, zero secrets).
 type SanitizedSupportReport struct {
-	SchemaVersion         int             `json:"schema_version"`
-	AppVersion            string          `json:"app_version"`
-	GeneratedAtUTC        string          `json:"generated_at_utc"`
-	GOOS                  string          `json:"goos"`
-	GOARCH                string          `json:"goarch"`
-	Language              string          `json:"language"`
-	Theme                 string          `json:"theme"`
-	LiveBarDock           string          `json:"live_bar_dock"`
-	ActiveProvider        string          `json:"active_provider"`
-	DecisionStrategy      string          `json:"decision_strategy"`
-	DecisionBackend       string          `json:"decision_backend"`
-	GroundingMode         string          `json:"grounding_mode"`
-	LocalLLMEnabled       bool            `json:"local_llm_enabled"`
-	HideFromScreenShare   bool            `json:"hide_from_screen_share"`
-	ScreenPermission      string          `json:"screen_permission"`
-	MicPermission         string          `json:"mic_permission"`
-	DisplayCount          int             `json:"display_count"`
-	ConfiguredKeySlots    map[string]bool `json:"configured_key_slots"`
-	LastSafetyPauseReason string          `json:"last_safety_pause_reason,omitempty"`
-	RecentErrorCodes      []string        `json:"recent_error_codes,omitempty"`
+	SchemaVersion         int                        `json:"schema_version"`
+	AppVersion            string                     `json:"app_version"`
+	GeneratedAtUTC        string                     `json:"generated_at_utc"`
+	GOOS                  string                     `json:"goos"`
+	GOARCH                string                     `json:"goarch"`
+	Language              string                     `json:"language"`
+	Theme                 string                     `json:"theme"`
+	LiveBarDock           string                     `json:"live_bar_dock"`
+	ActiveProvider        string                     `json:"active_provider"`
+	DecisionStrategy      string                     `json:"decision_strategy"`
+	DecisionBackend       string                     `json:"decision_backend"`
+	GroundingMode         string                     `json:"grounding_mode"`
+	LocalLLMEnabled       bool                       `json:"local_llm_enabled"`
+	HideFromScreenShare   bool                       `json:"hide_from_screen_share"`
+	ScreenPermission      string                     `json:"screen_permission"`
+	MicPermission         string                     `json:"mic_permission"`
+	DisplayCount          int                        `json:"display_count"`
+	ConfiguredKeySlots    map[string]bool            `json:"configured_key_slots"`
+	LastSafetyPauseReason string                     `json:"last_safety_pause_reason,omitempty"`
+	RecentErrorCodes      []string                   `json:"recent_error_codes,omitempty"`
+	ActionStageStats      telemetry.ActionStageStats `json:"action_stage_stats"`
 }
 
 var allowedSafetyPauseReasons = []string{
@@ -561,7 +564,137 @@ func BuildSanitizedSupportReport(
 		DisplayCount:        displayCount,
 		ConfiguredKeySlots:  slots,
 		RecentErrorCodes:    filteredCodes,
+		ActionStageStats:    telemetry.DefaultActionStageRecorder().Snapshot(),
 	}
+}
+
+// StageLatencyDiagnosticRow is a localized, zero-PII latency display row for diagnostics UI.
+type StageLatencyDiagnosticRow struct {
+	StageKey string
+	Label    string
+	Count    int64
+	LastMs   float64
+	P50Ms    float64
+	P95Ms    float64
+	MaxMs    float64
+	Value    string
+}
+
+func stageLatencyLabelsForLang(lang Language) telemetry.StageLatencyLabels {
+	switch lang {
+	case LangZH:
+		return telemetry.StageLatencyLabels{
+			Observe:      "画面采集",
+			ModelRTT:     "模型往返",
+			Grounding:    "元素定位",
+			ApprovalWait: "审批等待",
+			ActExec:      "操作执行",
+			PostVerify:   "执行核验",
+		}
+	case LangZHTW:
+		return telemetry.StageLatencyLabels{
+			Observe:      "畫面擷取",
+			ModelRTT:     "模型往返",
+			Grounding:    "元素定位",
+			ApprovalWait: "審批等待",
+			ActExec:      "操作執行",
+			PostVerify:   "執行核驗",
+		}
+	case LangJA:
+		return telemetry.StageLatencyLabels{
+			Observe:      "画面取得",
+			ModelRTT:     "モデル往復",
+			Grounding:    "要素位置特定",
+			ApprovalWait: "承認待ち",
+			ActExec:      "操作実行",
+			PostVerify:   "実行確認",
+		}
+	case LangDE:
+		return telemetry.StageLatencyLabels{
+			Observe:      "Bildaufnahme",
+			ModelRTT:     "Modell-Latenz",
+			Grounding:    "Element-Ortung",
+			ApprovalWait: "Freigabe-Wartezeit",
+			ActExec:      "Aktionsausführung",
+			PostVerify:   "Nachprüfung",
+		}
+	case LangKO:
+		return telemetry.StageLatencyLabels{
+			Observe:      "화면 캡처",
+			ModelRTT:     "모델 왕복",
+			Grounding:    "요소 위치 확인",
+			ApprovalWait: "승인 대기",
+			ActExec:      "동작 실행",
+			PostVerify:   "실행 검증",
+		}
+	case LangES:
+		return telemetry.StageLatencyLabels{
+			Observe:      "Captura de pantalla",
+			ModelRTT:     "Latencia del modelo",
+			Grounding:    "Localización de elementos",
+			ApprovalWait: "Espera de aprobación",
+			ActExec:      "Ejecución de acción",
+			PostVerify:   "Verificación posterior",
+		}
+	case LangFR:
+		return telemetry.StageLatencyLabels{
+			Observe:      "Capture d'écran",
+			ModelRTT:     "Latence du modèle",
+			Grounding:    "Repérage des éléments",
+			ApprovalWait: "Attente d'approbation",
+			ActExec:      "Exécution de l'action",
+			PostVerify:   "Vérification post-action",
+		}
+	default:
+		return telemetry.DefaultStageLatencyLabels()
+	}
+}
+
+func stageLabelForLang(labels telemetry.StageLatencyLabels, stage string) string {
+	switch stage {
+	case telemetry.StageObserve:
+		return labels.Observe
+	case telemetry.StageModelRTT:
+		return labels.ModelRTT
+	case telemetry.StageGrounding:
+		return labels.Grounding
+	case telemetry.StageApprovalWait:
+		return labels.ApprovalWait
+	case telemetry.StageActExec:
+		return labels.ActExec
+	case telemetry.StagePostVerify:
+		return labels.PostVerify
+	default:
+		return stage
+	}
+}
+
+// BuildStageLatencyDiagnosticRows returns localized, zero-PII diagnostic rows for sampled stages.
+func BuildStageLatencyDiagnosticRows(stats telemetry.ActionStageStats, lang Language) []StageLatencyDiagnosticRow {
+	labels := stageLatencyLabelsForLang(lang)
+	rows := make([]StageLatencyDiagnosticRow, 0, len(telemetry.ActionStages))
+	for _, stage := range telemetry.ActionStages {
+		m, ok := stats.Stage(stage)
+		if !ok || m.Count <= 0 {
+			continue
+		}
+		rows = append(rows, StageLatencyDiagnosticRow{
+			StageKey: stage,
+			Label:    stageLabelForLang(labels, stage),
+			Count:    m.Count,
+			LastMs:   m.LastMs,
+			P50Ms:    m.P50Ms,
+			P95Ms:    m.P95Ms,
+			MaxMs:    m.MaxMs,
+			Value:    fmt.Sprintf("p50 %.1fms · p95 %.1fms · max %.1fms (n=%d)", m.P50Ms, m.P95Ms, m.MaxMs, m.Count),
+		})
+	}
+	return rows
+}
+
+// FormatStageLatencySummary returns a localized compact zero-PII latency summary line.
+func FormatStageLatencySummary(stats telemetry.ActionStageStats, lang Language) string {
+	return telemetry.FormatStageStatsCompact(stats, stageLatencyLabelsForLang(lang))
 }
 
 // FormatSupportReportJSON serializes rep into indented UTF-8 JSON.

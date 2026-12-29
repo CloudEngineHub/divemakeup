@@ -65,6 +65,15 @@ func (m *BridgeManager) CancelTag(_ string) bool {
 	return false
 }
 
+// CloseTask is a no-op on Store builds.
+func (m *BridgeManager) CloseTask(_ string) {}
+
+// InvalidateProbeCache is a no-op on Store builds.
+func (m *BridgeManager) InvalidateProbeCache(_ ...string) {}
+
+// WithCLIBridgeTaskID returns ctx unchanged on Store builds.
+func WithCLIBridgeTaskID(ctx context.Context, _ string) context.Context { return ctx }
+
 // Close is a no-op on Store builds.
 func (m *BridgeManager) Close() {}
 

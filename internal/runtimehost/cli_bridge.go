@@ -39,7 +39,60 @@ var (
 	ErrCLIModelUnsupported         = errors.New("cli-bridge: installed CLI version does not support --model flag; leave model empty to use CLI default")
 	ErrCLITruncatedTurn            = errors.New("cli-bridge: subprocess exited before terminal completion event")
 	ErrCLIBridgeUnsupportedOnStore = errors.New("cli-bridge: CLI subscription bridges are disabled in Store builds")
+	errCLITransportWrite           = errors.New("cli-bridge: subprocess stdin write failed")
 )
+
+const maxPoolCloseWait = 2 * time.Second
+
+func isCLITransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCLIPermissionViolation) ||
+		errors.Is(err, ErrCLIOutputTooLarge) ||
+		errors.Is(err, ErrCLIModelUnsupported) ||
+		errors.Is(err, ErrCLIVisionUnsupported) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, errCLITransportWrite) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, ErrCLITruncatedTurn) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "epipe") ||
+		strings.Contains(low, "file already closed") ||
+		strings.Contains(low, "pipe has been ended") ||
+		strings.Contains(low, "pipe is being closed") ||
+		strings.Contains(low, "no data is on the pipe")
+}
+
+type lineReadResult struct {
+	line []byte
+	err  error
+}
+
+func waitSessionClosed(ch <-chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+		return
+	default:
+	}
+	t := time.NewTimer(maxPoolCloseWait)
+	defer t.Stop()
+	select {
+	case <-ch:
+	case <-t.C:
+	}
+}
 
 // CLIBridgeSupportedOnBuild reports whether official CLI bridges are compiled into this binary.
 func CLIBridgeSupportedOnBuild() bool {
@@ -66,10 +119,196 @@ func classifyBuildSpecificBridgeSentinel(err error) (CLIBridgeErrorKind, bool) {
 }
 
 const (
-	maxCLIOutputBytes = 512 * 1024
-	defaultCLITimeout = 45 * time.Second
-	defaultProbeLimit = 5 * time.Second
+	maxCLIOutputBytes           = 512 * 1024
+	defaultCLITimeout           = 45 * time.Second
+	defaultProbeLimit           = 5 * time.Second
+	defaultVisionUnsupportedTTL = 10 * time.Minute
+	defaultWarmPoolIdleTTL      = 3 * time.Minute
 )
+
+type binaryProbeKey struct {
+	agentID       string
+	realPath      string
+	mtimeUnixNano int64
+	sizeBytes     int64
+}
+
+func resolveBinaryProbeKey(agentID, configured, fallback string) (resolvedPath string, key binaryProbeKey, ok bool, err error) {
+	resolved, err := resolveCLIBinary(configured, fallback)
+	if err != nil {
+		return "", binaryProbeKey{}, false, err
+	}
+	realPath := resolved
+	if evalPath, eErr := filepath.EvalSymlinks(resolved); eErr == nil && evalPath != "" {
+		realPath = evalPath
+	}
+	fi, statErr := os.Stat(realPath)
+	if statErr != nil {
+		return resolved, binaryProbeKey{}, false, nil
+	}
+	return resolved, binaryProbeKey{
+		agentID:       normalizeCLIBridgeID(agentID),
+		realPath:      realPath,
+		mtimeUnixNano: fi.ModTime().UnixNano(),
+		sizeBytes:     fi.Size(),
+	}, true, nil
+}
+
+func isUncacheableProbeError(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+type probeCacheEntry struct {
+	caps     any
+	err      error
+	storedAt time.Time
+}
+
+type visionNegCacheEntry struct {
+	modelID   string
+	realPath  string
+	mtime     int64
+	size      int64
+	reason    string
+	expiresAt time.Time
+}
+
+type cliProbeCache struct {
+	mu        sync.Mutex
+	nowFunc   func() time.Time
+	caps      map[binaryProbeKey]probeCacheEntry
+	visionNeg map[string]visionNegCacheEntry
+}
+
+func newCLIProbeCache() *cliProbeCache {
+	return &cliProbeCache{
+		nowFunc:   time.Now,
+		caps:      make(map[binaryProbeKey]probeCacheEntry),
+		visionNeg: make(map[string]visionNegCacheEntry),
+	}
+}
+
+func (c *cliProbeCache) now() time.Time {
+	if c != nil && c.nowFunc != nil {
+		return c.nowFunc()
+	}
+	return time.Now()
+}
+
+func (c *cliProbeCache) getCaps(key binaryProbeKey) (any, error, bool) {
+	if c == nil {
+		return nil, nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.caps[key]
+	if !ok {
+		return nil, nil, false
+	}
+	return entry.caps, entry.err, true
+}
+
+func (c *cliProbeCache) setCaps(ctx context.Context, key binaryProbeKey, caps any, err error) {
+	if c == nil || isUncacheableProbeError(ctx, err) {
+		return
+	}
+	c.mu.Lock()
+	if c.caps == nil {
+		c.caps = make(map[binaryProbeKey]probeCacheEntry)
+	}
+	c.caps[key] = probeCacheEntry{
+		caps:     caps,
+		err:      err,
+		storedAt: c.now(),
+	}
+	c.mu.Unlock()
+}
+
+func (c *cliProbeCache) getVisionUnsupported(agentID, modelID string, key binaryProbeKey) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	id := normalizeCLIBridgeID(agentID)
+	model := strings.TrimSpace(modelID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.visionNeg[id]
+	if !ok {
+		return "", false
+	}
+	if !c.now().Before(entry.expiresAt) ||
+		entry.modelID != model ||
+		entry.realPath != key.realPath ||
+		entry.mtime != key.mtimeUnixNano ||
+		entry.size != key.sizeBytes {
+		delete(c.visionNeg, id)
+		return "", false
+	}
+	return entry.reason, true
+}
+
+func (c *cliProbeCache) setVisionUnsupported(ctx context.Context, agentID, modelID string, key binaryProbeKey, reason string, ttl time.Duration) {
+	if c == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if ttl <= 0 {
+		ttl = defaultVisionUnsupportedTTL
+	}
+	id := normalizeCLIBridgeID(agentID)
+	model := strings.TrimSpace(modelID)
+	c.mu.Lock()
+	if c.visionNeg == nil {
+		c.visionNeg = make(map[string]visionNegCacheEntry)
+	}
+	c.visionNeg[id] = visionNegCacheEntry{
+		modelID:   model,
+		realPath:  key.realPath,
+		mtime:     key.mtimeUnixNano,
+		size:      key.sizeBytes,
+		reason:    strings.TrimSpace(reason),
+		expiresAt: c.now().Add(ttl),
+	}
+	c.mu.Unlock()
+}
+
+func (c *cliProbeCache) invalidate(agentIDs ...string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(agentIDs) == 0 {
+		clear(c.caps)
+		clear(c.visionNeg)
+		return
+	}
+	clearAll := false
+	targets := make(map[string]struct{}, len(agentIDs))
+	for _, raw := range agentIDs {
+		id := normalizeCLIBridgeID(raw)
+		if id == "" {
+			clearAll = true
+			break
+		}
+		targets[id] = struct{}{}
+	}
+	if clearAll {
+		clear(c.caps)
+		clear(c.visionNeg)
+		return
+	}
+	for k := range c.caps {
+		if _, ok := targets[k.agentID]; ok {
+			delete(c.caps, k)
+		}
+	}
+	for id := range targets {
+		delete(c.visionNeg, id)
+	}
+}
 
 var safeChildEnvAllowlist = map[string]struct{}{
 	"PATH":            {},
@@ -302,6 +541,9 @@ func runBoundedProbeCommand(ctx context.Context, resolvedBin string, args []stri
 			combined = errText
 		}
 	}
+	if pctx.Err() != nil {
+		return combined, pctx.Err()
+	}
 	return combined, waitErr
 }
 
@@ -364,6 +606,7 @@ type ClaudeCLIBridge struct {
 	BinaryPath string
 	Timeout    time.Duration
 	Deduper    *FrameDeduper
+	probeCache *cliProbeCache
 }
 
 type claudeProbeCaps struct {
@@ -374,11 +617,32 @@ type claudeProbeCaps struct {
 }
 
 func (b *ClaudeCLIBridge) probeDetailed(ctx context.Context) (claudeProbeCaps, error) {
-	resolved, err := resolveCLIBinary(b.BinaryPath, "claude")
+	caps, _, _, err := b.probeDetailedWithKey(ctx)
+	return caps, err
+}
+
+func (b *ClaudeCLIBridge) probeDetailedWithKey(ctx context.Context) (claudeProbeCaps, binaryProbeKey, bool, error) {
+	resolved, key, keyOK, err := resolveBinaryProbeKey("claude", b.BinaryPath, "claude")
 	if err != nil {
-		return claudeProbeCaps{}, err
+		return claudeProbeCaps{}, binaryProbeKey{}, false, err
 	}
-	helpText, _ := runBoundedProbeCommand(ctx, resolved, []string{"--help"}, nil, defaultProbeLimit)
+	if b.probeCache != nil && keyOK {
+		if cached, cErr, hit := b.probeCache.getCaps(key); hit {
+			if cErr != nil {
+				return claudeProbeCaps{}, key, true, cErr
+			}
+			if caps, ok := cached.(claudeProbeCaps); ok {
+				return caps, key, true, nil
+			}
+		}
+	}
+	helpText, helpErr := runBoundedProbeCommand(ctx, resolved, []string{"--help"}, nil, defaultProbeLimit)
+	if isUncacheableProbeError(ctx, helpErr) {
+		if helpErr == nil {
+			helpErr = ctx.Err()
+		}
+		return claudeProbeCaps{}, key, keyOK, helpErr
+	}
 	for _, reqFlag := range []string{
 		"--tools",
 		"--permission-mode",
@@ -387,7 +651,11 @@ func (b *ClaudeCLIBridge) probeDetailed(ctx context.Context) (claudeProbeCaps, e
 		"--disable-slash-commands",
 	} {
 		if !hasHelpToken(helpText, reqFlag) {
-			return claudeProbeCaps{}, fmt.Errorf("%w: claude missing required flag %s", ErrCLIToolLockUnsupported, reqFlag)
+			uErr := fmt.Errorf("%w: claude missing required flag %s", ErrCLIToolLockUnsupported, reqFlag)
+			if b.probeCache != nil && keyOK {
+				b.probeCache.setCaps(ctx, key, nil, uErr)
+			}
+			return claudeProbeCaps{}, key, keyOK, uErr
 		}
 	}
 	caps := claudeProbeCaps{
@@ -399,7 +667,10 @@ func (b *ClaudeCLIBridge) probeDetailed(ctx context.Context) (claudeProbeCaps, e
 			hasHelpToken(helpText, "stream-json") &&
 			hasHelpToken(helpText, "--verbose"),
 	}
-	return caps, nil
+	if b.probeCache != nil && keyOK {
+		b.probeCache.setCaps(ctx, key, caps, nil)
+	}
+	return caps, key, keyOK, nil
 }
 
 // ProbeReadOnlySupport verifies the installed claude CLI binary supports all mandatory read-only
@@ -476,7 +747,7 @@ func (b *ClaudeCLIBridge) TurnWithImage(ctx context.Context, prompt, modelID str
 			return "", err
 		}
 	}
-	caps, err := b.probeDetailed(ctx)
+	caps, key, keyOK, err := b.probeDetailedWithKey(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -490,6 +761,12 @@ func (b *ClaudeCLIBridge) TurnWithImage(ctx context.Context, prompt, modelID str
 		fallbackPrompt := prompt + "\nScreenshot omitted: installed Claude CLI does not support stream-json image input (fell back to text-only mode).\n"
 		return b.runTextTurn(ctx, caps, fallbackPrompt, modelID)
 	}
+	if b.probeCache != nil && keyOK {
+		if _, negHit := b.probeCache.getVisionUnsupported("claude", modelID, key); negHit {
+			fallbackPrompt := prompt + "\nScreenshot omitted: Claude CLI stream-json image input failed (fell back to text-only mode).\n"
+			return b.runTextTurn(ctx, caps, fallbackPrompt, modelID)
+		}
+	}
 	reply, err := b.runStreamJSONTurn(ctx, caps, prompt, modelID, imagePNG)
 	if err != nil {
 		if errors.Is(err, ErrCLIPermissionViolation) ||
@@ -498,6 +775,9 @@ func (b *ClaudeCLIBridge) TurnWithImage(ctx context.Context, prompt, modelID str
 			errors.Is(err, context.DeadlineExceeded) ||
 			ctx.Err() != nil {
 			return "", err
+		}
+		if b.probeCache != nil && keyOK && (errors.Is(err, ErrCLIVisionUnsupported) || isImageUnsupportedError(err.Error())) {
+			b.probeCache.setVisionUnsupported(ctx, "claude", modelID, key, err.Error(), defaultVisionUnsupportedTTL)
 		}
 		fallbackPrompt := prompt + "\nScreenshot omitted: Claude CLI stream-json image input failed (fell back to text-only mode).\n"
 		return b.runTextTurn(ctx, caps, fallbackPrompt, modelID)
@@ -770,6 +1050,15 @@ func (l *lockedStderrBuffer) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.buf.String()
+}
+
+func (l *lockedStderrBuffer) Reset() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.buf.Reset()
+	l.mu.Unlock()
 }
 
 type limitedWriter struct {

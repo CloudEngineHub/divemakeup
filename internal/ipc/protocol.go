@@ -56,15 +56,69 @@ func ValidateSocketPath(sockPath string) error {
 	return nil
 }
 
+// RemoteError represents an authenticated broker/server rejection carrying an optional
+// HMAC-protected machine-readable ErrorCode and RetryAfterMs hint.
+type RemoteError struct {
+	Message      string
+	Code         string
+	RetryAfterMs int64
+}
+
+func (e *RemoteError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// IPCErrorCode implements CodedError so ipc.Server signs Code on the wire.
+func (e *RemoteError) IPCErrorCode() string {
+	if e == nil {
+		return ""
+	}
+	return e.Code
+}
+
+// IPCRetryAfterMs implements CodedError so ipc.Server signs RetryAfterMs on the wire.
+func (e *RemoteError) IPCRetryAfterMs() int64 {
+	if e == nil || e.RetryAfterMs <= 0 {
+		return 0
+	}
+	return e.RetryAfterMs
+}
+
+// CodedError is optionally implemented by errors returned from ipc.Server handlers
+// to emit HMAC-authenticated ErrorCode and RetryAfterMs fields on the wire.
+type CodedError interface {
+	error
+	IPCErrorCode() string
+	IPCRetryAfterMs() int64
+}
+
+// ErrorCodeOf extracts an authenticated machine-readable ErrorCode and RetryAfterMs from err.
+func ErrorCodeOf(err error) (code string, retryAfterMs int64, ok bool) {
+	var re *RemoteError
+	if errors.As(err, &re) && re != nil && re.Code != "" {
+		retryMs := re.RetryAfterMs
+		if retryMs < 0 {
+			retryMs = 0
+		}
+		return re.Code, retryMs, true
+	}
+	return "", 0, false
+}
+
 // WireMessage is the unified length-prefixed framing envelope exchanged over local AF_UNIX IPC.
 // Kind is one of "request", "response", or "push".
-// Responses carry ResponseSigHex (HMAC-SHA256 over principalID + requestID + ok + error + payload)
+// Responses carry ResponseSigHex (HMAC-SHA256 over principalID + requestID + reqNonceHex + msgType + ok + error + errorCode + retryAfterMs + payload)
 // for mutual server authentication (Codex P1).
 type WireMessage struct {
 	Kind           string   `json:"kind"`
 	RequestID      string   `json:"request_id,omitempty"`
 	OK             bool     `json:"ok,omitempty"`
 	Error          string   `json:"error,omitempty"`
+	ErrorCode      string   `json:"error_code,omitempty"`
+	RetryAfterMs   int64    `json:"retry_after_ms,omitempty"`
 	ResponseSigHex string   `json:"response_sig_hex,omitempty"`
 	Envelope       Envelope `json:"envelope"`
 	Payload        []byte   `json:"payload,omitempty"`
@@ -203,11 +257,13 @@ type ActionPreHoverRequest struct {
 // NEVER exposes ChallengeNonce or challenge internals.
 // State is one of "pending", "dispatching", "finished", or "unknown".
 type ActionResultResponse struct {
-	ActionID string         `json:"action_id"`
-	State    string         `json:"state"`
-	Outcome  domain.Outcome `json:"outcome"`
-	Reason   string         `json:"reason,omitempty"`
-	Epoch    uint64         `json:"epoch"`
+	ActionID     string         `json:"action_id"`
+	State        string         `json:"state"`
+	Outcome      domain.Outcome `json:"outcome"`
+	Reason       string         `json:"reason,omitempty"`
+	ErrorCode    string         `json:"error_code,omitempty"`
+	RetryAfterMs int64          `json:"retry_after_ms,omitempty"`
+	Epoch        uint64         `json:"epoch"`
 }
 
 // DataClearRequest triggers user-confirmed scoped cleanup (shared_memory, permanent_memory,
@@ -402,6 +458,8 @@ type BrokerObserveResponse struct {
 	LockedAppLabel    string `json:"locked_app_label,omitempty"`
 	Redacted          bool   `json:"redacted,omitempty"`
 	RedactionReason   string `json:"redaction_reason,omitempty"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	RetryAfterMs      int64  `json:"retry_after_ms,omitempty"`
 	JPEGBase64        string `json:"jpeg_base64,omitempty"`
 }
 

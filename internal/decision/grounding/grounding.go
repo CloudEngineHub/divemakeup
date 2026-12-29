@@ -33,16 +33,18 @@ var (
 // Element is a pure-Go read-only UI control descriptor projected into desktop or frame coordinates.
 // Keeping this decoupled from internal/platform/observe preserves Pure-Go Core Gate 2c.
 type Element struct {
-	ID           string      `json:"id"`
-	Role         string      `json:"role"`
-	Name         string      `json:"name"`
-	ParentTitle  string      `json:"parent_title,omitempty"`
-	Bounds       domain.Rect `json:"bounds"`
-	Enabled      bool        `json:"enabled"`
-	Focused      bool        `json:"focused"`
-	Sensitive    bool        `json:"sensitive"`
-	InWebContent bool        `json:"in_web_content,omitempty"`
-	Checked      *bool       `json:"checked,omitempty"`
+	ID             string      `json:"id"`
+	Role           string      `json:"role"`
+	Name           string      `json:"name"`
+	ParentTitle    string      `json:"parent_title,omitempty"`
+	Bounds         domain.Rect `json:"bounds"`
+	Enabled        bool        `json:"enabled"`
+	Focused        bool        `json:"focused"`
+	Sensitive      bool        `json:"sensitive"`
+	InWebContent   bool        `json:"in_web_content,omitempty"`
+	Checked        *bool       `json:"checked,omitempty"`
+	TargetRevision uint64      `json:"target_revision,omitempty"`
+	WindowID       string      `json:"window_id,omitempty"`
 }
 
 // Center returns the midpoint of the element bounds.

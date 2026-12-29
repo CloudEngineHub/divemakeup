@@ -460,9 +460,9 @@ func validPrincipalRole(role domain.PrincipalRole) bool {
 	}
 }
 
-// SignResponse authenticates a server response bound to (principalID, requestID, reqNonceHex, msgType, ok, errMsg, payload)
-// so local peers cannot replay, swap, or spoof readiness, ticket paths, or shutdown acks (Codex P1-04).
-func (a *Authenticator) SignResponse(principalID, requestID, reqNonceHex, msgType string, ok bool, errMsg string, payload []byte) (string, error) {
+// SignResponse authenticates a server response bound to (principalID, requestID, reqNonceHex, msgType, ok, errMsg, errorCode, retryAfterMs, payload)
+// so local peers cannot replay, swap, or spoof readiness, ticket paths, error codes, retry hints, or shutdown acks (Codex P1-04).
+func (a *Authenticator) SignResponse(principalID, requestID, reqNonceHex, msgType string, ok bool, errMsg, errorCode string, retryAfterMs int64, payload []byte) (string, error) {
 	a.mu.Lock()
 	rec, exists := a.principals[principalID]
 	if !exists {
@@ -472,12 +472,12 @@ func (a *Authenticator) SignResponse(principalID, requestID, reqNonceHex, msgTyp
 	secretCopy := bytes.Clone(rec.secret)
 	a.mu.Unlock()
 	defer clear(secretCopy)
-	return hex.EncodeToString(computeResponseMAC(secretCopy, principalID, requestID, reqNonceHex, msgType, ok, errMsg, payload)), nil
+	return hex.EncodeToString(computeResponseMAC(secretCopy, principalID, requestID, reqNonceHex, msgType, ok, errMsg, errorCode, retryAfterMs, payload)), nil
 }
 
 // VerifyResponseMAC verifies a server-signed response frame against the client's session secret
-// and exact originating request context (requestID, reqNonceHex, msgType).
-func VerifyResponseMAC(secret []byte, principalID, requestID, reqNonceHex, msgType string, ok bool, errMsg string, payload []byte, sigHex string) error {
+// and exact originating request context (requestID, reqNonceHex, msgType) plus errorCode and retryAfterMs.
+func VerifyResponseMAC(secret []byte, principalID, requestID, reqNonceHex, msgType string, ok bool, errMsg, errorCode string, retryAfterMs int64, payload []byte, sigHex string) error {
 	if len(secret) < 32 || principalID == "" || requestID == "" || len(sigHex) != 64 {
 		return ErrInvalidSignature
 	}
@@ -485,16 +485,16 @@ func VerifyResponseMAC(secret []byte, principalID, requestID, reqNonceHex, msgTy
 	if err != nil || len(sigBytes) != sha256.Size {
 		return ErrInvalidSignature
 	}
-	expected := computeResponseMAC(secret, principalID, requestID, reqNonceHex, msgType, ok, errMsg, payload)
+	expected := computeResponseMAC(secret, principalID, requestID, reqNonceHex, msgType, ok, errMsg, errorCode, retryAfterMs, payload)
 	if !hmac.Equal(sigBytes, expected) {
 		return ErrInvalidSignature
 	}
 	return nil
 }
 
-func computeResponseMAC(secret []byte, principalID, requestID, reqNonceHex, msgType string, ok bool, errMsg string, payload []byte) []byte {
+func computeResponseMAC(secret []byte, principalID, requestID, reqNonceHex, msgType string, ok bool, errMsg, errorCode string, retryAfterMs int64, payload []byte) []byte {
 	mac := hmac.New(sha256.New, secret)
-	writeField(mac, []byte("divemakeup-ipc-resp-v2"))
+	writeField(mac, []byte("divemakeup-ipc-resp-v3"))
 	writeField(mac, []byte(principalID))
 	writeField(mac, []byte(requestID))
 	writeField(mac, []byte(reqNonceHex))
@@ -505,6 +505,10 @@ func computeResponseMAC(secret []byte, principalID, requestID, reqNonceHex, msgT
 		writeField(mac, []byte{0})
 	}
 	writeField(mac, []byte(errMsg))
+	writeField(mac, []byte(errorCode))
+	var retryBuf [8]byte
+	binary.BigEndian.PutUint64(retryBuf[:], uint64(retryAfterMs))
+	writeField(mac, retryBuf[:])
 	writeField(mac, payload)
 	return mac.Sum(nil)
 }

@@ -31,6 +31,7 @@ const (
 	postVerifyScrollReversedDetail     = "post-action scroll moved opposite to requested direction"
 	postVerifyScrollNoShiftDetail      = "post-action scroll produced no directional content displacement (boundary or static region)"
 	postVerifyScrollInconclusiveDetail = "scroll direction inconclusive on low-contrast surface"
+	postVerifyTextUnchangedDetail      = "text input produced no confirmed focus, value, or local pixel change"
 	postVerifyClickResampleDur         = 220 * time.Millisecond
 	postVerifyClickSettleResampleDur   = 260 * time.Millisecond
 	postVerifyScrollResampleDur        = 220 * time.Millisecond
@@ -63,6 +64,15 @@ func runClassicPostVerifierEx(
 	expectShot := len(before.EncodedJPEG) > 0
 	ok, detail := verifyClassicPostActionWithPolicy(before, after, act, expectShot)
 	if ok {
+		if act.Kind == domain.ActionText && detail == postVerifyTextUnchangedDetail {
+			if epochCheck != nil && !epochCheck() {
+				return classic.PostVerifyResult{OK: false, Detail: "execution epoch revoked during post-action verification"}
+			}
+			if obsHealthy != nil && !obsHealthy() {
+				return classic.PostVerifyResult{OK: false, Detail: "capture self-exclusion degraded during post-action verification"}
+			}
+			return classic.PostVerifyResult{OK: true, SoftUnchanged: true, Detail: postVerifyTextUnchangedDetail}
+		}
 		if act.Kind == domain.ActionOpenApp || act.Kind == domain.ActionOpenURL {
 			latest := after
 			updated := false
@@ -273,6 +283,10 @@ func verifyClassicPostActionWithPolicy(before, after domain.ObservationSnapshot,
 		return false, "post-action scroll produced no directional content displacement (boundary or static region)"
 	}
 
+	if act.Kind == domain.ActionText && reason == postVerifyTextUnchangedDetail {
+		return true, postVerifyTextUnchangedDetail
+	}
+
 	if isSubtleOrNonVisualAction(act.Kind) || (!expectScreenshots && (len(before.EncodedJPEG) == 0 || len(after.EncodedJPEG) == 0)) {
 		return true, "submitted action accepted; subsequent planner observation + unchanged-screen circuit breaker enforces progress"
 	}
@@ -352,8 +366,21 @@ func classifyObservablePostActionChange(before, after domain.ObservationSnapshot
 					}
 				}
 			}
+			if hasTextTargetPoint(act) {
+				if px, py, ok := mapDesktopPointForDisplay(act.TargetPoint, act.DisplayID, before, beforeImg.Bounds()); ok {
+					if hasLocalPatchChange(beforeImg, afterImg, px, py) {
+						return true, "post-action observation confirmed local target visual change"
+					}
+				}
+			}
 			if globalChanged {
 				return true, "post-action observation confirmed visual frame change"
+			}
+			if digestChanged {
+				return true, "post-action observation confirmed target region digest change"
+			}
+			if act.Kind == domain.ActionText && (hasTextTargetPoint(act) || hasUnchangedTargetRegionDigest(before, after)) {
+				return false, postVerifyTextUnchangedDetail
 			}
 		}
 	}
@@ -361,6 +388,16 @@ func classifyObservablePostActionChange(before, after domain.ObservationSnapshot
 		return true, "post-action observation confirmed target region digest change"
 	}
 	return false, ""
+}
+
+func hasTextTargetPoint(act domain.Action) bool {
+	return act.Kind == domain.ActionText && act.TargetPoint.Valid() && (act.TargetPoint.X != 0 || act.TargetPoint.Y != 0)
+}
+
+func hasUnchangedTargetRegionDigest(before, after domain.ObservationSnapshot) bool {
+	return before.TargetRegionDigest != "" &&
+		after.TargetRegionDigest != "" &&
+		before.TargetRegionDigest == after.TargetRegionDigest
 }
 
 func isPointerPostVerifyAction(kind domain.ActionKind) bool {

@@ -373,7 +373,34 @@ func decodeStrictPayload(raw []byte, dst any) error {
 	return nil
 }
 
+func (d *Daemon) wrapIPCError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var re *ipc.RemoteError
+	if errors.As(err, &re) {
+		return err
+	}
+	code, retryAfterMs := d.broker.classifyError(err)
+	if code == "" {
+		return err
+	}
+	return &ipc.RemoteError{
+		Message:      err.Error(),
+		Code:         code,
+		RetryAfterMs: retryAfterMs,
+	}
+}
+
 func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgType string, payload []byte) (any, error) {
+	resp, err := d.handleIPCInner(ctx, vp, msgType, payload)
+	if err != nil {
+		return nil, d.wrapIPCError(err)
+	}
+	return resp, nil
+}
+
+func (d *Daemon) handleIPCInner(ctx context.Context, vp ipc.VerifiedPrincipal, msgType string, payload []byte) (any, error) {
 	if vp.Role == domain.RoleLauncher {
 		d.launcherConnected.Store(true)
 	}
@@ -848,7 +875,19 @@ func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgTyp
 				return nil, fmt.Errorf("broker: decode broker observe request: %w", err)
 			}
 		}
-		return d.broker.Observe(ctx, vp, req)
+		resp, err := d.broker.Observe(ctx, vp, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.Redacted && resp.ErrorCode == "" {
+			switch resp.RedactionReason {
+			case "window_lock_focus_drifted", "window_lock_bounds_unverified", "window_lock_out_of_view":
+				resp.ErrorCode = domain.ErrCodeTargetOutsideBounds
+			default:
+				resp.ErrorCode = domain.ErrCodeSensitiveSurfaceRedacted
+			}
+		}
+		return resp, nil
 
 	case ipc.MsgBrokerShutdown:
 		if vp.Role != domain.RoleLauncher {

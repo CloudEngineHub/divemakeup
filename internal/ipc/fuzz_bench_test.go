@@ -58,7 +58,7 @@ func FuzzProtocolAndAuth(f *testing.F) {
 			SignatureHex:    fakeSig,
 		}
 		_ = VerifyEnvelopeWithSecret(fixedSecret, forged, now, 30*time.Second)
-		_ = VerifyResponseMAC(fixedSecret, principalID, "req-1", forged.NonceHex, msgType, true, "", payload, fakeSig)
+		_ = VerifyResponseMAC(fixedSecret, principalID, "req-1", forged.NonceHex, msgType, true, "", "", 0, payload, fakeSig)
 
 		// 6. Real length-prefixed JSON roundtrip sanity if small.
 		if len(frameBytes) >= 4 {

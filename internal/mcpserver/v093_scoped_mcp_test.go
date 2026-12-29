@@ -362,8 +362,13 @@ func TestV093MCPScopedWindowLockHiDPIEndToEnd(t *testing.T) {
 			"y":              150,
 		},
 	})
-	if err == nil && !oobRes.IsError {
-		t.Fatalf("expected out-of-bounds click to be blocked, got %+v", oobRes)
+	if err != nil || oobRes == nil || oobRes.IsError {
+		t.Fatalf("expected Option 3A TARGET_OUTSIDE_BOUNDS for out-of-bounds click, got res=%+v err=%v", oobRes, err)
+	}
+	var oobOut mcpserver.ProposeActionOutput
+	rawOOB, _ := json.Marshal(oobRes.StructuredContent)
+	if uErr := json.Unmarshal(rawOOB, &oobOut); uErr != nil || oobOut.Outcome != "rejected" || oobOut.ErrorCode != domain.ErrCodeTargetOutsideBounds || !oobOut.Retryable {
+		t.Fatalf("unexpected out-of-bounds output: %+v raw=%s err=%v", oobOut, string(rawOOB), uErr)
 	}
 
 	// 5. Alt+Tab scope-escape hotkey is blocked before execution.
@@ -379,8 +384,13 @@ func TestV093MCPScopedWindowLockHiDPIEndToEnd(t *testing.T) {
 			"keys":           []string{"alt", "tab"},
 		},
 	})
-	if err == nil && !altTabRes.IsError {
-		t.Fatalf("expected Alt+Tab hotkey to be blocked, got %+v", altTabRes)
+	if err != nil || altTabRes == nil || altTabRes.IsError {
+		t.Fatalf("expected Option 3A TARGET_OUTSIDE_BOUNDS for Alt+Tab hotkey, got res=%+v err=%v", altTabRes, err)
+	}
+	var altTabOut mcpserver.ProposeActionOutput
+	rawAltTab, _ := json.Marshal(altTabRes.StructuredContent)
+	if uErr := json.Unmarshal(rawAltTab, &altTabOut); uErr != nil || altTabOut.Outcome != "rejected" || altTabOut.ErrorCode != domain.ErrCodeTargetOutsideBounds || !altTabOut.Retryable {
+		t.Fatalf("unexpected Alt+Tab output: %+v raw=%s err=%v", altTabOut, string(rawAltTab), uErr)
 	}
 
 	// 6. L3 destructive action is escalated for approval before execution.
@@ -473,7 +483,12 @@ func TestV093MCPScopedWindowLockHiDPIEndToEnd(t *testing.T) {
 			"y":              550,
 		},
 	})
-	if err == nil && !driftPropRes.IsError {
-		t.Fatalf("expected action using redacted observation token to fail closed, got %+v", driftPropRes)
+	if err != nil || driftPropRes == nil || driftPropRes.IsError {
+		t.Fatalf("expected Option 3A SENSITIVE_SURFACE_REDACTED for redacted observation token, got res=%+v err=%v", driftPropRes, err)
+	}
+	var driftOut mcpserver.ProposeActionOutput
+	rawDrift, _ := json.Marshal(driftPropRes.StructuredContent)
+	if uErr := json.Unmarshal(rawDrift, &driftOut); uErr != nil || driftOut.Outcome != "rejected" || driftOut.ErrorCode != domain.ErrCodeSensitiveSurfaceRedacted {
+		t.Fatalf("unexpected drift observation output: %+v raw=%s err=%v", driftOut, string(rawDrift), uErr)
 	}
 }

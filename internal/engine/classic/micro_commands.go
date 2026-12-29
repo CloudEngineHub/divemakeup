@@ -17,7 +17,19 @@ import (
 const (
 	fastClickPrefix = "[DIVE_FAST_CLICK "
 	fastMovePrefix  = "[DIVE_FAST_MOVE "
+
+	maxMicroCommandBytes      = 4096
+	maxMicroCommandRunes      = 512
+	maxHybridFallbackKeyBytes = 256
+	maxHybridFallbackKeyRunes = 128
 )
+
+func exceedsMicroCommandBounds(s string) bool {
+	if len(s) > maxMicroCommandBytes {
+		return true
+	}
+	return utf8.RuneCountInString(s) > maxMicroCommandRunes
+}
 
 var (
 	bareDomainRe = regexp.MustCompile(`^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:/[\x21-\x7e]*)?$`)
@@ -175,6 +187,9 @@ var disallowedAppWords = map[string]struct{}{
 // LookupHybridWebFallbackURL returns the canonical HTTPS web app URL for a hybrid desktop/web
 // brand (such as Notion, Figma, ChatGPT, Claude, Linear, Slack) when the local desktop app is not installed.
 func LookupHybridWebFallbackURL(appName string) (string, bool) {
+	if len(appName) > maxHybridFallbackKeyBytes || utf8.RuneCountInString(appName) > maxHybridFallbackKeyRunes {
+		return "", false
+	}
 	key := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(appName))), " ")
 	if key == "" {
 		return "", false
@@ -199,6 +214,9 @@ func LookupHybridWebFallbackURL(appName string) (string, bool) {
 // single-step open app, and safe browser navigation hotkeys) so classic Engine can execute them in
 // 1 step with zero LLM calls while preserving SafetyBroker risk checks (e.g. Terminal -> RiskL3HighRisk).
 func MatchDesktopMicroCommand(goal string, goos string) (domain.Action, string, bool) {
+	if exceedsMicroCommandBounds(goal) {
+		return domain.Action{}, "", false
+	}
 	trimmed := strings.TrimSpace(goal)
 	if trimmed == "" {
 		return domain.Action{}, "", false
@@ -341,6 +359,9 @@ func hasMicroNegationOrTrailingClause(s string) bool {
 }
 
 func matchBrowserTargetedOpenURL(goal, goos string) (domain.Action, string, bool) {
+	if exceedsMicroCommandBounds(goal) {
+		return domain.Action{}, "", false
+	}
 	cleaned := strings.TrimRight(strings.TrimSpace(goal), " 。！，；？!")
 	if cleaned == "" {
 		return domain.Action{}, "", false
@@ -512,6 +533,9 @@ func buildOpenSettingsAction(canonTopic string) (domain.Action, string, bool) {
 }
 
 func parseOpenSettingsToken(s string) (domain.Action, string, bool) {
+	if exceedsMicroCommandBounds(s) {
+		return domain.Action{}, "", false
+	}
 	trimmed := strings.TrimSpace(s)
 	if !hasASCIIPrefixFold(trimmed, "@open_settings") {
 		return domain.Action{}, "", false
@@ -555,6 +579,9 @@ func matchSingleSystemSettings(raw string) (domain.Action, string, bool, bool) {
 }
 
 func parseFastClickToken(s string) (domain.Action, string, bool) {
+	if exceedsMicroCommandBounds(s) {
+		return domain.Action{}, "", false
+	}
 	isFastMove := false
 	prefix := fastClickPrefix
 	if strings.HasPrefix(s, fastMovePrefix) {
@@ -1068,6 +1095,9 @@ var deferredClickRightPhrases = map[string]struct{}{
 // IsUndoMicroCommand matches standalone undo requests across 8 languages while rejecting
 // questions ("undo?", "how to undo?") and compound/multi-step prompts.
 func IsUndoMicroCommand(text string) bool {
+	if exceedsMicroCommandBounds(text) {
+		return false
+	}
 	return control.IsUndoUtterance(text)
 }
 
@@ -1075,12 +1105,18 @@ func IsUndoMicroCommand(text string) bool {
 // confirmation question without action targets so paused/clarification flows never treat a
 // user's question as confirmation to execute.
 func IsInterrogativeUtterance(text string) bool {
+	if exceedsMicroCommandBounds(text) {
+		return false
+	}
 	return control.IsInterrogativeConfirmation(text)
 }
 
 // MatchHoverTargetCommand matches pure pointer-hover / point-at commands (zero click) and
 // extracts any spoken spatial qualifier via canonical control.MatchHoverUtterance.
 func MatchHoverTargetCommand(goal string) (targetName string, hint grounding.SpatialHint, ok bool) {
+	if exceedsMicroCommandBounds(goal) {
+		return "", grounding.SpatialNone, false
+	}
 	name, sp, matched := control.MatchHoverUtterance(goal)
 	if !matched {
 		return "", grounding.SpatialNone, false
@@ -1091,6 +1127,9 @@ func MatchHoverTargetCommand(goal string) (targetName string, hint grounding.Spa
 // MatchDeferredClickItCommand matches standalone deferred click commands targeting the
 // currently hovered element ("single", "double", or "right").
 func MatchDeferredClickItCommand(goal string) (mode string, ok bool) {
+	if exceedsMicroCommandBounds(goal) {
+		return "", false
+	}
 	return control.MatchDeferredClickItUtterance(goal)
 }
 
@@ -1102,6 +1141,9 @@ func desiredToggleStateFromPrompt(prompt string) (wantChecked bool, ok bool) {
 }
 
 func desiredToggleIntentFromPrompt(prompt string) (wantChecked bool, targetName string, ok bool) {
+	if exceedsMicroCommandBounds(prompt) {
+		return false, "", false
+	}
 	trimmed := strings.TrimSpace(prompt)
 	if trimmed == "" || hasBoundaryQuote(trimmed) || strings.ContainsAny(trimmed, "?？,;；，\n\r") {
 		return false, "", false
@@ -1349,6 +1391,9 @@ func hasNamedClickCompound(s string) bool {
 // rejecting compound prompts, URLs/domains, >40-rune labels, numeric badge targets, number-badge
 // toggles, hover commands, deferred click-it commands, and existing MatchDesktopMicroCommand commands.
 func MatchNamedControlClickCommand(goal string) (targetLabel string, clickKind domain.ActionKind, ok bool) {
+	if exceedsMicroCommandBounds(goal) {
+		return "", "", false
+	}
 	trimmed := strings.TrimSpace(goal)
 	if trimmed == "" || strings.ContainsAny(trimmed, "?？\r\n") {
 		return "", "", false

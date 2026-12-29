@@ -257,10 +257,10 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 			t.Fatalf("unexpected lease response: %+v", lease)
 		}
 
-		// 2. Propose action with a forged observation token MUST fail closed.
-		// Under v0.11.0 (ADR-0007), omitting observation_id auto-observes; on a sensitive window
+		// 2. Propose action with a forged observation token MUST fail closed (Option 3A: isError=false + OBSERVATION_STALE).
+		// Under v0.11.1 (ADR-0007), omitting observation_id auto-observes; on a sensitive window
 		// auto-observe MUST also fail closed because the observation is redacted.
-		isErr, errText := mcp1.callToolExpectError(t, "divemakeup_propose_action", map[string]any{
+		rej, errCode, errText := mcp1.callToolExpectRejection(t, "divemakeup_propose_action", map[string]any{
 			"action_id":      "v0710-no-obs-forged",
 			"session_id":     lease.SessionID,
 			"epoch":          lease.Epoch,
@@ -269,8 +269,11 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 			"x":              50,
 			"y":              50,
 		})
-		if !isErr {
+		if !rej {
 			t.Fatal("expected propose_action with forged observation_id to fail closed")
+		}
+		if errCode != domain.ErrCodeObservationStale {
+			t.Fatalf("expected error_code=%s for forged observation_id, got %q (msg=%q)", domain.ErrCodeObservationStale, errCode, errText)
 		}
 		if !strings.Contains(strings.ToLower(errText), "observation") && !strings.Contains(strings.ToLower(errText), "observe") {
 			t.Fatalf("expected observation error for forged observation_id, got %q", errText)
@@ -278,7 +281,7 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 
 		// 3a. Sensitive-window auto-observe and explicit observation MUST redact and fail closed even under full_auto.
 		sensitiveMode.Store(true)
-		autoRedactedErr, autoRedactedMsg := mcp1.callToolExpectError(t, "divemakeup_propose_action", map[string]any{
+		autoRej, autoCode, autoRedactedMsg := mcp1.callToolExpectRejection(t, "divemakeup_propose_action", map[string]any{
 			"action_id":  "v0710-auto-obs-redacted",
 			"session_id": lease.SessionID,
 			"epoch":      lease.Epoch,
@@ -286,8 +289,11 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 			"x":          50,
 			"y":          50,
 		})
-		if !autoRedactedErr {
+		if !autoRej {
 			t.Fatal("SECURITY FAILURE: omitted observation_id on sensitive window MUST fail closed")
+		}
+		if autoCode != domain.ErrCodeSensitiveSurfaceRedacted {
+			t.Fatalf("expected error_code=%s for sensitive auto-observe, got %q (msg=%q)", domain.ErrCodeSensitiveSurfaceRedacted, autoCode, autoRedactedMsg)
 		}
 		if !strings.Contains(strings.ToLower(autoRedactedMsg), "redacted") && !strings.Contains(strings.ToLower(autoRedactedMsg), "observe") {
 			t.Fatalf("expected redacted/observe error for sensitive auto-observe, got %q", autoRedactedMsg)
@@ -305,7 +311,7 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 		if strings.Contains(sensObs.ActiveWindowTitle, rawWinTitle) {
 			t.Fatalf("SECURITY FAILURE: raw window title leaked in sensitive observe: %q", sensObs.ActiveWindowTitle)
 		}
-		blindErr, blindMsg := mcp1.callToolExpectError(t, "divemakeup_propose_action", map[string]any{
+		blindRej, blindCode, blindMsg := mcp1.callToolExpectRejection(t, "divemakeup_propose_action", map[string]any{
 			"action_id":      "v0710-blind-redacted-obs",
 			"session_id":     lease.SessionID,
 			"epoch":          lease.Epoch,
@@ -314,8 +320,11 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 			"x":              55,
 			"y":              55,
 		})
-		if !blindErr {
+		if !blindRej {
 			t.Fatal("SECURITY FAILURE: blind MCP action using redacted observation token MUST fail closed")
+		}
+		if blindCode != domain.ErrCodeSensitiveSurfaceRedacted {
+			t.Fatalf("expected error_code=%s for blind redacted observation, got %q (msg=%q)", domain.ErrCodeSensitiveSurfaceRedacted, blindCode, blindMsg)
 		}
 		if !strings.Contains(strings.ToLower(blindMsg), "redacted") && !strings.Contains(strings.ToLower(blindMsg), "blocked") {
 			t.Fatalf("expected redacted/blocked error message, got %q", blindMsg)
@@ -369,7 +378,7 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 		var lease2 ipc.LeaseResponse
 		unmarshalV0710Struct(t, leaseRaw2, &lease2)
 
-		replayedErr, replayMsg := mcp2.callToolExpectError(t, "divemakeup_propose_action", map[string]any{
+		replayedRej, replayCode, replayMsg := mcp2.callToolExpectRejection(t, "divemakeup_propose_action", map[string]any{
 			"action_id":      "v0710-replay-cross-proc",
 			"session_id":     lease2.SessionID,
 			"epoch":          lease2.Epoch,
@@ -378,8 +387,11 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 			"x":              70,
 			"y":              70,
 		})
-		if !replayedErr {
+		if !replayedRej {
 			t.Fatal("SECURITY FAILURE: replaying already-consumed obs token across second dive-mcp subprocess MUST fail closed")
+		}
+		if replayCode != domain.ErrCodeObservationStale {
+			t.Fatalf("expected error_code=%s for replayed obs token, got %q (msg=%q)", domain.ErrCodeObservationStale, replayCode, replayMsg)
 		}
 		if !strings.Contains(strings.ToLower(replayMsg), "consumed") && !strings.Contains(strings.ToLower(replayMsg), "observation") {
 			t.Fatalf("unexpected replay rejection message: %q", replayMsg)
@@ -452,9 +464,12 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 			tc.args["epoch"] = lease2.Epoch
 			tc.args["observation_id"] = freshObs.ObservationID
 
-			blocked, msg := mcp2.callToolExpectError(t, "divemakeup_propose_action", tc.args)
+			blocked, blockCode, msg := mcp2.callToolExpectRejection(t, "divemakeup_propose_action", tc.args)
 			if !blocked {
 				t.Fatalf("SECURITY FAILURE: %s MUST be rejected fail-closed while window lock is enabled", tc.name)
+			}
+			if blockCode == "" {
+				t.Fatalf("expected non-empty error_code for window-lock rejection of %s (msg=%q)", tc.name, msg)
 			}
 			if !strings.Contains(strings.ToLower(msg), "window_lock") && !strings.Contains(strings.ToLower(msg), "window lock") && !strings.Contains(strings.ToLower(msg), "outside") {
 				t.Fatalf("expected window-lock rejection reason for %s, got %q", tc.name, msg)
@@ -672,10 +687,27 @@ func (c *v0710MCPClient) callToolOK(t *testing.T, name string, args map[string]a
 	return sc
 }
 
-func (c *v0710MCPClient) callToolExpectError(t *testing.T, name string, args map[string]any) (bool, string) {
+func (c *v0710MCPClient) callToolExpectRejection(t *testing.T, name string, args map[string]any) (bool, string, string) {
 	t.Helper()
-	_, isErr, errText := c.callToolRaw(t, name, args)
-	return isErr, errText
+	sc, isErr, errText := c.callToolRaw(t, name, args)
+	scMap, _ := sc.(map[string]any)
+	if scMap == nil && errText != "" {
+		_ = json.Unmarshal([]byte(errText), &scMap)
+	}
+	if isErr {
+		code, _ := scMap["error_code"].(string)
+		return true, code, errText
+	}
+	outcome, _ := scMap["outcome"].(string)
+	code, _ := scMap["error_code"].(string)
+	reason, _ := scMap["reason"].(string)
+	if outcome == "rejected" || code != "" {
+		if reason == "" {
+			reason = errText
+		}
+		return true, code, reason
+	}
+	return false, "", errText
 }
 
 func unmarshalV0710Struct(t *testing.T, src any, dst any) {
