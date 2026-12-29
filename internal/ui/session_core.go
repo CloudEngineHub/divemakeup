@@ -2627,6 +2627,7 @@ func (c *SessionCore) CommitSettingsTransaction(req SettingsCommitRequest) Setti
 
 	c.applyRuntimePreferences(clean)
 	c.syncMicSystemAudioPreference(clean)
+	syncAudioSinkPlaybackRate(c.audio, clean.Provider.Active, clean.Speech.TTSSpeed)
 	if shareSelectionInvalidatesPortalToken(oldShare, clean.Share) {
 		c.clearPortalRestoreTokenIfLinux()
 	}
@@ -2811,6 +2812,7 @@ func (c *SessionCore) commitConfigWhileTransitioning(clean config.Config) (reaut
 
 	c.applyRuntimePreferences(clean)
 	c.syncMicSystemAudioPreference(clean)
+	syncAudioSinkPlaybackRate(c.audio, clean.Provider.Active, clean.Speech.TTSSpeed)
 	if shareSelectionInvalidatesPortalToken(oldShare, clean.Share) {
 		c.clearPortalRestoreTokenIfLinux()
 	}
@@ -2981,6 +2983,7 @@ func (c *SessionCore) StartSandboxSession(ctx context.Context, sandboxID string)
 	if err != nil {
 		return err
 	}
+	syncAudioSinkPlaybackRate(c.audio, pol.Provider(), pol.Speech().TTSSpeed)
 	eng, err := tutor.NewTutorEngine(tutor.Options{
 		Policy:          pol,
 		Provider:        prov,
@@ -3268,6 +3271,7 @@ func (c *SessionCore) StartLiveSession(ctx context.Context) error {
 		return err
 	}
 
+	syncAudioSinkPlaybackRate(c.audio, pol.Provider(), pol.Speech().TTSSpeed)
 	eng, err := tutor.NewTutorEngine(tutor.Options{
 		Policy:          pol,
 		Provider:        prov,

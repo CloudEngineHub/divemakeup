@@ -733,6 +733,72 @@ func BuildPlatformConfigPatchDetailed(base Config, platform PlatformID, region s
 	return cfg, codes, nil
 }
 
+// RealtimeVoicePresetsForProvider returns the single authoritative built-in voice preset list
+// and default voice name for p.
+func RealtimeVoicePresetsForProvider(p ProviderID) (presets []string, defaultVoice string) {
+	switch p {
+	case ProviderGemini:
+		return []string{"Puck", "Aoede", "Kore", "Zephyr", "Leda", "Charon", "Fenrir", "Orus"}, "Puck"
+	case ProviderOpenAI:
+		return []string{"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"}, DefaultTTSVoice
+	case ProviderQwen:
+		return []string{"Tina", "Cherry", "Serena", "Ethan", "Chelsie"}, "Tina"
+	case ProviderDoubao:
+		return nil, DefaultDoubaoVoice
+	default:
+		return nil, DefaultTTSVoice
+	}
+}
+
+// voicePresetProvider identifies which Realtime provider owns a built-in voice preset name
+// (case-insensitive, trimmed). Returns "" for unrecognized/custom voice IDs.
+func voicePresetProvider(voice string) ProviderID {
+	lower := strings.ToLower(strings.TrimSpace(voice))
+	if lower == "" {
+		return ""
+	}
+	if lower == strings.ToLower(DefaultDoubaoVoice) {
+		return ProviderDoubao
+	}
+	for _, prov := range []ProviderID{ProviderGemini, ProviderOpenAI, ProviderQwen} {
+		presets, _ := RealtimeVoicePresetsForProvider(prov)
+		for _, preset := range presets {
+			if strings.EqualFold(lower, preset) {
+				return prov
+			}
+		}
+	}
+	return ""
+}
+
+// SanitizeVoiceForProviderTransition sanitizes a configured Realtime voice ID when transitioning
+// between providers. Staying on the same provider returns the trimmed voice unchanged.
+//
+// When switching providers (prev != next):
+//   - To ProviderOpenAI: preserves a valid OpenAI built-in preset (case-insensitive); otherwise
+//     resets empty or foreign/custom voice values to DefaultTTSVoice ("alloy").
+//   - To any other provider (Gemini, Qwen, Doubao, Custom, etc.): returns "" when voice is empty,
+//     equals DefaultTTSVoice ("alloy"), or matches a built-in preset owned by another provider
+//     (including DefaultDoubaoVoice when leaving Doubao), while preserving unrecognized custom IDs
+//     so deliberately typed provider-specific voice IDs are not silently lost.
+func SanitizeVoiceForProviderTransition(prev, next ProviderID, voice string) string {
+	trimmed := strings.TrimSpace(voice)
+	if prev == next {
+		return trimmed
+	}
+	owner := voicePresetProvider(trimmed)
+	if next == ProviderOpenAI {
+		if owner == ProviderOpenAI {
+			return trimmed
+		}
+		return DefaultTTSVoice
+	}
+	if trimmed == "" || strings.EqualFold(trimmed, DefaultTTSVoice) || (owner != "" && owner != next) {
+		return ""
+	}
+	return trimmed
+}
+
 // keepLocalVoice carries voice that stays on this machine over to a platform that has no
 // voice of its own. Cloud voice is left reset, like every other platform switch, so speech
 // and reply text never keep going to a provider the user has just left.
@@ -798,9 +864,6 @@ func buildPlatformConfigPatch(base Config, platform PlatformID, region string, c
 		cfg.Provider.QwenRegion = qwenRegion
 		cfg.Provider.QwenModel = qwenModel
 		cfg.Provider.WorkspaceID = trimWS
-		if base.Provider.Active != ProviderQwen {
-			cfg.Speech.RealtimeVoice = ""
-		}
 		cfg.Decision.Strategy = DecisionStrategyLocalFirst
 		cfg.Decision.Backend = DecisionBackendStructured
 		cfg.Decision.StructuredURL = baseURL
@@ -828,9 +891,6 @@ func buildPlatformConfigPatch(base Config, platform PlatformID, region string, c
 		}
 		cfg.Provider.Active = ProviderGemini
 		cfg.Provider.GeminiModel = geminiModel
-		if base.Provider.Active != ProviderGemini {
-			cfg.Speech.RealtimeVoice = ""
-		}
 		cfg.Decision.Strategy = DecisionStrategyLocalFirst
 		cfg.Decision.Backend = spec.DecisionBackend
 		cfg.Decision.GeminiModel = spec.DecisionModel
@@ -875,9 +935,6 @@ func buildPlatformConfigPatch(base Config, platform PlatformID, region string, c
 		cfg.Speech.TTSBaseURL = spec.DefaultBaseURL
 		cfg.Speech.TTSModel = spec.TTSModel
 		cfg.Speech.TTSVoice = DefaultTTSVoice
-		if base.Provider.Active != ProviderOpenAI {
-			cfg.Speech.RealtimeVoice = DefaultTTSVoice
-		}
 		roleCodes = []ActivatedRoleCode{
 			RoleCodeRealtimeVoiceScreen,
 			RoleCodeDecision,
@@ -903,9 +960,6 @@ func buildPlatformConfigPatch(base Config, platform PlatformID, region string, c
 			cfg.Provider.DoubaoVoice = DefaultDoubaoVoice
 		} else {
 			cfg.Provider.DoubaoVoice = strings.TrimSpace(base.Provider.DoubaoVoice)
-		}
-		if base.Provider.Active != ProviderDoubao {
-			cfg.Speech.RealtimeVoice = ""
 		}
 		cfg.Decision.Strategy = DecisionStrategyLocalFirst
 		cfg.Decision.Backend = DecisionBackendLocal
@@ -1233,6 +1287,8 @@ func buildPlatformConfigPatch(base Config, platform PlatformID, region string, c
 			fmt.Sprintf("Primary Vision/Chat Endpoint (OpenAI-compat HTTP): %s", cleanURL),
 		}
 	}
+
+	cfg.Speech.RealtimeVoice = SanitizeVoiceForProviderTransition(base.Provider.Active, cfg.Provider.Active, base.Speech.RealtimeVoice)
 
 	if err := cfg.Validate(); err != nil {
 		return base, nil, nil, err

@@ -310,6 +310,7 @@ type SettingsState struct {
 	OnRetryEnableExec                 func()
 
 	baseCfg        config.Config
+	lastProvider   config.ProviderID
 	displaysEdited bool
 	saveGen        atomic.Uint64
 	syncGen        atomic.Uint64
@@ -545,6 +546,7 @@ func NewSettingsState(langSig *ui.Signal[Language], initialCfg config.Config, ke
 		SupportReportStatus:           ui.NewSignal(""),
 		SupportReportError:            ui.NewSignal(false),
 		baseCfg:                       cfg,
+		lastProvider:                  cfg.Provider.Active,
 	}
 }
 
@@ -832,6 +834,7 @@ func (st *SettingsState) syncFromConfigCore(cfg config.Config, keyConfigured boo
 	}
 	clean := cfg.Clone()
 	st.baseCfg = clean
+	st.lastProvider = clean.Provider.Active
 	st.displaysEdited = false
 	if st.LangPref != nil {
 		st.LangPref.Set(NormalizeLanguagePref(clean.UI.Language))
@@ -1133,6 +1136,7 @@ func (st *SettingsState) SelectPrimaryLocalEngine(mode config.LocalRuntimeMode) 
 		model = config.DefaultOllamaVisionModel
 	}
 	st.Provider.Set(string(config.ProviderCustom))
+	st.sanitizeVoiceForProviderTransition(config.ProviderCustom)
 	if st.PrimaryLocalMode != nil {
 		st.PrimaryLocalMode.Set(true)
 	}
@@ -1159,6 +1163,7 @@ func (st *SettingsState) SelectPrimaryCustomCloud() {
 	wasLocal := st.PrimaryLocalMode != nil && st.PrimaryLocalMode.Get()
 	_, curIsManagedLocal := st.currentLocalLLMConfig().MatchManagedLocalMode(signalStr(st.CustomBaseURL))
 	st.Provider.Set(string(config.ProviderCustom))
+	st.sanitizeVoiceForProviderTransition(config.ProviderCustom)
 	if st.PrimaryLocalMode != nil {
 		st.PrimaryLocalMode.Set(false)
 	}
@@ -1611,6 +1616,13 @@ func (st *SettingsState) BuildConfig() (config.Config, error) {
 	if st.V030 != nil {
 		st.V030.ApplyToConfig(&cfg)
 		st.V030.NormalizeFallbackCooldownSignal()
+	}
+	prevProv := st.lastProvider
+	if prevProv == "" {
+		prevProv = st.baseCfg.Provider.Active
+	}
+	if prevProv != cfg.Provider.Active {
+		cfg.Speech.RealtimeVoice = config.SanitizeVoiceForProviderTransition(prevProv, cfg.Provider.Active, cfg.Speech.RealtimeVoice)
 	}
 	if st.V041 != nil {
 		st.V041.ApplyToConfig(&cfg)
@@ -2090,11 +2102,12 @@ func RenderSettings(state *SettingsState) {
 	bindReduceMotion(ctx, state.ReduceMotion)
 
 	// Refresh KeyConfigured and invalidate in-flight probes whenever any model/preset/key field changes (Astra R06).
-	ui.Watch(state.Provider.Get, func(_, _ string) {
+	ui.Watch(state.Provider.Get, func(next, _ string) {
 		state.KeyDraft.Set("")
 		state.setFeedback("", false)
 		state.invalidateProviderProbe()
 		state.refreshAllKeyStatuses()
+		state.sanitizeVoiceForProviderTransition(config.ProviderID(strings.TrimSpace(next)))
 	})
 	ui.Watch(state.providerProbeSignature, func(_, _ string) {
 		state.invalidateProviderProbe()
@@ -3776,6 +3789,149 @@ func renderVoiceTab(state *SettingsState, c Copy) {
 			ui.Text(c.SettingsHandsFree).Style(styleBodyLabel)
 			ui.Spacer()
 			ui.Switch(state.HandsFree, "").Label(c.SettingsHandsFree)
+		})
+	})
+
+	// Reply Voice & Speaking Speed card (Realtime presets + custom voice ID + unified speed control).
+	if state.V030 != nil && state.V030.RealtimeVoice != nil && state.V030.TTSSpeed != nil {
+		renderTutorVoiceAndSpeedCard(state)
+	}
+}
+
+// sanitizeVoiceForProviderTransition clears or resets foreign provider-specific RealtimeVoice
+// presets when switching providers, keeping st.lastProvider synchronized across UI transitions
+// and SyncFromConfig calls.
+func (st *SettingsState) sanitizeVoiceForProviderTransition(nextProv config.ProviderID) {
+	if st == nil {
+		return
+	}
+	prevProv := st.lastProvider
+	if prevProv == "" {
+		prevProv = st.baseCfg.Provider.Active
+	}
+	if prevProv == nextProv {
+		st.lastProvider = nextProv
+		return
+	}
+	if st.V030 != nil && st.V030.RealtimeVoice != nil {
+		curVoice := strings.TrimSpace(st.V030.RealtimeVoice.Peek())
+		sanitized := config.SanitizeVoiceForProviderTransition(prevProv, nextProv, curVoice)
+		if sanitized != curVoice {
+			st.V030.RealtimeVoice.Set(sanitized)
+		}
+	}
+	st.lastProvider = nextProv
+}
+
+func realtimeVoicePresetsForProvider(p config.ProviderID) (presets []string, defaultVoice string) {
+	return config.RealtimeVoicePresetsForProvider(p)
+}
+
+func renderTutorVoiceAndSpeedCard(state *SettingsState) {
+	// Single-mounted proxy signal for non-OpenAI / non-Custom providers so legacy default "alloy"
+	// renders empty (showing the active provider's placeholder) without leaking watchers inside ui.Dynamic.
+	nonOpenAIProxy := ui.NewSignal("")
+	syncingProxy := false
+	ui.Watch(nonOpenAIProxy.Get, func(v, _ string) {
+		if syncingProxy || state.V030 == nil || state.V030.RealtimeVoice == nil {
+			return
+		}
+		curProv := config.ProviderID(strings.TrimSpace(signalStr(state.Provider)))
+		if curProv == config.ProviderOpenAI || curProv == config.ProviderCustom || curProv == config.ProviderDoubao {
+			return
+		}
+		if strings.TrimSpace(v) == "" && strings.EqualFold(strings.TrimSpace(state.V030.RealtimeVoice.Peek()), config.DefaultTTSVoice) {
+			return
+		}
+		if v != state.V030.RealtimeVoice.Peek() {
+			state.V030.RealtimeVoice.Set(v)
+		}
+	})
+	ui.Dynamic(func() {
+		curLang := state.Lang.Get()
+		curProv := config.ProviderID(strings.TrimSpace(signalStr(state.Provider)))
+		if curProv == config.ProviderCustom && !state.V030.TTSEnabled.Get() {
+			return
+		}
+		presets, defVoice := realtimeVoicePresetsForProvider(curProv)
+		isMOSSTTS := curProv == config.ProviderCustom &&
+			(config.IsMOSSEndpoint(strings.TrimSpace(signalStr(state.V030.TTSBaseURL))) ||
+				strings.HasPrefix(strings.ToLower(strings.TrimSpace(signalStr(state.V030.TTSModel))), "moss-tts"))
+
+		voiceSig := state.V030.RealtimeVoice
+		if curProv == config.ProviderDoubao && state.DoubaoVoice != nil {
+			voiceSig = state.DoubaoVoice
+		} else if curProv == config.ProviderCustom {
+			voiceSig = state.V030.TTSVoice
+		}
+
+		ui.Column().Style(styleCard).Children(func() {
+			ui.Text(v092Label(curLang, "voice_tutor_card_title")).Style(styleBodyLabel)
+
+			curVoice := strings.TrimSpace(voiceSig.Get())
+			inputVoiceSig := voiceSig
+			if curProv != config.ProviderOpenAI && curProv != config.ProviderCustom && curProv != config.ProviderDoubao {
+				display := curVoice
+				if strings.EqualFold(display, config.DefaultTTSVoice) {
+					display = ""
+				}
+				if nonOpenAIProxy.Peek() != display {
+					syncingProxy = true
+					nonOpenAIProxy.Set(display)
+					syncingProxy = false
+				}
+				inputVoiceSig = nonOpenAIProxy
+			}
+			effectiveVoice := curVoice
+			if effectiveVoice == "" || (curProv != config.ProviderOpenAI && curProv != config.ProviderCustom && strings.EqualFold(effectiveVoice, config.DefaultTTSVoice)) {
+				effectiveVoice = defVoice
+			}
+
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+					ui.Text(v092Label(curLang, "voice_preset_label")).Style(styleBodyLabel)
+					ui.Spacer()
+					ui.TextInput(inputVoiceSig).Placeholder(defVoice).Style(ccInputStyle, s.Width(200)).Label(v092Label(curLang, "voice_preset_label"))
+				})
+				if len(presets) > 0 {
+					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+						for _, preset := range presets {
+							v := preset
+							renderPresetChipStyled(v, strings.EqualFold(effectiveVoice, v), false, func() {
+								voiceSig.Set(v)
+							})
+						}
+					})
+				}
+				ui.Text(v092Label(curLang, "voice_preset_hint")).Style(styleMutedCaption)
+			})
+
+			if !isMOSSTTS {
+				renderGlacierDivider()
+
+				curSpeed := state.V030.TTSSpeed.Get()
+				if curSpeed <= 0 {
+					curSpeed = 1
+				}
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+						ui.Text(v092Label(curLang, "voice_speed_label")).Style(styleBodyLabel)
+						ui.Spacer()
+						renderSegmentedControl([]struct{ Value, Label string }{
+							{"0.85", "0.85x"},
+							{"1", "1.0x"},
+							{"1.25", "1.25x"},
+							{"1.5", "1.5x"},
+							{"1.75", "1.75x"},
+						}, strconv.FormatFloat(curSpeed, 'f', -1, 64), func(val string) {
+							if v, err := strconv.ParseFloat(val, 64); err == nil {
+								state.V030.TTSSpeed.Set(v)
+							}
+						})
+					})
+					ui.Text(v092Label(curLang, "voice_speed_hint")).Style(styleMutedCaption)
+				})
+			}
 		})
 	})
 }

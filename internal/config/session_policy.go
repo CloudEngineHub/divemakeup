@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -327,7 +328,18 @@ func (p SessionPolicy) RequiresReauthorization(next SessionPolicy) (bool, []stri
 	if p.decisionStrategy != next.decisionStrategy || p.decisionBackend != next.decisionBackend || p.decisionModel != next.decisionModel || p.decisionEndpoint != next.decisionEndpoint {
 		diffs = append(diffs, "decision_model")
 	}
-	if p.speech != next.speech || (p.provider == ProviderDoubao && p.doubaoVoice != next.doubaoVoice) {
+	speechChanged := p.speech != next.speech
+	if p.provider == next.provider {
+		ignoreSpeed := p.provider != ProviderCustom ||
+			IsMOSSEndpoint(next.speech.TTSBaseURL) ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(next.speech.TTSModel)), "moss-tts")
+		if ignoreSpeed {
+			speechChanged = !speechEqualForPolicy(p.provider, p.speech, next.speech, true)
+		} else {
+			speechChanged = !speechEqualForPolicy(p.provider, p.speech, next.speech, false)
+		}
+	}
+	if speechChanged || (p.provider == ProviderDoubao && p.doubaoVoice != next.doubaoVoice) {
 		diffs = append(diffs, "speech_model")
 	}
 	if p.grounding != next.grounding {
@@ -443,6 +455,34 @@ func equalStringSlicesNilAware(a, b []string) bool {
 	return slices.Equal(a, b)
 }
 
+func normalizePolicyTTSSpeed(speed float64) float64 {
+	if speed <= 0 {
+		return 1.0
+	}
+	return speed
+}
+
+func normalizePolicyRealtimeVoice(provider ProviderID, voice string) string {
+	trimmed := strings.TrimSpace(voice)
+	if provider != ProviderOpenAI && provider != ProviderCustom && strings.EqualFold(trimmed, DefaultTTSVoice) {
+		return ""
+	}
+	return trimmed
+}
+
+func speechEqualForPolicy(provider ProviderID, a, b SpeechConfig, ignoreSpeed bool) bool {
+	if ignoreSpeed {
+		a.TTSSpeed = 1.0
+		b.TTSSpeed = 1.0
+	} else {
+		a.TTSSpeed = normalizePolicyTTSSpeed(a.TTSSpeed)
+		b.TTSSpeed = normalizePolicyTTSSpeed(b.TTSSpeed)
+	}
+	a.RealtimeVoice = normalizePolicyRealtimeVoice(provider, a.RealtimeVoice)
+	b.RealtimeVoice = normalizePolicyRealtimeVoice(provider, b.RealtimeVoice)
+	return a == b
+}
+
 func computePolicyHash(p SessionPolicy) string {
 	h := sha256.New()
 	writeStr := func(k, v string) {
@@ -464,8 +504,15 @@ func computePolicyHash(p SessionPolicy) string {
 	if p.provider == ProviderDoubao && p.doubaoVoice != "" {
 		writeStr("doubao_voice", p.doubaoVoice)
 	}
-	if rv := strings.TrimSpace(p.speech.RealtimeVoice); rv != "" {
+	if rv := normalizePolicyRealtimeVoice(p.provider, p.speech.RealtimeVoice); rv != "" {
 		writeStr("realtime_voice", rv)
+	}
+	if p.provider == ProviderCustom &&
+		!IsMOSSEndpoint(p.speech.TTSBaseURL) &&
+		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.speech.TTSModel)), "moss-tts") {
+		if sp := normalizePolicyTTSSpeed(p.speech.TTSSpeed); sp != 1.0 {
+			writeStr("tts_speed", strconv.FormatFloat(sp, 'f', -1, 64))
+		}
 	}
 	writeStr("endpoint", p.endpoint)
 	if p.provider == ProviderCustom {

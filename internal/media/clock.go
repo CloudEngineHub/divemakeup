@@ -1,6 +1,7 @@
 package media
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -44,11 +45,33 @@ type PlaybackClock struct {
 	speaking             bool
 	turnStartedAt        time.Time
 	queuedDur            time.Duration
+	effectiveRate        float64
 	speechAudibleUntil   time.Time
 	speechTailUntil      time.Time
 	chimeAudibleUntil    time.Time
 	chimeTailUntil       time.Time
 	lastPlayedBeforeStop time.Duration
+}
+
+// normalizePlaybackRate clamps playback rate to [0.25, 4.0], mapping <=0/NaN/Inf to 1.0.
+func normalizePlaybackRate(rate float64) float64 {
+	if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 1.0
+	}
+	if rate < 0.25 {
+		return 0.25
+	}
+	if rate > 4.0 {
+		return 4.0
+	}
+	return rate
+}
+
+func wallDurationForRate(sourceDur time.Duration, eff float64) time.Duration {
+	if sourceDur <= 0 {
+		return 0
+	}
+	return time.Duration(math.Round(float64(sourceDur) / eff))
 }
 
 // NewPlaybackClock creates a monotonic audible output clock starting at initialEpoch.
@@ -67,19 +90,29 @@ func NewPlaybackClock(initialEpoch uint64, mixerLatency, tailSuppression time.Du
 		mixerLatency:    mixerLatency,
 		tailSuppression: tailSuppression,
 		epoch:           initialEpoch,
+		effectiveRate:   1.0,
 	}
 }
 
-// OnAudioQueued advances the speech audible deadline when frames for epoch are queued for playback.
+// OnAudioQueued advances the speech audible deadline at 1.0x rate when frames for epoch are queued.
 // Stale-epoch calls (epoch == 0 || epoch != current) are ignored cleanly.
 func (c *PlaybackClock) OnAudioQueued(epoch uint64, frames int, sampleRate int) {
+	c.OnAudioQueuedWithRate(epoch, frames, sampleRate, 1.0)
+}
+
+// OnAudioQueuedWithRate keeps queuedDur strictly in source-frame duration (matching MyGo's
+// WSOLA st.tags source Position()) while scaling the wall-clock audible and echo-tail deadlines
+// by sourceDur / effectiveRate so rates < 1.0 elongate and rates > 1.0 shorten wall time.
+func (c *PlaybackClock) OnAudioQueuedWithRate(epoch uint64, frames, sampleRate int, effectiveRate float64) {
 	if epoch == 0 || frames <= 0 || sampleRate <= 0 {
 		return
 	}
-	dur := time.Duration(int64(frames) * int64(time.Second) / int64(sampleRate))
-	if dur <= 0 {
+	sourceDur := time.Duration(int64(frames) * int64(time.Second) / int64(sampleRate))
+	if sourceDur <= 0 {
 		return
 	}
+	eff := normalizePlaybackRate(effectiveRate)
+	wallDur := wallDurationForRate(sourceDur, eff)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -91,14 +124,81 @@ func (c *PlaybackClock) OnAudioQueued(epoch uint64, frames int, sampleRate int) 
 		c.speaking = true
 		c.turnStartedAt = now
 	}
-	c.queuedDur += dur
+	c.queuedDur += sourceDur
+	c.effectiveRate = eff
 
 	base := now.Add(c.mixerLatency)
 	if c.speechAudibleUntil.After(base) {
 		base = c.speechAudibleUntil
 	}
-	c.speechAudibleUntil = base.Add(dur)
+	c.speechAudibleUntil = base.Add(wallDur)
 	c.speechTailUntil = c.speechAudibleUntil.Add(c.tailSuppression)
+}
+
+// RescaleRemaining re-anchors the remaining wall-clock audible and echo-tail deadlines when
+// effective playback speed changes mid-turn, using heardSourcePos on the source-frame axis.
+func (c *PlaybackClock) RescaleRemaining(epoch uint64, heardSourcePos time.Duration, newEffectiveRate float64) {
+	if epoch == 0 {
+		return
+	}
+	eff := normalizePlaybackRate(newEffectiveRate)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.epoch {
+		return
+	}
+	c.effectiveRate = eff
+	if !c.speaking {
+		return
+	}
+	if heardSourcePos < 0 {
+		heardSourcePos = 0
+	}
+	remSrc := c.queuedDur - heardSourcePos
+	if remSrc < 0 {
+		remSrc = 0
+	}
+	now := c.nowFn()
+	// heardSourcePos (MyGo player.Position) is already the heard output position, so avoid
+	// double-adding mixerLatency onto remaining wall duration; keep mixerLatency only as a floor.
+	minAudible := now.Add(c.mixerLatency)
+	targetAudible := now.Add(wallDurationForRate(remSrc, eff))
+	if targetAudible.Before(minAudible) {
+		targetAudible = minAudible
+	}
+	c.speechAudibleUntil = targetAudible
+	c.speechTailUntil = c.speechAudibleUntil.Add(c.tailSuppression)
+}
+
+// EffectiveRate returns the current normalized playback rate (1.0 when idle/unset).
+func (c *PlaybackClock) EffectiveRate() float64 {
+	if c == nil {
+		return 1.0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.effectiveRate <= 0 {
+		return 1.0
+	}
+	return c.effectiveRate
+}
+
+// IsStretched reports whether pitch-preserving non-1.0x time stretching is active during the
+// current speech utterance or its acoustic decay tail.
+func (c *PlaybackClock) IsStretched() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if math.Abs(c.effectiveRate-1.0) < 0.01 {
+		return false
+	}
+	if c.speaking {
+		return true
+	}
+	return !c.speechTailUntil.IsZero() && c.nowFn().Before(c.speechTailUntil)
 }
 
 // OnChimePlayed updates the independent chime audible/echo-suppression timeline so UI cues

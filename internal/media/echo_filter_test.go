@@ -170,3 +170,65 @@ func TestV051Batch4EchoGateSingleLockIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestEchoGateBypassesCorrelatedFilterWhenStretched(t *testing.T) {
+	now := time.Now()
+	clk := NewPlaybackClock(1, 40*time.Millisecond, 180*time.Millisecond, func() time.Time { return now })
+	ref := NewPlaybackReference(func() time.Time { return now })
+
+	far := synthBroadband(6400, 0x2468ace0, 0.55)
+	ref.FeedPCM16(float32ToPCM16(far), 16000, 1, now)
+	snap, disc := ref.SnapshotInto(nil, 4800)
+	if disc || len(snap) < 4000 {
+		t.Fatalf("expected clean reference buffer, got len=%d disc=%v", len(snap), disc)
+	}
+
+	gate := NewEchoGate(1, clk, EchoGateConfig{
+		Route:                        AudioRouteSpeaker,
+		PlaybackRef:                  ref,
+		EnableExperimentalEchoFilter: true,
+	})
+
+	lag := 480
+	echoFrame := make([]float32, 320)
+	for i := 0; i < 320; i++ {
+		echoFrame[i] = 0.85 * snap[len(snap)-320-lag+i]
+	}
+	pcm := float32ToPCM16(echoFrame)
+
+	// Under 1.5x WSOLA stretch: correlated echo filter MUST be bypassed and sustained loud
+	// speaker echo (5+ consecutive frames) must NOT trigger self-interrupting BargeInOverride.
+	clk.OnAudioQueuedWithRate(1, 7200, 24000, 1.5)
+	if !clk.IsStretched() {
+		t.Fatal("expected clock.IsStretched() == true at 1.5x")
+	}
+	for i := 0; i < 6; i++ {
+		d := gate.ProcessFrame(1, pcm)
+		if d.EchoFilterActive {
+			t.Fatalf("frame %d: expected EchoFilterActive=false while stretched at 1.5x, got %+v", i, d)
+		}
+		if !d.Suppressed || !d.EchoWindowOpen || d.BargeInOverride {
+			t.Fatalf("frame %d: expected conservative suppression without BargeInOverride while stretched, got %+v", i, d)
+		}
+	}
+
+	// Still bypassed during the acoustic decay tail right after natural end.
+	clk.OnNaturalEnd(1)
+	if !clk.IsStretched() || !clk.IsEchoSuppressed() {
+		t.Fatal("expected stretched tail still active right after OnNaturalEnd")
+	}
+	for i := 0; i < 4; i++ {
+		dTail := gate.ProcessFrame(1, pcm)
+		if dTail.EchoFilterActive || !dTail.Suppressed || dTail.BargeInOverride {
+			t.Fatalf("tail frame %d: expected filter bypass + suppression without BargeInOverride, got %+v", i, dTail)
+		}
+	}
+
+	// Once back at 1.0x unstretched, experimental filter resumes normally.
+	clk.RescaleRemaining(1, 0, 1.0)
+	clk.OnAudioQueuedWithRate(1, 7200, 24000, 1.0)
+	dNormal := gate.ProcessFrame(1, pcm)
+	if !dNormal.EchoFilterActive {
+		t.Fatalf("expected EchoFilterActive=true once back at 1.0x, got %+v", dNormal)
+	}
+}

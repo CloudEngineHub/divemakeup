@@ -422,17 +422,25 @@ func (g *EchoGate) ProcessFrame(epoch uint64, pcm16 []byte) EchoGateDecision {
 	filterActive := false
 	suppDB := 0.0
 
+	stretchedBypass := false
 	if echoSuppressed && g.route != AudioRouteHeadphones && g.expFilter != nil && g.ref != nil {
-		fRes := g.expFilter.Process(pcm16, g.ref)
-		if fRes.Active && !fRes.Bypassed {
-			effectivePCM = fRes.FilteredPCM16
-			rms = fRes.ResidualRMS
-			filterActive = true
-			suppDB = fRes.SuppressionDB
+		if g.clock != nil && g.clock.IsStretched() {
+			// Under WSOLA pitch-preserving time stretch, pre-WSOLA PlaybackReference cannot
+			// cancel speaker echo. Suppress barge-in override for the stretched window so
+			// loud speaker playback never self-interrupts the active reply.
+			stretchedBypass = true
+		} else {
+			fRes := g.expFilter.Process(pcm16, g.ref)
+			if fRes.Active && !fRes.Bypassed {
+				effectivePCM = fRes.FilteredPCM16
+				rms = fRes.ResidualRMS
+				filterActive = true
+				suppDB = fRes.SuppressionDB
+			}
 		}
 	}
 
-	dec := g.processRMSLocked(epoch, rms, echoSuppressed)
+	dec := g.processRMSLocked(epoch, rms, echoSuppressed, stretchedBypass)
 	dec.FilteredPCM16 = effectivePCM
 	dec.EchoFilterActive = filterActive
 	dec.EchoSuppressionDB = suppDB
@@ -447,10 +455,10 @@ func (g *EchoGate) ProcessRMS(epoch uint64, rms float64) EchoGateDecision {
 	if epoch == 0 || epoch != g.epoch {
 		return EchoGateDecision{Suppressed: true, Route: g.route}
 	}
-	return g.processRMSLocked(epoch, rms, g.clock.IsEchoSuppressed())
+	return g.processRMSLocked(epoch, rms, g.clock.IsEchoSuppressed(), false)
 }
 
-func (g *EchoGate) processRMSLocked(epoch uint64, rms float64, echoSuppressed bool) EchoGateDecision {
+func (g *EchoGate) processRMSLocked(epoch uint64, rms float64, echoSuppressed bool, disableBargeIn bool) EchoGateDecision {
 	if math.IsNaN(rms) || math.IsInf(rms, 0) || rms < 0 {
 		rms = 0
 	}
@@ -470,21 +478,25 @@ func (g *EchoGate) processRMSLocked(epoch uint64, rms float64, echoSuppressed bo
 	// Conservative speaker / unknown route: suppress speaker echo during audible playback + 180ms tail,
 	// unless sustained high-energy near-field speech exceeds the explicit barge-in override floor.
 	if echoSuppressed {
-		bargeFloor := math.Max(g.bargeThresh, g.vad.NoiseFloor()*g.bargeMult)
-		if rms >= bargeFloor {
-			g.bargeStreak++
-			if g.bargeStreak >= g.bargeMin {
-				dec := g.vad.ProcessRMS(epoch, rms)
-				return EchoGateDecision{
-					Suppressed:      false,
-					BargeInOverride: true,
-					EchoWindowOpen:  true,
-					Route:           g.route,
-					VAD:             dec,
-				}
-			}
-		} else {
+		if disableBargeIn {
 			g.bargeStreak = 0
+		} else {
+			bargeFloor := math.Max(g.bargeThresh, g.vad.NoiseFloor()*g.bargeMult)
+			if rms >= bargeFloor {
+				g.bargeStreak++
+				if g.bargeStreak >= g.bargeMin {
+					dec := g.vad.ProcessRMS(epoch, rms)
+					return EchoGateDecision{
+						Suppressed:      false,
+						BargeInOverride: true,
+						EchoWindowOpen:  true,
+						Route:           g.route,
+						VAD:             dec,
+					}
+				}
+			} else {
+				g.bargeStreak = 0
+			}
 		}
 		return EchoGateDecision{
 			Suppressed:     true,
