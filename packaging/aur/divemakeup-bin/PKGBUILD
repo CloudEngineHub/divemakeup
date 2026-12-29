@@ -2,7 +2,7 @@
 # Co-Maintainer: WebCasa <opensource@webcasa.dev>
 
 pkgname=divemakeup-bin
-pkgver=0.11.0
+pkgver=0.11.1
 pkgrel=1
 pkgdesc='Real-time visual desktop AI companion and computer-use agent harness (prebuilt binary)'
 arch=('x86_64' 'aarch64')
@@ -25,8 +25,8 @@ options=('!strip' '!debug')
 source_x86_64=("DiveMakeup-${pkgver}-linux-amd64-preview.tar.gz::https://github.com/web-casa/divemakeup/releases/download/v${pkgver}/DiveMakeup-${pkgver}-linux-amd64-preview.tar.gz")
 source_aarch64=("DiveMakeup-${pkgver}-linux-arm64-preview.tar.gz::https://github.com/web-casa/divemakeup/releases/download/v${pkgver}/DiveMakeup-${pkgver}-linux-arm64-preview.tar.gz")
 # Checksums are stamped automatically by scripts/render_aur.sh during tagged GitHub Releases.
-sha256sums_x86_64=('7efae774dcac83b20a524409436eae7002cce0dcb1d8b6fffd850d0566b491ab')
-sha256sums_aarch64=('dffbc6e070359f5b554129969c76853b57d7b932581d915ca14bf1b1a6c9ec7d')
+sha256sums_x86_64=('8ea940e627f154bd6ee85b5adb188d18bedcc00ad7bfd30a23f25ec6886ba25f')
+sha256sums_aarch64=('f6294c473a38b0676ea3d9051a822136f55ae8dc542046104753e1c368d6ee8c')
 
 package() {
   local goarch
