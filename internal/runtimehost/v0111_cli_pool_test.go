@@ -392,7 +392,11 @@ func waitForProcessGone(t *testing.T, pid int, timeout time.Duration) {
 func TestProbeCacheTimeoutNotCachedMtimeInvalidatesAndVisionNegTTL(t *testing.T) {
 	dir := t.TempDir()
 	bin := buildPoolMockBinary(t, dir, "pi-pool")
-	symlinkBin := filepath.Join(dir, "pi-symlink")
+	linkExt := ""
+	if runtime.GOOS == "windows" {
+		linkExt = ".exe"
+	}
+	symlinkBin := filepath.Join(dir, "pi-symlink"+linkExt)
 	if err := os.Symlink(bin, symlinkBin); err != nil {
 		if runtime.GOOS == "windows" {
 			// Windows runners without Developer Mode disallow unprivileged symlinks; exercise the real binary directly.
@@ -456,8 +460,12 @@ func TestProbeCacheTimeoutNotCachedMtimeInvalidatesAndVisionNegTTL(t *testing.T)
 	if err != nil || !ok {
 		t.Fatalf("resolveBinaryProbeKey failed: ok=%v err=%v", ok, err)
 	}
-	if filepath.Clean(key.realPath) != filepath.Clean(bin) {
-		t.Fatalf("expected EvalSymlinks realPath %q, got %q", bin, key.realPath)
+	wantRealPath := bin
+	if resolvedBin, evalErr := filepath.EvalSymlinks(bin); evalErr == nil && resolvedBin != "" {
+		wantRealPath = resolvedBin
+	}
+	if filepath.Clean(key.realPath) != filepath.Clean(wantRealPath) {
+		t.Fatalf("expected EvalSymlinks realPath %q, got %q", wantRealPath, key.realPath)
 	}
 
 	cache.setVisionUnsupported(context.Background(), "pi", "model-a", key, "model does not support images", defaultVisionUnsupportedTTL)
