@@ -160,6 +160,8 @@ func winKbdHookThunk(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 						detail:          "windows Esc key",
 					})
 				} else {
+					vk := kb.VKCode
+					isApprovalKey := vk == 0x0D || vk == 0x10 || vk == 0xA0 || vk == 0xA1 || vk == 0x11 || vk == 0xA2 || vk == 0xA3 || vk == 0x5B || vk == 0x5C
 					st.emit(rawInputEvent{
 						kind:            rawKeyDown,
 						sourceTag:       uint64(kb.ExtraInfo),
@@ -167,6 +169,7 @@ func winKbdHookThunk(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 						lowerILInjected: lowerILInjected,
 						winFlags:        kb.Flags,
 						extraZero:       extraZero,
+						isApprovalKey:   isApprovalKey,
 						detail:          "windows physical key",
 					})
 				}

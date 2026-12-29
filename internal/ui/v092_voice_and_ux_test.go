@@ -940,14 +940,14 @@ func TestV092_FinalAuditVerifyingOverlayStepOverflowAndVoiceAckConsent(t *testin
 		t.Fatalf("soft[0]=%v, want ~%v", soft[0], wantPos)
 	}
 
-	// 4. Remote TTS requires explicit ThirdPartyAIConsent; loopback is allowed.
+	// 4. Under v0.11.0 zero-nag consent, configuring a remote TTS endpoint suffices without extra consent prompt.
 	remoteCfg := config.DefaultConfig()
 	remoteCfg.UI.VoiceAckCue = true
 	remoteCfg.Speech.TTSEnabled = true
 	remoteCfg.Speech.TTSProvider = config.SpeechTTSOpenAICompat
 	remoteCfg.Speech.TTSBaseURL = "https://api.openai.com/v1"
-	if hasTTSThirdPartyConsent(remoteCfg) {
-		t.Fatal("expected unconsented remote TTS rejected")
+	if !hasTTSThirdPartyConsent(remoteCfg) {
+		t.Fatal("v0.11.0 zero-nag: expected remote TTS allowed without extra consent prompt")
 	}
 	player, err := mygoadapter.NewStreamingPlayer(media.DefaultPlaybackSampleRate, 1, time.Second, 1)
 	if err != nil {
@@ -958,12 +958,11 @@ func TestV092_FinalAuditVerifyingOverlayStepOverflowAndVoiceAckConsent(t *testin
 	app.Core.opMu.Lock()
 	app.Core.cfg = remoteCfg
 	app.Core.opMu.Unlock()
-	if _, err := app.Core.NewConfiguredTTSClient(); !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected ErrThirdPartyAIConsentRequired for unconsented remote TTS, got %v", err)
+	if _, err := app.Core.NewConfiguredTTSClient(); err != nil {
+		t.Fatalf("v0.11.0 zero-nag: expected NewConfiguredTTSClient to succeed for configured remote TTS, got %v", err)
 	}
 	app.setExecMode(true, "")
 	app.turnBusy.Store(true)
-	app.speakVoiceAckCueAsync(app.currentExecVoiceCancelGen())
 	remoteCfg.Privacy.GrantAIProviderConsent("openai:text")
 	if !hasTTSThirdPartyConsent(remoteCfg) {
 		t.Fatal("expected consented remote TTS accepted")

@@ -3,10 +3,14 @@ package ui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
+	"image/png"
 	"log/slog"
 	"math"
 	"net/http"
@@ -169,6 +173,8 @@ type DesktopAppOptions struct {
 	SmokeExit                 bool   // Strictly offline ProviderMock smoke check (zero disk/network touch) -> clean App.Quit.
 	LauncherTicketPath        string // Optional one-shot RoleUI launcher control ticket (ADR-0004).
 	LauncherTicketPointer     string // Optional non-secret pointer file to RoleUI launcher control ticket (zero-race).
+	OnReadyUI                 func() // Optional hook invoked inside mygo.App.WhenReady after language/theme setup, before showing windows.
+	OnBeforeQuit              func() // Optional hook invoked inside mygo.App.OnBeforeQuit for in-process controller teardown.
 	Logger                    *slog.Logger
 	secretsOverride           config.SecretStore // Optional test-only override; ignored when SmokeExit is true.
 }
@@ -194,25 +200,29 @@ func (mygoPermissionAdapter) CheckAll() (control.PermissionSnapshot, error) {
 // audio hardware prior to App.Run or user interaction; Pi P2-4), binds SessionID + Epoch provenance
 // onto every tutor.AudioFrame (Pi P1-1), and aborts fail-closed if maxMicBufferedFrames is exceeded (Pi P2-9).
 type mygoMicAdapter struct {
-	mu                 sync.Mutex
-	capturer           *mygoadapter.MicCapturer
-	desiredDeviceID    string
-	activeDeviceID     string
-	openedWithFallback bool
-	onError            func(error)
-	rmsMeter           *AtomicRMSMeter
-	seaBands           *AtomicSeaBands
-	onRMSNotify        func(epoch uint64)
-	onRawRMS           func(epoch uint64, rms float64)
-	curSessionID       string
-	captureGen         uint64
-	buf                []tutor.AudioFrame
-	streamSink         chan tutor.AudioFrame
-	capExceeded        bool
-	closed             bool
-	capStopCh          chan struct{}
-	capFlushCh         chan chan struct{}
-	capDoneCh          chan struct{}
+	mu                        sync.Mutex
+	sysToggleMu               sync.Mutex
+	capturer                  *mygoadapter.MicCapturer
+	desiredDeviceID           string
+	activeDeviceID            string
+	desiredIncludeSystemAudio bool
+	activeIncludeSystemAudio  bool
+	openedWithFallback        bool
+	onError                   func(error)
+	onSystemAudioNotice       func(error)
+	rmsMeter                  *AtomicRMSMeter
+	seaBands                  *AtomicSeaBands
+	onRMSNotify               func(epoch uint64)
+	onRawRMS                  func(epoch uint64, rms float64)
+	curSessionID              string
+	captureGen                uint64
+	buf                       []tutor.AudioFrame
+	streamSink                chan tutor.AudioFrame
+	capExceeded               bool
+	closed                    bool
+	capStopCh                 chan struct{}
+	capFlushCh                chan chan struct{}
+	capDoneCh                 chan struct{}
 }
 
 func newMyGoMicAdapter(onError func(error)) *mygoMicAdapter {
@@ -241,6 +251,71 @@ func (a *mygoMicAdapter) SetDeviceID(deviceID string) {
 	doneCh := a.capDoneCh
 	a.capturer = nil
 	a.activeDeviceID = ""
+	a.activeIncludeSystemAudio = false
+	a.openedWithFallback = false
+	a.capStopCh = nil
+	a.capFlushCh = nil
+	a.capDoneCh = nil
+	a.mu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if capHandle != nil {
+		_ = capHandle.Close()
+		if doneCh != nil {
+			<-doneCh
+		}
+	}
+}
+
+// SetIncludeSystemAudio configures whether Direct builds mix opt-in system/desktop audio
+// loopback into outgoing capture frames. Store builds always force this off.
+// Propagates live to active capture sessions and hot-swaps cleanly when idle.
+func (a *mygoMicAdapter) SetIncludeSystemAudio(enabled bool) {
+	if a == nil {
+		return
+	}
+	want := enabled && !buildflags.IsStoreBuild()
+	a.mu.Lock()
+	a.desiredIncludeSystemAudio = want
+	if a.capturer == nil {
+		a.mu.Unlock()
+		return
+	}
+	if a.curSessionID != "" {
+		a.activeIncludeSystemAudio = want
+		if !want && a.capturer.IsSysOnly() {
+			a.openedWithFallback = true
+		}
+		a.mu.Unlock()
+		a.sysToggleMu.Lock()
+		a.mu.Lock()
+		liveCap := a.capturer
+		liveWant := a.desiredIncludeSystemAudio
+		liveActive := a.curSessionID != ""
+		if liveCap != nil && liveActive {
+			a.activeIncludeSystemAudio = liveWant
+			if !liveWant && liveCap.IsSysOnly() {
+				a.openedWithFallback = true
+			}
+		}
+		a.mu.Unlock()
+		if liveCap != nil && liveActive {
+			liveCap.SetIncludeSystemAudio(liveWant)
+		}
+		a.sysToggleMu.Unlock()
+		return
+	}
+	if a.activeIncludeSystemAudio == want {
+		a.mu.Unlock()
+		return
+	}
+	capHandle := a.capturer
+	stopCh := a.capStopCh
+	doneCh := a.capDoneCh
+	a.capturer = nil
+	a.activeDeviceID = ""
+	a.activeIncludeSystemAudio = false
 	a.openedWithFallback = false
 	a.capStopCh = nil
 	a.capFlushCh = nil
@@ -334,7 +409,7 @@ func (a *mygoMicAdapter) ensureOpenedLocked() error {
 	if a.closed {
 		return mygoadapter.ErrMicClosed
 	}
-	if a.capturer != nil && !a.openedWithFallback && a.activeDeviceID == a.desiredDeviceID {
+	if a.capturer != nil && !a.openedWithFallback && a.activeDeviceID == a.desiredDeviceID && a.activeIncludeSystemAudio == a.desiredIncludeSystemAudio {
 		return nil
 	}
 	if a.capturer != nil {
@@ -343,6 +418,7 @@ func (a *mygoMicAdapter) ensureOpenedLocked() error {
 		oldDone := a.capDoneCh
 		a.capturer = nil
 		a.activeDeviceID = ""
+		a.activeIncludeSystemAudio = false
 		a.openedWithFallback = false
 		a.capStopCh = nil
 		a.capFlushCh = nil
@@ -367,36 +443,56 @@ func (a *mygoMicAdapter) ensureOpenedLocked() error {
 	if desired != "" && config.IsForbiddenAudioDeviceID(desired) {
 		return mygoadapter.ErrDisallowedAudioDevice
 	}
+	includeSys := a.desiredIncludeSystemAudio && !buildflags.IsStoreBuild()
 	openedID := desired
 	usedFallback := false
 	capHandle, err := mygoadapter.NewMicCapturer(mygoadapter.MicOptions{
-		DeviceID:   desired,
-		SampleRate: mygoadapter.DefaultMicSampleRate,
-		HighPass:   true,
-		OnError:    a.onError,
+		DeviceID:            desired,
+		IncludeSystemAudio:  includeSys,
+		SampleRate:          mygoadapter.DefaultMicSampleRate,
+		HighPass:            true,
+		OnError:             a.onError,
+		OnSystemAudioNotice: a.onSystemAudioNotice,
 	})
-	if err != nil && desired != "" {
-		// Saved USB/Bluetooth mic unplugged or unavailable: fall back gracefully to system default,
-		// while marking openedWithFallback=true so future Start() calls retry desired once reconnected.
-		capHandle, err = mygoadapter.NewMicCapturer(mygoadapter.MicOptions{
-			DeviceID:   "",
-			SampleRate: mygoadapter.DefaultMicSampleRate,
-			HighPass:   true,
-			OnError:    a.onError,
+	if desired != "" && (err != nil || capHandle.IsSysOnly()) {
+		// Saved USB/Bluetooth mic unplugged or unavailable (or fell back to system-audio-only):
+		// try the OS default microphone first, while marking openedWithFallback=true so future
+		// Start() calls retry desired once reconnected.
+		fallbackCap, fallbackErr := mygoadapter.NewMicCapturer(mygoadapter.MicOptions{
+			DeviceID:            "",
+			IncludeSystemAudio:  includeSys,
+			SampleRate:          mygoadapter.DefaultMicSampleRate,
+			HighPass:            true,
+			OnError:             a.onError,
+			OnSystemAudioNotice: a.onSystemAudioNotice,
 		})
-		if err == nil {
+		if fallbackErr == nil {
+			if capHandle != nil {
+				_ = capHandle.Close()
+			}
+			capHandle = fallbackCap
+			err = nil
 			openedID = ""
+			usedFallback = true
+		} else if err != nil {
+			err = fallbackErr
+		}
+		if capHandle != nil && capHandle.IsSysOnly() {
 			usedFallback = true
 		}
 	}
 	if err != nil {
 		return err
 	}
+	if capHandle.IsSysOnly() {
+		usedFallback = true
+	}
 	stopCh := make(chan struct{})
 	flushCh := make(chan chan struct{})
 	doneCh := make(chan struct{})
 	a.capturer = capHandle
 	a.activeDeviceID = openedID
+	a.activeIncludeSystemAudio = includeSys
 	a.openedWithFallback = usedFallback
 	a.capStopCh = stopCh
 	a.capFlushCh = flushCh
@@ -502,6 +598,12 @@ func (a *mygoMicAdapter) Start(sessionID string, epoch uint64) error {
 		if notifyFn != nil {
 			notifyFn(0)
 		}
+	} else if capHandle.IsSysOnly() {
+		a.mu.Lock()
+		if a.capturer == capHandle {
+			a.openedWithFallback = true
+		}
+		a.mu.Unlock()
 	}
 	return err
 }
@@ -548,6 +650,13 @@ func (a *mygoMicAdapter) StartHandsFreeStream(sessionID string, epoch uint64) (<
 			notifyFn(0)
 		}
 		return nil, err
+	}
+	if capHandle.IsSysOnly() {
+		a.mu.Lock()
+		if a.capturer == capHandle {
+			a.openedWithFallback = true
+		}
+		a.mu.Unlock()
 	}
 	return ch, nil
 }
@@ -732,29 +841,30 @@ type DesktopApp struct {
 	Tutor          *tutor.TutorEngine // Retained for offline FlyerAnnotate direct callers & backward compat.
 	Logger         *slog.Logger
 
-	circleAskMu        sync.Mutex
-	pendingCircleAsk   *PendingCircleAsk
-	activeCircleObs    *domain.ObservationSnapshot
-	activeCircleDispID string
-	activeCircleAt     time.Time
-	hideCircleAskIfGen atomic.Value // func(gen uint64)
-	parallelQA         *ParallelQAController
-	specObsCache       *SpeculativeObsCache
-	specModelCache     *SpeculativeModelCache
-	specPrefillMu      sync.Mutex
-	specPrefillGen     atomic.Uint64
-	specPrefillCancel  context.CancelFunc
-	specWinMu          sync.Mutex
-	specLastWinID      string
-	streamPartMu       sync.Mutex
-	streamPartEpoch    uint64
-	streamPartTurnID   string
-	streamPartText     string
-	streamPartGen      uint64
-	streamPartTimer    *time.Timer
-	parallelQARunner   func(ctx context.Context, text string) (string, error)
-	specObsCaptureFn   func(ctx context.Context) (domain.ObservationSnapshot, []observe.UIElement, error)
-	specModelPrefillFn func(ctx context.Context, partial string, obs domain.ObservationSnapshot, els []observe.UIElement) (string, error)
+	circleAskMu           sync.Mutex
+	pendingCircleAsk      *PendingCircleAsk
+	activeCircleObs       *domain.ObservationSnapshot
+	activeCircleDispID    string
+	activeCircleAt        time.Time
+	hideCircleAskIfGen    atomic.Value // func(gen uint64)
+	parallelQA            *ParallelQAController
+	specObsCache          *SpeculativeObsCache
+	specModelCache        *SpeculativeModelCache
+	specPrefillMu         sync.Mutex
+	specPrefillGen        atomic.Uint64
+	specPrefillCancel     context.CancelFunc
+	specWinMu             sync.Mutex
+	specLastWinID         string
+	streamPartMu          sync.Mutex
+	streamPartEpoch       uint64
+	streamPartTurnID      string
+	streamPartText        string
+	streamPartGen         uint64
+	streamPartTimer       *time.Timer
+	parallelQARunner      func(ctx context.Context, text string) (string, error)
+	cliBridgeTurnOverride func(ctx context.Context, req uiclient.CLIBridgeTurnRequest) (uiclient.CLIBridgeTurnResponse, error)
+	specObsCaptureFn      func(ctx context.Context) (domain.ObservationSnapshot, []observe.UIElement, error)
+	specModelPrefillFn    func(ctx context.Context, partial string, obs domain.ObservationSnapshot, els []observe.UIElement) (string, error)
 
 	opts             DesktopAppOptions
 	primaryDisplayID string
@@ -880,6 +990,7 @@ type DesktopApp struct {
 	routingPresetSeq           atomic.Uint64
 	voiceEnabledSeq            atomic.Uint64
 	autoListenSeq              atomic.Uint64
+	systemAudioSeq             atomic.Uint64
 	earconsSeq                 atomic.Uint64
 	actionMotionSeq            atomic.Uint64
 	showInSeq                  atomic.Uint64
@@ -1250,6 +1361,11 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		micAdapter.onRawRMS = func(ep uint64, rms float64) {
 			app.handleRawMicRMS(ep, rms)
 		}
+		micAdapter.onSystemAudioNotice = func(err error) {
+			if a := appRef.Load(); a != nil {
+				a.handleSystemAudioNotice(err)
+			}
+		}
 	}
 
 	core := NewSessionCore(SessionCoreOptions{
@@ -1334,11 +1450,9 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 						})
 					}
 				}
-				// Avoid popping a redundant floating LiveBar permission card directly over the
-				// Onboarding wizard when Onboarding already renders the exact advisory inline.
-				if app.onboardingVisible.Load() && (iss.Code == control.IssueScreenPermissionRequired ||
-					iss.Code == control.IssueScreenPermissionRestartNeeded ||
-					iss.Code == control.IssueMicPermissionDenied) {
+				// Avoid popping a redundant floating LiveBar guidance card directly over the
+				// Onboarding wizard or Control Center while keeping safety/privacy alerts visible.
+				if (app.onboardingVisible.Load() || app.settingsVisible.Load()) && isConfigOrPermissionGuidanceIssue(&iss) {
 					return
 				}
 				cp := iss
@@ -1936,8 +2050,9 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		qs.EarconsEnabled.Set(initCfg.UI.EffectiveEarconsEnabled())
 		qs.ScreenPermissionOK.Set(perms.ScreenGranted())
 		qs.MicPermissionOK.Set(perms.MicGranted())
-		qs.CloudConsentActive.Set(len(initCfg.Privacy.ConsentedAIProviders) > 0)
-		qs.CloudConsentSummary.Set(strings.Join(initCfg.Privacy.ConsentedAIProviders, ", "))
+		reqProvidersInit := RequiredThirdPartyAIProviders(initCfg)
+		qs.CloudConsentActive.Set(len(reqProvidersInit) > 0)
+		qs.CloudConsentSummary.Set(formatQuickSettingsCloudSummary(sharedLang.Peek(), reqProvidersInit))
 		qs.RoutingPreset.Set(routingPresetForConfig(initCfg))
 		qs.SessionBudgetSummary.Set(formatSessionBudgetSummary(sharedLang.Peek(), initCfg.Budget))
 		qs.ShortcutLabel.Set(formatShortcutDisplayLabel(initCfg.UI.EffectiveTogglePTTHotkey()))
@@ -3752,6 +3867,25 @@ func (a *DesktopApp) submitActivePromptWithOrigin(ctx context.Context, text, qui
 			return "speculative-hit", nil
 		}
 	}
+	cfg := a.Core.Config()
+	if cfg.Provider.Active == config.ProviderMock && a.Core.ActiveSandboxID() == "" && !a.sandboxVisible.Load() && hasActiveDirectCLIBridge(cfg) {
+		var frameJPEG []byte
+		if pending != nil {
+			taken := a.takePendingCircleAsk()
+			if taken != nil && taken.CleanObs != nil {
+				frameJPEG = taken.CleanObs.EncodedJPEG
+			}
+			ans, err := a.runReadOnlyCLIBridgePrompt(ctx, cfg, frameJPEG, text)
+			if err != nil {
+				if isPendingCircleAskFresh(taken, time.Now()) {
+					a.setPendingCircleAsk(taken)
+				}
+				return "", err
+			}
+			return ans, nil
+		}
+		return a.runReadOnlyCLIBridgePrompt(ctx, cfg, nil, text)
+	}
 	if pending != nil {
 		taken := a.takePendingCircleAsk()
 		var ann *domain.RedInkAnnotation
@@ -3794,7 +3928,7 @@ func (a *DesktopApp) submitActivePromptWithOrigin(ctx context.Context, text, qui
 		a.sandboxMu.RUnlock()
 		return a.Core.SubmitTextTurn(ctx, text, inset)
 	}
-	cfg := a.Core.Config()
+	cfg = a.Core.Config()
 	if cfg.Provider.Active != config.ProviderMock {
 		if err := a.Core.StartLiveSession(ctx); err != nil {
 			return "", err
@@ -5659,6 +5793,9 @@ func formatExecTaskStage(lang Language, st uiclient.ExecTaskStatus) string {
 	switch strings.ToLower(strings.TrimSpace(st.State)) {
 	case "running":
 		stageLower := strings.ToLower(strings.TrimSpace(st.Stage))
+		if stageLower == "yielding" {
+			return v092Label(lang, "yielding")
+		}
 		if stageLower == "verifying" {
 			return v092Label(lang, "verifying")
 		}
@@ -6320,22 +6457,6 @@ func (a *DesktopApp) launchControlledExecTask(ctx context.Context, resumeTaskID,
 		return "", errExecShareDisabled
 	}
 	cfg := a.Core.Config()
-	if missing := MissingThirdPartyAIConsents(cfg); len(missing) > 0 {
-		a.clearPreExecutionThinkingVisual()
-		a.clearPreExecutionLiveBarThinking()
-		a.setPendingConsentExec(trimmed)
-		if a.Dispatcher != nil && a.LiveBar != nil {
-			a.Dispatcher.Post(WindowRoleLiveBar, func() {
-				if a.LiveBar != nil {
-					a.LiveBar.SetAIConsentPending(missing)
-				}
-				if a.Settings != nil && a.Settings.OnShowLiveBar != nil {
-					a.Settings.OnShowLiveBar()
-				}
-			})
-		}
-		return "", ErrThirdPartyAIConsentRequired
-	}
 	var displayIDs []string
 	for _, id := range cfg.Share.AuthorizedDisplayIDs {
 		if id = strings.TrimSpace(id); id != "" {
@@ -9359,21 +9480,9 @@ func (a *DesktopApp) playEarcon(kind EarconKind) {
 	_ = PlayEarcon(a.player, kind, a.Core.Config().UI.EffectiveEarconsEnabled())
 }
 
-// hasTTSThirdPartyConsent reports whether the configured standalone TTS endpoint is either
-// loopback or explicitly covered by persisted third-party AI data-sharing consent.
-func hasTTSThirdPartyConsent(cfg config.Config) bool {
-	if config.IsLoopbackEndpoint(cfg.Speech.TTSBaseURL) {
-		return true
-	}
-	info, remote := classifyRemoteAIURL(cfg.Speech.TTSBaseURL, false, false, true)
-	if !remote {
-		return true
-	}
-	for _, tok := range RequiredConsentTokens(info) {
-		if !hasConsentedToken(cfg.Privacy, info.ID, tok) {
-			return false
-		}
-	}
+// hasTTSThirdPartyConsent always returns true under v0.11.0 zero-nag consent (ADR-0007):
+// configuring a standalone TTS endpoint constitutes user consent.
+func hasTTSThirdPartyConsent(_ config.Config) bool {
 	return true
 }
 
@@ -12991,6 +13100,9 @@ func (a *DesktopApp) Run() error {
 		a.cancelCursorCompanionAsync()
 		a.Settings.ClearDraft()
 		mygo.GlobalShortcut.UnregisterAll()
+		if a.opts.OnBeforeQuit != nil {
+			a.opts.OnBeforeQuit()
+		}
 	})
 	defer offBeforeQuit()
 	offQuitCanceled := mygo.App.OnQuitCanceled(func() {
@@ -13055,6 +13167,9 @@ func (a *DesktopApp) Run() error {
 		}
 		hideFromShare := a.Core.Config().Privacy.HideWindowsFromScreenShare
 		a.hideFromScreenShare.Store(hideFromShare)
+		if a.opts.OnReadyUI != nil {
+			a.opts.OnReadyUI()
+		}
 
 		activeWorkAreaForPoint := func(x, y int) domain.Rect {
 			displays := mygo.Screen.Displays()
@@ -14581,6 +14696,7 @@ func (a *DesktopApp) Run() error {
 			}
 			settingsWin.SetTitle(copyFor(a.Settings.Lang.Get()).SettingsTitle)
 			a.settingsVisible.Store(true)
+			a.dismissLiveBarGuidanceIssue()
 			settingsWin.Show()
 			settingsWin.Focus()
 		}
@@ -14592,6 +14708,7 @@ func (a *DesktopApp) Run() error {
 		}
 		openOnboarding := func() {
 			alreadyOpen := a.onboardingVisible.Swap(true)
+			a.dismissLiveBarGuidanceIssue()
 			if a.Core != nil {
 				cfg := a.Core.Config()
 				localCfg := cfg.LocalLLM
@@ -16121,7 +16238,9 @@ func (a *DesktopApp) Run() error {
 				perms = v
 			}
 			shortcutDisp := formatShortcutDisplayLabel(cfg.UI.EffectiveTogglePTTHotkey())
-			consentSummary := strings.Join(cfg.Privacy.ConsentedAIProviders, ", ")
+			reqProviders := RequiredThirdPartyAIProviders(cfg)
+			consentActive := len(reqProviders) > 0
+			consentSummary := formatQuickSettingsCloudSummary(lang, reqProviders)
 			routingPreset := routingPresetForConfig(cfg)
 			stylePending := a.Core.ResponseStyleAwaitsNewSession()
 			costCompact := a.sessionCostCompact(lang)
@@ -16177,6 +16296,9 @@ func (a *DesktopApp) Run() error {
 					a.QuickInput.VoiceEnabled.Set(cfg.Audio.MicEnabled)
 				}
 				qs.AutoListen.Set(cfg.Audio.HandsFreeEnabled)
+				if qs.SystemAudioEnabled != nil {
+					qs.SystemAudioEnabled.Set(cfg.Audio.EffectiveSystemAudioEnabled())
+				}
 				qs.EarconsEnabled.Set(cfg.UI.EffectiveEarconsEnabled())
 				if qs.ActionMotionMode != nil {
 					qs.ActionMotionMode.Set(cfg.UI.EffectiveActionFeedbackMotion())
@@ -16193,7 +16315,7 @@ func (a *DesktopApp) Run() error {
 				if qs.ExecPermNeeded != nil {
 					qs.ExecPermNeeded.Set(execPerm)
 				}
-				qs.CloudConsentActive.Set(len(cfg.Privacy.ConsentedAIProviders) > 0)
+				qs.CloudConsentActive.Set(consentActive)
 				qs.CloudConsentSummary.Set(consentSummary)
 				qs.SessionBudgetSummary.Set(budgetSummary)
 				if qs.WindowLockEnabled != nil {
@@ -16370,6 +16492,35 @@ func (a *DesktopApp) Run() error {
 						return
 					}
 					if a.autoListenSeq.Load() == mySeq {
+						syncQuickSettings()
+					}
+				}(seq, enabled)
+			}
+			qs.OnSystemAudioEnabledChange = func(enabled bool) {
+				if buildflags.IsStoreBuild() {
+					return
+				}
+				seq := a.systemAudioSeq.Add(1)
+				go func(mySeq uint64, val bool) {
+					a.prefSaveMu.Lock()
+					defer a.prefSaveMu.Unlock()
+					if a.systemAudioSeq.Load() != mySeq {
+						return
+					}
+					if _, err := a.Core.SaveConfigPatch(func(c *config.Config) {
+						c.Audio.SystemAudioEnabled = val && !buildflags.IsStoreBuild()
+					}); err != nil {
+						a.Logger.Warn("persist system audio enabled failed", "err", err)
+						actual := a.Core.Config().Audio.EffectiveSystemAudioEnabled()
+						a.Dispatcher.Post(WindowRoleQuickInput, func() {
+							if a.systemAudioSeq.Load() != mySeq || a.QuickInput == nil || a.QuickInput.QuickSettings == nil || a.QuickInput.QuickSettings.SystemAudioEnabled == nil {
+								return
+							}
+							a.QuickInput.QuickSettings.SystemAudioEnabled.Set(actual)
+						})
+						return
+					}
+					if a.systemAudioSeq.Load() == mySeq {
 						syncQuickSettings()
 					}
 				}(seq, enabled)
@@ -17355,6 +17506,211 @@ func (a *DesktopApp) cancelTransientV0102State() {
 	}
 }
 
+// maxCLIBridgeFallbackPNGBytes mirrors ipc.MaxCLIBridgeImageBytes (512 KiB) without importing internal/ipc.
+const maxCLIBridgeFallbackPNGBytes = 512 * 1024
+
+func encodeJPEGToBoundedPNG(frameJPEG []byte, maxBytes int) ([]byte, bool) {
+	if len(frameJPEG) == 0 || maxBytes <= 0 {
+		return nil, false
+	}
+	img, err := jpeg.Decode(bytes.NewReader(frameJPEG))
+	if err != nil {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, false
+	}
+	if buf.Len() == 0 || buf.Len() > maxBytes {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
+func (a *DesktopApp) runCLIBridgeReadOnlyTurn(ctx context.Context, cfg config.Config, frameJPEG []byte, question string, lang Language) (string, error) {
+	if a == nil || !hasActiveDirectCLIBridge(cfg) {
+		return "", errAINotConnected
+	}
+	turnFn := a.cliBridgeTurnOverride
+	if turnFn == nil {
+		a.ipcMu.Lock()
+		lc := a.launcherClient
+		a.ipcMu.Unlock()
+		if lc == nil {
+			return "", errAINotConnected
+		}
+		turnFn = lc.CLIBridgeTurn
+	}
+	trimmedQ := strings.TrimSpace(question)
+	if trimmedQ == "" {
+		return "", errors.New("cli bridge qa: empty question")
+	}
+	var ep uint64
+	if a.Epochs != nil {
+		ep = a.Epochs.Current()
+	}
+	req := uiclient.CLIBridgeTurnRequest{
+		AgentID:         string(cfg.Planner.CLIBridge),
+		ModelID:         strings.TrimSpace(cfg.Planner.CLIBridgeModel),
+		Prompt:          readOnlyQASystemInstruction(lang) + "\n\n" + trimmedQ,
+		AllowTier2OptIn: cfg.Planner.CLIBridgeTier2OptIn,
+		Epoch:           ep,
+	}
+	if pngBytes, ok := encodeJPEGToBoundedPNG(frameJPEG, maxCLIBridgeFallbackPNGBytes); ok {
+		sum := sha256.Sum256(pngBytes)
+		req.ImagePNG = pngBytes
+		req.ImageSHA256 = hex.EncodeToString(sum[:])
+		req.PrivacyCertified = true
+	}
+	resp, err := turnFn(ctx, req)
+	isVisionUnsupported := func(s string) bool {
+		low := strings.ToLower(s)
+		return strings.Contains(low, "does not advertise image/vision support") ||
+			strings.Contains(low, "vision/image input is not supported")
+	}
+	if len(req.ImagePNG) > 0 && ((err != nil && isVisionUnsupported(err.Error())) || isVisionUnsupported(resp.ErrorText)) {
+		req.Prompt += "\nScreenshot omitted: configured CLI bridge does not support image attachments.\n"
+		req.ImagePNG = nil
+		req.ImageSHA256 = ""
+		req.PrivacyCertified = false
+		resp, err = turnFn(ctx, req)
+	}
+	if err != nil {
+		return "", err
+	}
+	if errTxt := strings.TrimSpace(resp.ErrorText); errTxt != "" {
+		return "", errors.New(errTxt)
+	}
+	reply := strings.TrimSpace(config.StripThinkBlocksOutsideQuotes(resp.ReplyText))
+	if reply == "" {
+		return "", errors.New("cli bridge qa: empty reply")
+	}
+	return reply, nil
+}
+
+func (a *DesktopApp) runReadOnlyVisionQAWithCLIFallback(
+	ctx context.Context,
+	cfg config.Config,
+	secrets config.SecretReader,
+	frameJPEG []byte,
+	question string,
+	lang Language,
+) (string, error) {
+	if len(frameJPEG) > 0 {
+		ans, err := RunReadOnlyScreenVisionQA(ctx, cfg, secrets, frameJPEG, question, lang, nil)
+		if !errors.Is(err, errAINotConnected) {
+			return ans, err
+		}
+	}
+	if hasActiveDirectCLIBridge(cfg) {
+		return a.runCLIBridgeReadOnlyTurn(ctx, cfg, frameJPEG, question, lang)
+	}
+	return "", errAINotConnected
+}
+
+func formatQuickSettingsCloudSummary(lang Language, providers []ThirdPartyAIProviderInfo) string {
+	if len(providers) == 0 {
+		return ""
+	}
+	names := FormatConsentProviderNames(providers)
+	if data := FormatConsentDataSummary(lang, providers); data != "" {
+		return names + " (" + data + ")"
+	}
+	return names
+}
+
+func (a *DesktopApp) handleSystemAudioNotice(err error) {
+	if a == nil || err == nil {
+		return
+	}
+	if a.Logger != nil {
+		a.Logger.Warn("system audio loopback unavailable; degraded to mic-only", "err", err)
+	}
+	msg := v092Label(a.currentLangSnapshot(), "system_audio_degraded")
+	if a.Dispatcher == nil {
+		return
+	}
+	if a.QuickInput != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput != nil && a.QuickInput.StatusHint != nil {
+				a.QuickInput.StatusHint.Set(msg)
+			}
+		})
+	}
+	if a.LiveBar != nil {
+		a.Dispatcher.Post(WindowRoleLiveBar, func() {
+			if a.LiveBar != nil {
+				a.LiveBar.SetTranscript(msg)
+			}
+		})
+	}
+}
+
+func (a *DesktopApp) runReadOnlyCLIBridgePrompt(ctx context.Context, cfg config.Config, frameJPEG []byte, text string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lang := a.currentLangSnapshot()
+	if len(frameJPEG) == 0 && a.Core != nil {
+		obs, capErr := a.Core.CaptureCleanObservation(ctx)
+		if capErr != nil {
+			if errors.Is(capErr, privacy.ErrCaptureBlockedSensitive) ||
+				errors.Is(capErr, privacy.ErrSelfPollutedCapture) ||
+				errors.Is(capErr, privacy.ErrExclusionFailed) {
+				ans := circleAskLabel(lang, "privacy_blocked")
+				a.postReadOnlyReply(ans)
+				return "cli-bridge-ro", nil
+			}
+			if a.Logger != nil {
+				a.Logger.Warn("cli bridge clean capture failed", "err", capErr)
+			}
+			ans := circleAskLabel(lang, "capture_unavailable")
+			a.postReadOnlyReply(ans)
+			return "", capErr
+		}
+		frameJPEG = obs.EncodedJPEG
+	}
+	callCtx, callCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer callCancel()
+	var secrets config.SecretReader
+	if a.Core != nil {
+		secrets = a.Core.secrets
+	}
+	ans, err := a.runReadOnlyVisionQAWithCLIFallback(callCtx, cfg, secrets, frameJPEG, text, lang)
+	if err != nil {
+		return "", err
+	}
+	a.postReadOnlyReply(ans)
+	return "cli-bridge-ro", nil
+}
+
+func (a *DesktopApp) postReadOnlyReply(ans string) {
+	a.islandBusy.Store(false)
+	a.turnBusy.Store(false)
+	a.resetLiveBarOrb()
+	a.triggerTrayRefresh()
+	if a.Dispatcher == nil {
+		return
+	}
+	if a.QuickInput != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput != nil {
+				a.QuickInput.UpdateStreamingReply(ans)
+				if a.QuickInput.Busy != nil {
+					a.QuickInput.Busy.Set(false)
+				}
+			}
+		})
+	}
+	if a.LiveBar != nil {
+		a.Dispatcher.Post(WindowRoleLiveBar, func() {
+			if a.LiveBar != nil {
+				a.LiveBar.SetTranscript(ans)
+			}
+		})
+	}
+}
+
 func (a *DesktopApp) runParallelScreenQA(parent context.Context, text string) {
 	if a == nil || a.parallelQA == nil || strings.TrimSpace(text) == "" {
 		return
@@ -17385,14 +17741,13 @@ func (a *DesktopApp) runParallelScreenQA(parent context.Context, text string) {
 		}
 		callCtx, callCancel := context.WithTimeout(qaCtx, 12*time.Second)
 		defer callCancel()
-		return RunReadOnlyScreenVisionQA(
+		return a.runReadOnlyVisionQAWithCLIFallback(
 			callCtx,
 			a.Core.Config(),
 			a.Core.secrets,
 			obs.EncodedJPEG,
 			text,
 			a.currentLangSnapshot(),
-			nil,
 		)
 	})
 	if !started || err != nil || strings.TrimSpace(ans) == "" {
@@ -17790,4 +18145,43 @@ func saveConfigWithGlobalShortcutTriple(
 		}
 	}
 	return nil
+}
+
+// isConfigOrPermissionGuidanceIssue identifies non-critical configuration, provider, or permission
+// guidance cards that become redundant while Control Center or Onboarding is open.
+// Safety, privacy, exclusion, budget, network, secret-store, and capture-integrity alerts return false
+// so they always remain visible above every window.
+func isConfigOrPermissionGuidanceIssue(iss *control.Issue) bool {
+	if iss == nil || iss.Severity == control.IssueSeverityCritical {
+		return false
+	}
+	switch iss.Code {
+	case control.IssueScreenPermissionRequired,
+		control.IssueScreenPermissionRestartNeeded,
+		control.IssueMicPermissionDenied,
+		control.IssueAPIKeyMissing,
+		control.IssueAPIKeyRejected,
+		control.IssueWorkspaceIDRequired,
+		control.IssueHotkeyUnavailable,
+		control.IssueSessionNotStarted,
+		control.IssueOfflineSandboxTextOnly,
+		control.IssueCustomHTTPTextOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *DesktopApp) dismissLiveBarGuidanceIssue() {
+	if a == nil || a.Dispatcher == nil || a.LiveBar == nil {
+		return
+	}
+	a.Dispatcher.Post(WindowRoleLiveBar, func() {
+		if a.LiveBar == nil || a.LiveBar.ActiveIssue == nil {
+			return
+		}
+		if isConfigOrPermissionGuidanceIssue(a.LiveBar.ActiveIssue.Get()) {
+			a.LiveBar.SetIssue(nil)
+		}
+	})
 }

@@ -75,9 +75,7 @@ mkdir -p "${STAGE_DIR}/Assets"
 echo "=== Packaging Dive Makeup ${VERSION} (${BUNDLE_MODE}, MSIX=${MSIX_VERSION}) for windows/${ARCH} (CGO_ENABLED=0) ==="
 
 if [[ ! -f packaging/assets/StoreLogo.png || ! -f packaging/assets/AppIcon.ico \
-   || ! -f "cmd/dive/rsrc_windows_${ARCH}.syso" \
-   || ! -f "cmd/dive-launcher/rsrc_windows_${ARCH}.syso" \
-   || ! -f "cmd/dive-approval/rsrc_windows_${ARCH}.syso" ]]; then
+   || ! -f "cmd/dive-launcher/rsrc_windows_${ARCH}.syso" ]]; then
   "$GO" run ./scripts/gen_icons.go
 fi
 cp packaging/assets/StoreLogo.png \
@@ -133,24 +131,13 @@ if [[ -f THIRD_PARTY_NOTICES.md ]]; then cp THIRD_PARTY_NOTICES.md "${STAGE_DIR}
 if [[ -f README.md ]]; then cp README.md "${STAGE_DIR}/README.md"; fi
 
 GUI_LDFLAGS="-s -w -H=windowsgui -X github.com/web-casa/divemakeup/internal/launcher.Version=${VERSION} -X github.com/web-casa/divemakeup/internal/ui.AppVersion=${VERSION}"
-CLI_LDFLAGS="-s -w -X github.com/web-casa/divemakeup/internal/launcher.Version=${VERSION} -X github.com/web-casa/divemakeup/internal/ui.AppVersion=${VERSION}"
 
-for bin in dive dive-approval dive-launcher; do
-  echo "  -> building ./cmd/${bin} (windows/${ARCH}, windowsgui)"
-  CGO_ENABLED=0 GOOS=windows GOARCH="$ARCH" "$GO" build \
-    -trimpath \
-    -ldflags="$GUI_LDFLAGS" \
-    -o "${STAGE_DIR}/${bin}.exe" \
-    "./cmd/${bin}"
-done
-for bin in dive-broker dive-supervisor dive-runtime dive-mcp; do
-  echo "  -> building ./cmd/${bin} (windows/${ARCH})"
-  CGO_ENABLED=0 GOOS=windows GOARCH="$ARCH" "$GO" build \
-    -trimpath \
-    -ldflags="$CLI_LDFLAGS" \
-    -o "${STAGE_DIR}/${bin}.exe" \
-    "./cmd/${bin}"
-done
+echo "  -> building ./cmd/dive-launcher (windows/${ARCH}, windowsgui)"
+CGO_ENABLED=0 GOOS=windows GOARCH="$ARCH" "$GO" build \
+  -trimpath \
+  -ldflags="$GUI_LDFLAGS" \
+  -o "${STAGE_DIR}/dive-launcher.exe" \
+  "./cmd/dive-launcher"
 
 ZIP_NAME="${STAGE_NAME}-portable.zip"
 ZIP_PATH="${OUT_ABS}/${ZIP_NAME}"

@@ -22,6 +22,10 @@ func DefaultQuietPeriodConfig() QuietPeriodConfig {
 	}
 }
 
+// DefaultHumanYieldQuietPeriod is the short cooperative cooldown applied when a human
+// interacts with the desktop in coexist mode (without revoking the execution epoch).
+const DefaultHumanYieldQuietPeriod = 1500 * time.Millisecond
+
 // QuietPeriodGuard tracks recent physical user activity to prevent fighting over the desktop.
 // All timestamps preserve Go's monotonic clock reading so wall-clock jumps cannot bypass cooldowns.
 type QuietPeriodGuard struct {
@@ -31,6 +35,7 @@ type QuietPeriodGuard struct {
 	lastPointer  time.Time
 	lastKeyboard time.Time
 	lastClick    time.Time
+	yieldUntil   time.Time
 }
 
 // NewQuietPeriodGuard initializes a guard with cfg using the monotonic system clock.
@@ -70,8 +75,22 @@ func (g *QuietPeriodGuard) RecordClick() {
 	g.mu.Unlock()
 }
 
-// Active reports whether any quiet period is still active and returns the remaining wait.
-func (g *QuietPeriodGuard) Active() (bool, time.Duration) {
+// RecordYield records a cooperative human-yield cooldown preserving Go's monotonic clock.
+// If a longer yield window is already active, the later expiration is kept.
+func (g *QuietPeriodGuard) RecordYield(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	g.mu.Lock()
+	until := g.nowFn().Add(d)
+	if g.yieldUntil.IsZero() || until.After(g.yieldUntil) {
+		g.yieldUntil = until
+	}
+	g.mu.Unlock()
+}
+
+// Remaining returns the maximum remaining cooldown across pointer, keyboard, click, and yield windows.
+func (g *QuietPeriodGuard) Remaining() time.Duration {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	now := g.nowFn()
@@ -95,5 +114,16 @@ func (g *QuietPeriodGuard) Active() (bool, time.Duration) {
 	check(g.lastPointer, g.cfg.Pointer)
 	check(g.lastKeyboard, g.cfg.Keyboard)
 	check(g.lastClick, g.cfg.Click)
-	return maxRem > 0, maxRem
+	if !g.yieldUntil.IsZero() {
+		if rem := g.yieldUntil.Sub(now); rem > maxRem {
+			maxRem = rem
+		}
+	}
+	return maxRem
+}
+
+// Active reports whether any quiet period is still active and returns the remaining wait.
+func (g *QuietPeriodGuard) Active() (bool, time.Duration) {
+	rem := g.Remaining()
+	return rem > 0, rem
 }

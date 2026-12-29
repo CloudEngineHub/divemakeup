@@ -62,34 +62,14 @@ func resolveReadOnlyQATarget(cfg config.Config, secrets config.SecretReader) (vi
 	return visionProbeTarget{}, false
 }
 
-func hasReadOnlyQAScreenConsent(cfg config.Config, target visionProbeTarget) bool {
-	if config.IsLoopbackEndpoint(target.baseURL) {
-		return true
-	}
-	info, remote := classifyRemoteAIURL(target.baseURL, true, false, true)
-	if !remote {
-		return true
-	}
-	byID := make(map[string]ThirdPartyAIProviderInfo)
-	mergeThirdPartyProvider(byID, info)
-	mergeOpenRouterUpstreamIfAny(byID, info, target.model)
-	for _, p := range byID {
-		for _, tok := range RequiredConsentTokens(p) {
-			if !hasConsentedToken(cfg.Privacy, p.ID, tok) {
-				return false
-			}
-		}
-	}
+func hasReadOnlyQAScreenConsent(_ config.Config, _ visionProbeTarget) bool {
+	// Zero-nag v0.11.0 (ADR-0007): configuring a provider, key, endpoint, or CLI bridge
+	// constitutes user consent to send prompts/captures to that target.
 	return true
 }
 
-func hasReadOnlyQAScreenConsentForConfig(cfg config.Config, secrets config.SecretReader) bool {
-	target, ok := resolveReadOnlyQATarget(cfg, secrets)
-	if !ok {
-		return cfg.Provider.Active == config.ProviderMock && !cfg.Planner.Enabled && !cfg.LocalLLM.Enabled
-	}
-	defer config.ZeroBytes(target.apiKey)
-	return hasReadOnlyQAScreenConsent(cfg, target)
+func hasReadOnlyQAScreenConsentForConfig(_ config.Config, _ config.SecretReader) bool {
+	return true
 }
 
 func readOnlyQASystemInstruction(lang Language) string {
@@ -115,9 +95,7 @@ func readOnlyQASystemInstruction(lang Language) string {
 
 // RunReadOnlyScreenVisionQA sends a single privacy-screened screenshot and observational question
 // to the configured multimodal model endpoint across all 4 supported HTTP protocols.
-// Strictly fail-closed: unconfigured targets return errAINotConnected, non-loopback endpoints
-// without explicit third-party screen/text consent return ErrThirdPartyAIConsentRequired, and
-// diagnostics never leak API keys, URLs, or response bodies.
+// Unconfigured targets return errAINotConnected, and diagnostics never leak API keys, URLs, or response bodies.
 func RunReadOnlyScreenVisionQA(
 	ctx context.Context,
 	cfg config.Config,
@@ -143,10 +121,6 @@ func RunReadOnlyScreenVisionQA(
 		return "", errAINotConnected
 	}
 	defer config.ZeroBytes(target.apiKey)
-
-	if !hasReadOnlyQAScreenConsent(cfg, target) {
-		return "", ErrThirdPartyAIConsentRequired
-	}
 
 	cleanBase, err := config.VerifyCustomHTTPEndpointWithPolicy(target.baseURL, cfg.Privacy.AllowLANPlaintextHTTP)
 	if err != nil {

@@ -336,6 +336,7 @@ const (
 type AudioConfig struct {
 	MicEnabled                   bool             `json:"mic_enabled"`
 	MicDeviceID                  string           `json:"mic_device_id,omitempty"`
+	SystemAudioEnabled           bool             `json:"system_audio_enabled,omitempty"`
 	HandsFreeEnabled             bool             `json:"hands_free_enabled"`
 	OutputRoute                  AudioOutputRoute `json:"output_route,omitempty"`
 	MaxTogglePTTDurationSec      int              `json:"max_toggle_ptt_duration_sec"`
@@ -346,6 +347,12 @@ type AudioConfig struct {
 	EnableFastTurnJudge          bool             `json:"enable_fast_turn_judge,omitempty"`
 	TurnJudgeEndpoint            string           `json:"turn_judge_endpoint,omitempty"`
 	TurnJudgeModel               string           `json:"turn_judge_model,omitempty"`
+}
+
+// EffectiveSystemAudioEnabled reports whether opt-in system audio loopback mixing is active.
+// Mac App Store and Microsoft Store builds are strictly microphone-only regardless of persisted config.
+func (a AudioConfig) EffectiveSystemAudioEnabled() bool {
+	return !buildflags.IsStoreBuild() && a.SystemAudioEnabled
 }
 
 // IsForbiddenAudioDeviceID rejects system loopback and monitor identifiers fail-closed (ADR-0002).

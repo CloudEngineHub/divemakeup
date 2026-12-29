@@ -270,6 +270,8 @@ func main() {
 	goos := flag.String("goos", "", "Target GOOS")
 	goarch := flag.String("goarch", "", "Target GOARCH")
 	mode := flag.String("mode", "readonly-ffi", "Check mode: readonly-ffi, pure-core, mygo-ui-allowlist, or uiclient-readonly")
+	store := flag.Bool("store", false, "Enforce Store channel restrictions (e.g. forbid SystemAudio/KindSystem) in mygo-ui-allowlist mode")
+	tags := flag.String("tags", "", "Comma-separated Go build tags to evaluate")
 	selfTest := flag.Bool("self-test", false, "Run built-in negative self-tests for the AST checker")
 	flag.Parse()
 
@@ -298,6 +300,13 @@ func main() {
 	}
 	if *goarch != "" {
 		bctx.GOARCH = *goarch
+	}
+	if *tags != "" {
+		for _, t := range strings.Split(*tags, ",") {
+			if trimmed := strings.TrimSpace(t); trimmed != "" {
+				bctx.BuildTags = append(bctx.BuildTags, trimmed)
+			}
+		}
 	}
 
 	var violations []string
@@ -344,7 +353,7 @@ func main() {
 			case "pure-core":
 				violations = append(violations, inspectPureCoreFile(fset, f, consts)...)
 			case "mygo-ui-allowlist":
-				violations = append(violations, inspectMyGoUIAllowlistFile(fset, f, consts)...)
+				violations = append(violations, inspectMyGoUIAllowlistFile(fset, f, consts, *store)...)
 			case "uiclient-readonly":
 				violations = append(violations, inspectUIClientReadOnlyFile(fset, f, consts)...)
 			default:
@@ -475,11 +484,13 @@ var forbiddenReadOnlyFSFuncs = map[string]struct{}{
 	"WriteFile":  {},
 	"Create":     {},
 	"CreateTemp": {},
+	"OpenFile":   {},
 	"Remove":     {},
 	"RemoveAll":  {},
 	"Rename":     {},
 	"Mkdir":      {},
 	"MkdirAll":   {},
+	"MkdirTemp":  {},
 	"Truncate":   {},
 	"Chmod":      {},
 	"Chown":      {},
@@ -1006,7 +1017,7 @@ var forbiddenMyGoCapabilities = map[string]struct{}{
 	"Location":        {},
 }
 
-func inspectMyGoUIAllowlistFile(fset *token.FileSet, f *ast.File, consts map[string]string) []string {
+func inspectMyGoUIAllowlistFile(fset *token.FileSet, f *ast.File, consts map[string]string, store bool) []string {
 	var errs []string
 	mygoAliases := make(map[string]string) // local package identifier -> import path
 
@@ -1046,18 +1057,27 @@ func inspectMyGoUIAllowlistFile(fset *token.FileSet, f *ast.File, consts map[str
 		case *ast.SelectorExpr:
 			if xIdent, ok := node.X.(*ast.Ident); ok {
 				if _, isMyGo := mygoAliases[xIdent.Name]; isMyGo {
+					if node.Sel.Name == "KindSystem" && !store {
+						break
+					}
 					if _, bad := forbiddenMyGoCapabilities[node.Sel.Name]; bad {
 						pos := fset.Position(node.Pos())
-						errs = append(errs, fmt.Sprintf("%s: Gate2d forbids MyGo capability %s.%s in M1 read-only mode", pos, xIdent.Name, node.Sel.Name))
+						if node.Sel.Name == "KindSystem" {
+							errs = append(errs, fmt.Sprintf("%s: Gate2d forbids MyGo capability %s.%s in Store build", pos, xIdent.Name, node.Sel.Name))
+						} else {
+							errs = append(errs, fmt.Sprintf("%s: Gate2d forbids MyGo capability %s.%s in M1 read-only mode", pos, xIdent.Name, node.Sel.Name))
+						}
 					}
 				}
 			}
 		case *ast.AssignStmt:
-			// Forbid imperative assignment to .SystemAudio (e.g. opts.SystemAudio = true or variable; Pi P1-6).
-			for _, lhs := range node.Lhs {
-				if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "SystemAudio" {
-					pos := fset.Position(sel.Pos())
-					errs = append(errs, fmt.Sprintf("%s: Gate2d forbids assigning SystemAudio field imperatively in M1", pos))
+			// Forbid imperative assignment to .SystemAudio in Store builds (e.g. opts.SystemAudio = true or variable; Pi P1-6).
+			if store {
+				for _, lhs := range node.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "SystemAudio" {
+						pos := fset.Position(sel.Pos())
+						errs = append(errs, fmt.Sprintf("%s: Gate2d forbids assigning SystemAudio field imperatively in Store build", pos))
+					}
 				}
 			}
 		case *ast.CompositeLit:
@@ -1073,10 +1093,12 @@ func inspectMyGoUIAllowlistFile(fset *token.FileSet, f *ast.File, consts map[str
 				}
 			}
 		case *ast.KeyValueExpr:
-			if kIdent, ok := node.Key.(*ast.Ident); ok && kIdent.Name == "SystemAudio" {
-				if vIdent, ok := node.Value.(*ast.Ident); !ok || vIdent.Name != "false" {
-					pos := fset.Position(node.Pos())
-					errs = append(errs, fmt.Sprintf("%s: Gate2d requires SystemAudio: false in M1 (got non-false value)", pos))
+			if store {
+				if kIdent, ok := node.Key.(*ast.Ident); ok && kIdent.Name == "SystemAudio" {
+					if vIdent, ok := node.Value.(*ast.Ident); !ok || vIdent.Name != "false" {
+						pos := fset.Position(node.Pos())
+						errs = append(errs, fmt.Sprintf("%s: Gate2d requires SystemAudio: false in Store build (got non-false value)", pos))
+					}
 				}
 			}
 		}
@@ -1224,6 +1246,7 @@ func runSelfTests() error {
 	cases := []struct {
 		name        string
 		mode        string
+		store       bool
 		src         string
 		wantFailure bool
 	}{
@@ -1348,50 +1371,100 @@ func runSelfTests() error {
 			wantFailure: true,
 		},
 		{
-			name:        "gate2d_forbids_audiocapture_system_audio_true",
+			name:        "gate2d_store_forbids_audiocapture_system_audio_true",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { _ = audiocapture.Options{SystemAudio: true} }`,
 			wantFailure: true,
 		},
 		{
-			name:        "gate2d_forbids_audiocapture_kind_system",
+			name:        "gate2d_store_forbids_audiocapture_kind_system",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { _ = audiocapture.KindSystem }`,
+			wantFailure: true,
+		},
+		{
+			name:        "gate2d_direct_allows_audiocapture_system_audio_true",
+			mode:        "mygo-ui-allowlist",
+			store:       false,
+			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { _ = audiocapture.Options{SystemAudio: true} }`,
+			wantFailure: false,
+		},
+		{
+			name:        "gate2d_direct_allows_audiocapture_kind_system",
+			mode:        "mygo-ui-allowlist",
+			store:       false,
+			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { _ = audiocapture.KindSystem }`,
+			wantFailure: false,
+		},
+		{
+			name:        "gate2d_direct_allows_assign_system_audio",
+			mode:        "mygo-ui-allowlist",
+			store:       false,
+			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { var o audiocapture.Options; o.SystemAudio = true }`,
+			wantFailure: false,
+		},
+		{
+			name:        "gate2d_direct_still_forbids_mygo_shell",
+			mode:        "mygo-ui-allowlist",
+			store:       false,
+			src:         `package p; import "github.com/egoist/mygo"; func f() { _ = mygo.Shell }`,
+			wantFailure: true,
+		},
+		{
+			name:        "gate2d_direct_still_forbids_mygo_clipboard",
+			mode:        "mygo-ui-allowlist",
+			store:       false,
+			src:         `package p; import m "github.com/egoist/mygo"; func f() { _ = m.Clipboard }`,
+			wantFailure: true,
+		},
+		{
+			name:        "gate2d_direct_still_forbids_positional_audiocapture_options",
+			mode:        "mygo-ui-allowlist",
+			store:       false,
+			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { _ = audiocapture.Options{"", true} }`,
 			wantFailure: true,
 		},
 		{
 			name:        "gate2d_forbids_unallowlisted_mygo_plugin",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import _ "github.com/egoist/mygo/plugins/automation"`,
 			wantFailure: true,
 		},
 		{
 			name:        "gate2d_forbids_os_exec_in_ui",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import "os/exec"; func f() { _ = exec.Command("open") }`,
 			wantFailure: true,
 		},
 		{
 			name:        "gate2d_forbids_dot_import_mygo",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import . "github.com/egoist/mygo"; func f() { _ = Shell }`,
 			wantFailure: true,
 		},
 		{
-			name:        "gate2d_forbids_assign_system_audio",
+			name:        "gate2d_store_forbids_assign_system_audio",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { var o audiocapture.Options; o.SystemAudio = true }`,
 			wantFailure: true,
 		},
 		{
-			name:        "gate2d_forbids_positional_audiocapture_options",
+			name:        "gate2d_store_forbids_positional_audiocapture_options",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import "github.com/egoist/mygo/plugins/audiocapture"; func f() { _ = audiocapture.Options{"", true} }`,
 			wantFailure: true,
 		},
 		{
-			name:        "gate2d_allows_approved_mygo_readonly_surface",
+			name:        "gate2d_store_allows_approved_mygo_readonly_surface",
 			mode:        "mygo-ui-allowlist",
+			store:       true,
 			src:         `package p; import ("github.com/egoist/mygo"; "github.com/egoist/mygo/plugins/audiocapture"; "github.com/egoist/mygo/plugins/permissionflow"); func f() { _ = mygo.Screen; _ = audiocapture.Options{SystemAudio: false}; _ = permissionflow.ScreenRecording }`,
 			wantFailure: false,
 		},
@@ -1492,6 +1565,18 @@ func runSelfTests() error {
 			wantFailure: true,
 		},
 		{
+			name:        "readonly_ffi_forbids_os_openfile",
+			mode:        "readonly-ffi",
+			src:         `package p; import "os"; func f() { _, _ = os.OpenFile("/tmp/x", os.O_CREATE|os.O_WRONLY, 0o600) }`,
+			wantFailure: true,
+		},
+		{
+			name:        "readonly_ffi_forbids_os_mkdirtemp",
+			mode:        "readonly-ffi",
+			src:         `package p; import "os"; func f() { _, _ = os.MkdirTemp("", "dive-*") }`,
+			wantFailure: true,
+		},
+		{
 			name:        "readonly_ffi_forbids_os_create_alias",
 			mode:        "readonly-ffi",
 			src:         `package p; import myos "os"; func f() { _, _ = myos.Create("/tmp/x") }`,
@@ -1566,7 +1651,7 @@ func runSelfTests() error {
 		case "pure-core":
 			violations = inspectPureCoreFile(fset, f, consts)
 		case "mygo-ui-allowlist":
-			violations = inspectMyGoUIAllowlistFile(fset, f, consts)
+			violations = inspectMyGoUIAllowlistFile(fset, f, consts, tc.store)
 		case "uiclient-readonly":
 			violations = inspectUIClientReadOnlyFile(fset, f, consts)
 		default:

@@ -227,29 +227,15 @@ func TestV0713Issue23WaylandDoctorFractional125BlackBox(t *testing.T) {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 	binDir := t.TempDir()
-	for _, target := range []struct {
-		name string
-		pkg  string
-	}{
-		{name: "dive-launcher", pkg: "./cmd/dive-launcher"},
-		{name: "dive", pkg: "./cmd/dive"},
-	} {
-		outPath := filepath.Join(binDir, target.name)
-		buildCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		cmd := exec.CommandContext(buildCtx, "go", "build", "-o", outPath, target.pkg)
-		cmd.Dir = repoRoot
-		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0")
-		out, bErr := cmd.CombinedOutput()
-		cancel()
-		if bErr != nil {
-			t.Fatalf("build %s failed: %v\n%s", target.pkg, bErr, string(out))
-		}
-	}
-	// DiscoverSiblingBinaries checks presence of all sibling regular files before delegating --doctor.
-	for _, sibling := range []string{"dive-broker", "dive-approval", "dive-supervisor", "dive-runtime", "dive-mcp"} {
-		if err := os.WriteFile(filepath.Join(binDir, sibling), []byte{}, 0o755); err != nil {
-			t.Fatalf("write stub sibling %s: %v", sibling, err)
-		}
+	outPath := filepath.Join(binDir, "dive-launcher")
+	buildCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	buildCmd := exec.CommandContext(buildCtx, "go", "build", "-o", outPath, "./cmd/dive-launcher")
+	buildCmd.Dir = repoRoot
+	buildCmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0")
+	out, bErr := buildCmd.CombinedOutput()
+	cancel()
+	if bErr != nil {
+		t.Fatalf("build ./cmd/dive-launcher failed: %v\n%s", bErr, string(out))
 	}
 
 	runtimeDir, displayName := startMockKWin125WaylandSocket(t)

@@ -3,13 +3,9 @@ package launcher
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/domain"
@@ -183,116 +179,27 @@ func TestOrchestratorWindowLockAndLocalSTTIntentRouting(t *testing.T) {
 		return
 	}
 
-	// Spin up an in-process mock broker IPC server to verify RoleLauncher set_window_lock forwarding
-	// and WindowLock* status propagation.
-	mockSock := filepath.Join(rtDir, "mb.sock")
-	auth := ipc.NewAuthenticator(30 * time.Second)
-	secret, err := auth.RegisterPrincipal("launcher-mock", domain.RoleLauncher, ipc.PeerIdentity{
-		PID:        os.Getpid(),
-		BinaryPath: orch.launcherBin,
-	})
-	if err != nil {
-		t.Fatalf("RegisterPrincipal: %v", err)
-	}
-
-	var (
-		lockMu     sync.Mutex
-		lockOn     bool
-		lockWinID  string
-		lockAppLbl string
-	)
-	srv, err := ipc.NewServer(ipc.ServerConfig{
-		SocketPath:    mockSock,
-		Authenticator: auth,
-		PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) {
-			return ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: orch.launcherBin}, nil
-		},
-		Handler: func(_ context.Context, peer ipc.VerifiedPrincipal, msgType string, payload []byte) (any, error) {
-			if peer.Role != domain.RoleLauncher {
-				return nil, ipc.ErrForbiddenRole
-			}
-			switch msgType {
-			case ipc.MsgSetWindowLock:
-				var req ipc.SetWindowLockRequest
-				if err := json.Unmarshal(payload, &req); err != nil {
-					return nil, err
-				}
-				lockMu.Lock()
-				lockOn = req.Enabled
-				if req.Enabled {
-					lockWinID = "win-42"
-					lockAppLbl = "Figma"
-				} else {
-					lockWinID = ""
-					lockAppLbl = ""
-				}
-				resp := ipc.SetWindowLockResponse{
-					WindowLockEnabled: lockOn,
-					LockedWindowID:    lockWinID,
-					LockedAppLabel:    lockAppLbl,
-				}
-				lockMu.Unlock()
-				return resp, nil
-			case ipc.MsgBrokerStatus:
-				lockMu.Lock()
-				resp := ipc.BrokerStatusResponse{
-					ApprovalReady:     true,
-					WindowLockEnabled: lockOn,
-					LockedWindowID:    lockWinID,
-					LockedAppLabel:    lockAppLbl,
-				}
-				lockMu.Unlock()
-				return resp, nil
-			case ipc.MsgBrokerShutdown:
-				return ipc.BrokerShutdownResponse{Cleaned: true}, nil
-			case ipc.MsgResetSessionTaint:
-				return map[string]any{"ok": true}, nil
-			default:
-				return nil, ipc.ErrForbiddenRole
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewServer mock broker: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
-
-	bc, err := ipc.Dial(context.Background(), mockSock, "launcher-mock", secret)
-	if err != nil {
-		t.Fatalf("Dial mock broker: %v", err)
-	}
+	// Attach a real in-process HostedBroker to verify set_window_lock forwarding and status fields.
+	hb := startTestHostedBroker(t, rtDir, binDir, "standard")
 	orch.mu.Lock()
 	orch.mode = "controlled_exec"
-	orch.brokerClient = bc
+	orch.hostedBroker = hb
 	orch.mu.Unlock()
 
-	lockResp, err := callIntent(ipc.UserIntentRequest{Action: "set_window_lock", WindowLockEnabled: true})
-	if err != nil {
-		t.Fatalf("set_window_lock(true) failed: %v", err)
-	}
-	if !lockResp.WindowLockEnabled || lockResp.LockedWindowID != "win-42" || lockResp.LockedAppLabel != "Figma" {
-		t.Fatalf("unexpected set_window_lock response: %+v", lockResp)
-	}
-
 	stResp, err = callIntent(ipc.UserIntentRequest{Action: "status"})
-	if err != nil {
-		t.Fatalf("status with broker failed: %v", err)
+	if err != nil || !stResp.BrokerReady {
+		t.Fatalf("status with in-process broker failed: st=%+v err=%v", stResp, err)
 	}
-	if !stResp.WindowLockEnabled || stResp.LockedWindowID != "win-42" || stResp.LockedAppLabel != "Figma" {
-		t.Fatalf("expected status to include window lock state, got %+v", stResp)
-	}
-
 	unlockResp, err := callIntent(ipc.UserIntentRequest{Action: "set_window_lock", WindowLockEnabled: false})
 	if err != nil {
 		t.Fatalf("set_window_lock(false) failed: %v", err)
 	}
-	if unlockResp.WindowLockEnabled || unlockResp.LockedWindowID != "" {
-		t.Fatalf("expected unlocked response, got %+v", unlockResp)
+	if unlockResp.WindowLockEnabled || unlockResp.LockedWindowID != "" || !unlockResp.BrokerReady {
+		t.Fatalf("expected unlocked response with BrokerReady=true, got %+v", unlockResp)
 	}
 
-	_ = bc.Close()
 	orch.mu.Lock()
-	orch.brokerClient = nil
+	orch.hostedBroker = nil
 	orch.mode = "tutor"
 	orch.mu.Unlock()
 }

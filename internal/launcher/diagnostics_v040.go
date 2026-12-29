@@ -129,7 +129,7 @@ func probeLinuxWaylandPortal() bool {
 	return false
 }
 
-// RunDoctorReport executes strictly read-only environment and sibling-binary diagnostics
+// RunDoctorReport executes strictly read-only environment and unified-binary diagnostics
 // (zero filesystem mutation; Pi P2-9) with exact 1-line fix commands for every failing check.
 func RunDoctorReport() DoctorReport {
 	rep := DoctorReport{
@@ -140,20 +140,20 @@ func RunDoctorReport() DoctorReport {
 		AllOK:       true,
 	}
 
-	// 1. Sibling binary verification (strictly read-only).
-	if bins, err := DiscoverSiblingBinaries(""); err != nil {
+	// 1. Unified single-binary verification (strictly read-only).
+	if exe, err := ResolveUnifiedBinary(""); err != nil {
 		rep.AllOK = false
 		rep.Checks = append(rep.Checks, DoctorCheck{
-			ID:         "sibling_binaries",
+			ID:         "unified_binary",
 			OK:         false,
 			Detail:     telemetry.RedactUserHomePath(err.Error()),
 			FixCommand: "make build-all # or reinstall the official Dive Makeup package",
 		})
 	} else {
 		rep.Checks = append(rep.Checks, DoctorCheck{
-			ID:     "sibling_binaries",
+			ID:     "unified_binary",
 			OK:     true,
-			Detail: "verified sibling binaries in " + telemetry.RedactUserHomePath(bins.Dir),
+			Detail: "verified unified binary " + telemetry.RedactUserHomePath(exe),
 		})
 	}
 

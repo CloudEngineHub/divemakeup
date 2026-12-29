@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (strict semver X.Y.Z or X.Y.Z-rc.1)"
         required: true
-        default: "0.10.2"
+        default: "0.11.0"
       require_macos_signing:
         description: "Fail closed if Apple Developer ID signing or notarization is unavailable"
         required: false
@@ -376,7 +376,7 @@ jobs:
           SIGNING_WEB_URL: ${{ steps.signpath_submit.outputs.signing-request-web-url }}
         run: |
           Write-Host "SignPath signing request URL: $env:SIGNING_WEB_URL"
-          $expectedBins = @("dive.exe", "dive-approval.exe", "dive-launcher.exe", "dive-broker.exe", "dive-supervisor.exe", "dive-runtime.exe", "dive-mcp.exe")
+          $expectedBins = @("dive-launcher.exe")
           $verifiedDir = Join-Path $env:RUNNER_TEMP "verified-signed-exes"
           if (Test-Path $verifiedDir) { Remove-Item -Recurse -Force $verifiedDir }
           New-Item -ItemType Directory -Force -Path $verifiedDir | Out-Null

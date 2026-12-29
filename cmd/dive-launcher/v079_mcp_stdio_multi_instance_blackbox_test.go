@@ -20,25 +20,36 @@ import (
 	"github.com/web-casa/divemakeup/internal/broker"
 	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/ipc"
-	"github.com/web-casa/divemakeup/internal/platform/mock"
-	"github.com/web-casa/divemakeup/internal/ports"
+	"github.com/web-casa/divemakeup/internal/mcphost"
+	"github.com/web-casa/divemakeup/internal/runtimehost"
 	"github.com/web-casa/divemakeup/internal/store"
 )
 
-// TestConcurrentMCPStdioSubprocessesBlackBox verifies AGENTS.md §6.4 / Issue #16:
-//  1. Part A spawns 3 concurrent `dive-launcher --mcp-stdio --accept-execution-consent`
-//     real 7-binary installations sharing a single user HOME/data/config directory
-//     (without --data-dir). Every instance must open its isolated `<runtimeDir>/state`
-//     SQLite WAL store, bind its AF_UNIX socket, and authenticate RoleLauncher
-//     concurrently with zero `SQLITE_BUSY` / `database is locked` collisions (and complete
-//     full MCP JSON-RPC `initialize` + `tools/list` whenever OS input monitoring is available).
-//  2. Part B unconditionally spawns 3 concurrent `dive-mcp` subprocesses over real AF_UNIX
-//     IPC + one-shot 0600 tickets against 3 live `broker.NewDaemon` + SQLite stores,
-//     verifying full concurrent MCP JSON-RPC `initialize` (`serverInfo.version == "0.7.12"`)
-//     and `tools/list` even on headless CI runners without `/dev/input` or TCC grants.
+func TestMain(m *testing.M) {
+	switch os.Getenv("DIVEMAKEUP_BB_HELPER") {
+	case "mcp":
+		os.Exit(mcphost.RunCLI([]string{"-ticket-pointer", os.Getenv("DIVEMAKEUP_BB_TICKET_PTR")}))
+	case "runtime":
+		os.Exit(runtimehost.RunCLI([]string{"-ticket-file", os.Getenv("DIVEMAKEUP_BB_TICKET_FILE"), "-proposal-file", "-"}))
+	}
+	os.Exit(m.Run())
+}
+
+// TestConcurrentMCPStdioSubprocessesBlackBox verifies ADR-0007 unified single-binary & AGENTS.md §6.4:
+//  1. Part A builds ONLY `./cmd/dive-launcher` and spawns 3 concurrent `dive-launcher --mcp-stdio`
+//     subprocesses WITHOUT `--accept-execution-consent`, sharing a single user HOME/data/config
+//     directory (without --data-dir). Every instance must open its isolated `<runtimeDir>/state`
+//     SQLite WAL store and bind its AF_UNIX socket concurrently with zero `SQLITE_BUSY` /
+//     `database is locked` collisions (and complete full MCP JSON-RPC `initialize` + `tools/list`
+//     + `divemakeup_propose_action` whenever OS input monitoring is available).
+//  2. Part B unconditionally spawns 3 concurrent `mcphost.RunCLI` subprocesses over real AF_UNIX
+//     IPC + one-shot 0600 tickets against 3 live `broker.NewDaemon` + SQLite stores, verifying
+//     `serverInfo.version == "0.11.0"`, `tools/list` contains `divemakeup_propose_action`, 1-call
+//     `divemakeup_propose_action` with ONLY `{"kind": "move", "x": 100, "y": 100}` succeeds
+//     end-to-end, AND `dive-launcher --internal-supervisor -recover-ledger` executes cleanly.
 func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 	if testing.Short() {
-		t.Skip("skipping multi-binary subprocess black-box test in -short mode")
+		t.Skip("skipping single-binary subprocess black-box test in -short mode")
 	}
 
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
@@ -51,35 +62,20 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 		ext = ".exe"
 	}
 
-	buildTargets := []struct {
-		name string
-		pkg  string
-	}{
-		{name: "dive" + ext, pkg: "./cmd/dive"},
-		{name: "dive-launcher" + ext, pkg: "./cmd/dive-launcher"},
-		{name: "dive-broker" + ext, pkg: "./cmd/dive-broker"},
-		{name: "dive-approval" + ext, pkg: "./cmd/dive-approval"},
-		{name: "dive-supervisor" + ext, pkg: "./cmd/dive-supervisor"},
-		{name: "dive-runtime" + ext, pkg: "./cmd/dive-runtime"},
-		{name: "dive-mcp" + ext, pkg: "./cmd/dive-mcp"},
-	}
-
-	for _, target := range buildTargets {
-		outPath := filepath.Join(binDir, target.name)
-		buildCtx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-		cmd := exec.CommandContext(buildCtx, "go", "build", "-o", outPath, target.pkg)
-		cmd.Dir = repoRoot
-		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0")
-		out, bErr := cmd.CombinedOutput()
-		cancel()
-		if bErr != nil {
-			t.Fatalf("build %s failed: %v\n%s", target.pkg, bErr, string(out))
-		}
+	launcherBin := filepath.Join(binDir, "dive-launcher"+ext)
+	buildCtx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	cmd := exec.CommandContext(buildCtx, "go", "build", "-o", launcherBin, "./cmd/dive-launcher")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0")
+	out, bErr := cmd.CombinedOutput()
+	cancel()
+	if bErr != nil {
+		t.Fatalf("build ./cmd/dive-launcher failed: %v\n%s", bErr, string(out))
 	}
 
 	const instances = 3
 
-	t.Run("PartA_ConcurrentLauncherMCPStdioStateIsolation", func(t *testing.T) {
+	t.Run("PartA_ConcurrentLauncherMCPStdioZeroFlagIsolation", func(t *testing.T) {
 		sharedHome := t.TempDir()
 		sharedData := filepath.Join(sharedHome, "data")
 		sharedCfg := filepath.Join(sharedHome, "config")
@@ -90,7 +86,6 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 			}
 		}
 
-		launcherBin := filepath.Join(binDir, "dive-launcher"+ext)
 		var startBarrier sync.WaitGroup
 		startBarrier.Add(1)
 		var wg sync.WaitGroup
@@ -103,7 +98,7 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 				defer cancel()
 
-				cmd := exec.CommandContext(ctx, launcherBin, "--mcp-stdio", "--accept-execution-consent")
+				cmd := exec.CommandContext(ctx, launcherBin, "--mcp-stdio")
 				cmd.Dir = sharedHome
 				cmd.Env = append(
 					os.Environ(),
@@ -151,21 +146,24 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 				defer waitCmd()
 
 				if err := verifyMCPStdioRoundTrip(stdin, stdout, instanceID); err != nil {
-					// Wait for the subprocess and its stderr pipe drain to finish before inspecting stderr.
 					waitCmd()
 					errText := stderr.String()
 					lowerErr := strings.ToLower(errText)
-					if strings.Contains(lowerErr, "database is locked") || strings.Contains(lowerErr, "sqlite_busy") {
+					if strings.Contains(lowerErr, "database is locked") || strings.Contains(lowerErr, "sqlite_busy") || strings.Contains(lowerErr, "store locked") {
 						errs <- fmt.Errorf("instance %d hit SQLite lock contention: %s", instanceID, errText)
 						return
 					}
+					if strings.Contains(lowerErr, "--accept-execution-consent") {
+						errs <- fmt.Errorf("instance %d unexpectedly demanded legacy --accept-execution-consent: %s", instanceID, errText)
+						return
+					}
 					// On headless CI runners without `/dev/input` `input` group or macOS TCC Accessibility,
-					// dive-broker must STILL get completely past SQLite store.Open + AF_UNIX bind +
-					// RoleLauncher pipe bootstrap before failing closed exclusively on OS input permissions.
+					// in-process brokerhost must still get completely past SQLite store.Open + AF_UNIX bind
+					// before failing closed exclusively on OS input permissions at takeover watcher startup.
 					isHeadlessInputGate := strings.Contains(errText, "linux_input_monitoring_required") ||
 						strings.Contains(errText, "macos_accessibility_required") ||
 						strings.Contains(errText, "SetWindowsHookEx")
-					reachedPostSQLiteBootstrap := strings.Contains(errText, "registered sole verified RoleLauncher via inherited pipe")
+					reachedPostSQLiteBootstrap := strings.Contains(errText, "brokerhost: takeover watcher failed to start")
 					if isHeadlessInputGate && reachedPostSQLiteBootstrap {
 						return
 					}
@@ -173,7 +171,7 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 					return
 				}
 				lowerErr := strings.ToLower(stderr.String())
-				if strings.Contains(lowerErr, "database is locked") || strings.Contains(lowerErr, "sqlite_busy") {
+				if strings.Contains(lowerErr, "database is locked") || strings.Contains(lowerErr, "sqlite_busy") || strings.Contains(lowerErr, "store locked") {
 					errs <- fmt.Errorf("instance %d hit SQLite lock contention in stderr: %s", instanceID, stderr.String())
 				}
 			}(idx)
@@ -189,13 +187,25 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 		}
 	})
 
-	t.Run("PartB_ConcurrentDiveMCPSubprocessesOverLiveBrokerIPC", func(t *testing.T) {
-		mcpBin := filepath.Join(binDir, "dive-mcp"+ext)
-		resolvedMCPBin := mcpBin
-		if r, rErr := filepath.EvalSymlinks(mcpBin); rErr == nil && r != "" {
-			resolvedMCPBin = filepath.Clean(r)
+	t.Run("PartB_ConcurrentMCPOneCallProposeAndInternalSupervisor", func(t *testing.T) {
+		selfExe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
 		}
-		resolvedBinDir := filepath.Dir(resolvedMCPBin)
+		resolvedSelfExe := v0710CanonicalPath(t, selfExe)
+		resolvedBinDir := filepath.Dir(resolvedSelfExe)
+		sampleJPEG := makeV0710TestJPEG(t, 160, 120)
+
+		// Verify unified binary --internal-supervisor executes cleanly before normal flag parsing.
+		supDir := t.TempDir()
+		supSnap := filepath.Join(supDir, "missing-ledger.json")
+		supCtx, supCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		supCmd := exec.CommandContext(supCtx, launcherBin, "--internal-supervisor", "-ledger-snapshot", supSnap, "-session-id", "bb-sup-check", "-recover-ledger")
+		supOut, supErr := supCmd.CombinedOutput()
+		supCancel()
+		if supErr != nil {
+			t.Fatalf("dive-launcher --internal-supervisor failed: %v\n%s", supErr, string(supOut))
+		}
 
 		var startBarrier sync.WaitGroup
 		startBarrier.Add(1)
@@ -231,8 +241,8 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 				}
 				defer func() { _ = st.Close() }()
 
+				sessionID := fmt.Sprintf("bb-mcp-%d", instanceID)
 				epochs := domain.NewEpochController()
-				obs := mock.NewObserver(time.Now)
 				sockPath := filepath.Join(rtDir, "b.sock")
 				daemon, dErr := broker.NewDaemon(broker.DaemonConfig{
 					SocketPath:    sockPath,
@@ -240,16 +250,29 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 					AllowedBinDir: resolvedBinDir,
 					TicketDir:     filepath.Join(rtDir, "t"),
 					BrokerConfig: broker.Config{
-						SessionID: fmt.Sprintf("bb-mcp-%d", instanceID),
+						SessionID: sessionID,
 						Epochs:    epochs,
-						Ledger:    broker.NewInputLedger(fmt.Sprintf("bb-mcp-%d", instanceID), epochs.Current(), filepath.Join(rtDir, "state", "ledger.json")),
+						Ledger:    broker.NewInputLedger(sessionID, epochs.Current(), filepath.Join(rtDir, "state", "ledger.json")),
 						Executor:  noopBrokerExecutor{},
-						Verifier: func(ctx context.Context, _ domain.ActionProposal) (domain.ObservationSnapshot, error) {
-							return obs.Capture(ctx, ports.CaptureRequest{
-								SessionID: fmt.Sprintf("bb-mcp-%d", instanceID),
-								Epoch:     epochs.Current(),
-								ShareMode: domain.ShareFollowActive,
-							})
+						Verifier: func(_ context.Context, p domain.ActionProposal) (domain.ObservationSnapshot, error) {
+							return domain.ObservationSnapshot{
+								ObservationID:   p.ObservationID,
+								SessionID:       sessionID,
+								Epoch:           epochs.Current(),
+								DisplayRevision: 1,
+								TargetRevision:  1,
+								CapturedAt:      time.Now(),
+								EncodedJPEG:     sampleJPEG,
+								ActiveWindow: domain.WindowIdentity{
+									WindowID:             fmt.Sprintf("win-bb-%d", instanceID),
+									PID:                  4200 + instanceID,
+									ProcessStartUnixNano: 1234567,
+									AppID:                "com.example.App",
+									Title:                "BB Workspace",
+									Integrity:            domain.IntegrityMedium,
+									Bounds:               domain.Rect{X: 0, Y: 0, Width: 1280, Height: 800},
+								},
+							}, nil
 						},
 					},
 				})
@@ -263,7 +286,8 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 				defer cancel()
 				ptrPath := filepath.Join(rtDir, fmt.Sprintf("mcp-ptr-%d.ptr", instanceID))
-				cmd := exec.CommandContext(ctx, resolvedMCPBin, "-ticket-pointer", ptrPath)
+				cmd := exec.CommandContext(ctx, resolvedSelfExe)
+				cmd.Env = append(os.Environ(), "DIVEMAKEUP_BB_HELPER=mcp", "DIVEMAKEUP_BB_TICKET_PTR="+ptrPath)
 				stdin, err := cmd.StdinPipe()
 				if err != nil {
 					errs <- fmt.Errorf("instance %d stdin pipe: %w", instanceID, err)
@@ -279,7 +303,7 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 
 				startBarrier.Wait()
 				if err := cmd.Start(); err != nil {
-					errs <- fmt.Errorf("instance %d start dive-mcp: %w", instanceID, err)
+					errs <- fmt.Errorf("instance %d start mcphost helper: %w", instanceID, err)
 					return
 				}
 				defer func() {
@@ -296,7 +320,7 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 				principalID := fmt.Sprintf("mcp-bb-%d", instanceID)
 				secret, regErr := daemon.Authenticator().RegisterPrincipalWithTTL(principalID, domain.RoleMCP, ipc.PeerIdentity{
 					PID:        cmd.Process.Pid,
-					BinaryPath: resolvedMCPBin,
+					BinaryPath: resolvedSelfExe,
 				}, ipc.DefaultTicketTTL)
 				if regErr != nil {
 					errs <- fmt.Errorf("instance %d register MCP principal: %w", instanceID, regErr)
@@ -320,7 +344,7 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 					return
 				}
 
-				if err := verifyMCPStdioRoundTrip(stdin, stdout, instanceID); err != nil {
+				if err := verifyMCPStdioAndOneCallPropose(stdin, stdout, instanceID); err != nil {
 					errs <- fmt.Errorf("instance %d MCP round-trip failed: %w (stderr=%s)", instanceID, err, stderr.String())
 				}
 			}(idx)
@@ -338,6 +362,14 @@ func TestConcurrentMCPStdioSubprocessesBlackBox(t *testing.T) {
 }
 
 func verifyMCPStdioRoundTrip(stdin io.Writer, stdout io.Reader, instanceID int) error {
+	return verifyMCPStdioImpl(stdin, stdout, instanceID, false)
+}
+
+func verifyMCPStdioAndOneCallPropose(stdin io.Writer, stdout io.Reader, instanceID int) error {
+	return verifyMCPStdioImpl(stdin, stdout, instanceID, true)
+}
+
+func verifyMCPStdioImpl(stdin io.Writer, stdout io.Reader, instanceID int, runOneCallPropose bool) error {
 	reader := bufio.NewReaderSize(stdout, 256*1024)
 	sendLine := func(msg string) error {
 		_, wErr := io.WriteString(stdin, msg+"\n")
@@ -369,8 +401,8 @@ func verifyMCPStdioRoundTrip(stdin io.Writer, stdout io.Reader, instanceID int) 
 	resObj, _ := initResp["result"].(map[string]any)
 	srvInfo, _ := resObj["serverInfo"].(map[string]any)
 	gotVer, _ := srvInfo["version"].(string)
-	if gotVer != "0.10.2" {
-		return fmt.Errorf("instance %d expected serverInfo.version=0.10.2, got %q (resp=%v)", instanceID, gotVer, initResp)
+	if gotVer != "0.11.0" {
+		return fmt.Errorf("instance %d expected serverInfo.version=0.11.0, got %q (resp=%v)", instanceID, gotVer, initResp)
 	}
 
 	if err := sendLine(`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`); err != nil {
@@ -387,6 +419,51 @@ func verifyMCPStdioRoundTrip(stdin io.Writer, stdout io.Reader, instanceID int) 
 	toolsSlice, _ := toolsRes["tools"].([]any)
 	if len(toolsSlice) == 0 {
 		return fmt.Errorf("instance %d expected non-empty tools list, got %v", instanceID, toolsResp)
+	}
+	foundPropose := false
+	for _, entry := range toolsSlice {
+		if m, ok := entry.(map[string]any); ok && m["name"] == "divemakeup_propose_action" {
+			foundPropose = true
+			break
+		}
+	}
+	if !foundPropose {
+		return fmt.Errorf("instance %d tools/list missing divemakeup_propose_action: %v", instanceID, toolsResp)
+	}
+
+	if !runOneCallPropose {
+		return nil
+	}
+
+	// Verify v0.11.0 1-call divemakeup_propose_action omitting action_id, session_id, epoch, and observation_id.
+	if err := sendLine(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"divemakeup_propose_action","arguments":{"kind":"move","x":100,"y":100}}}`); err != nil {
+		return fmt.Errorf("write 1-call tools/call: %w", err)
+	}
+	callResp, err := readJSONLine()
+	if err != nil {
+		return fmt.Errorf("read 1-call tools/call response: %w", err)
+	}
+	if rpcErr, ok := callResp["error"]; ok && rpcErr != nil {
+		return fmt.Errorf("instance %d 1-call propose_action RPC error: %v", instanceID, rpcErr)
+	}
+	callRes, _ := callResp["result"].(map[string]any)
+	if isErr, _ := callRes["isError"].(bool); isErr {
+		return fmt.Errorf("instance %d 1-call propose_action returned tool error: %v", instanceID, callResp)
+	}
+	sc, _ := callRes["structuredContent"].(map[string]any)
+	if sc == nil {
+		if content, ok := callRes["content"].([]any); ok && len(content) > 0 {
+			if first, ok := content[0].(map[string]any); ok {
+				if txt, ok := first["text"].(string); ok {
+					_ = json.Unmarshal([]byte(txt), &sc)
+				}
+			}
+		}
+	}
+	outcome, _ := sc["outcome"].(string)
+	actionID, _ := sc["action_id"].(string)
+	if actionID == "" || (outcome != "verified" && outcome != "submitted") {
+		return fmt.Errorf("instance %d unexpected 1-call propose_action result: action_id=%q outcome=%q resp=%v", instanceID, actionID, outcome, callResp)
 	}
 	return nil
 }

@@ -89,12 +89,6 @@ fi
 
 LDFLAGS="-s -w -X github.com/web-casa/divemakeup/internal/launcher.Version=${VERSION} -X github.com/web-casa/divemakeup/internal/ui.AppVersion=${VERSION}"
 ALL_CMDS=(
-  dive
-  dive-broker
-  dive-approval
-  dive-supervisor
-  dive-runtime
-  dive-mcp
   dive-launcher
 )
 
@@ -145,7 +139,7 @@ Included & Verified on Linux:
 - 60fps mouse-following AI cursor companion (glowing arrow + 2D comet ribbon + phase pill)
 - 4-mode Operation Safety (Full Auto, AI Auto, Ask First, Read-Only) with inline switchers
 - OpenCode Go & multi-model routing (with per-session headers and reasoning controls)
-- Unified multi-process launcher (dive-launcher --doctor / --eval / --mcp-stdio / --print-mcp-config)
+- Unified single-binary launcher (dive-launcher --doctor / --eval / --mcp-stdio / --print-mcp-config)
 - All 3 built-in offline sandboxes (FlyerAnnotate, GuideFinder, MockForm)
 - Single-writer SQLite WAL store, Markdown VFS, Native Replay, Classic & Decision engines
 - Linux SO_PEERCRED + HMAC-SHA256 AF_UNIX IPC authentication
@@ -180,9 +174,7 @@ DESKTOP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/1024x1024/apps"
 
 mkdir -p "$APP_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
-for bin in dive dive-broker dive-approval dive-supervisor dive-runtime dive-mcp dive-launcher; do
-  install -m 0755 "${SRC_DIR}/${bin}" "${APP_DIR}/${bin}"
-done
+install -m 0755 "${SRC_DIR}/dive-launcher" "${APP_DIR}/dive-launcher"
 if [[ -d "${SRC_DIR}/local-llm" ]]; then
   rm -rf "${APP_DIR}/local-llm"
   cp -R "${SRC_DIR}/local-llm" "${APP_DIR}/local-llm"
@@ -329,9 +321,7 @@ mkdir -p %{buildroot}/usr/share/applications
 mkdir -p %{buildroot}/usr/share/pixmaps
 mkdir -p %{buildroot}/usr/share/icons/hicolor/1024x1024/apps
 mkdir -p %{buildroot}/usr/share/doc/divemakeup
-for bin in dive dive-broker dive-approval dive-supervisor dive-runtime dive-mcp dive-launcher; do
-  install -m 0755 "${RPM_SRC}/\${bin}" "%{buildroot}/opt/divemakeup/\${bin}"
-done
+install -m 0755 "${RPM_SRC}/dive-launcher" %{buildroot}/opt/divemakeup/dive-launcher
 ${RPM_LOCAL_LLM_INSTALL}
 ln -s /opt/divemakeup/dive-launcher %{buildroot}/usr/bin/divemakeup
 install -m 0644 "${RPM_SRC}/com.webcasa.divemakeup.desktop" %{buildroot}/usr/share/applications/com.webcasa.divemakeup.desktop
@@ -347,12 +337,6 @@ fi
 
 %files
 %defattr(-,root,root,-)
-/opt/divemakeup/dive
-/opt/divemakeup/dive-broker
-/opt/divemakeup/dive-approval
-/opt/divemakeup/dive-supervisor
-/opt/divemakeup/dive-runtime
-/opt/divemakeup/dive-mcp
 /opt/divemakeup/dive-launcher
 ${RPM_LOCAL_LLM_FILES}
 /usr/bin/divemakeup

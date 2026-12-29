@@ -48,8 +48,10 @@ const (
 	highMotionMaxBucketDelta      = 36
 	maxPlannerAXElements          = 48
 	maxSchemaRepairRetries        = 2
-	maxPreDispatchDriftRetries    = 2
+	maxPreDispatchDriftRetries    = 3
 	preDispatchDriftRetryDelay    = 250 * time.Millisecond
+	quietPeriodYieldPollSlice     = 50 * time.Millisecond
+	humanInputYieldedAdvisoryText = "[HUMAN_INPUT_YIELDED: The user briefly interacted with the desktop; screen state may have changed. Re-evaluate from the fresh screenshot and continue toward the goal.]"
 	outcomeSubmittedNoVisualDelta = "submitted_no_visual_delta"
 	outcomeSubmittedSoftUnchanged = "submitted_soft_unchanged"
 	unchangedLevel1AdvisoryText   = "Reflection [Level 1/3]: Interior screen appeared visually unchanged after the previous verified step; do NOT repeat the same coordinates — try inspect_roi (2x zoom), wait (for page load/animation), a keyboard shortcut, scrolling, verifying window focus, or ask the user for clarification."
@@ -257,6 +259,7 @@ type Config struct {
 	ExclusionHealthy       func() bool
 	Epochs                 *domain.EpochController
 	EpochCheck             func(expectedEpoch uint64) bool // Optional remote broker epoch check (Codex P1-7).
+	QuietRemainingFn       func() time.Duration            // Optional live human-input quiet-period remaining duration for cooperative yielding.
 	Clocks                 *telemetry.SixClockTracker
 	GroundingMode          string
 	VLMGrounder            grounding.VLMResolver
@@ -1314,7 +1317,19 @@ func (e *Engine) runInternal(
 			return res, nil
 		}
 
-		// 1. Privacy & ExclusionHealth gated observation with bounded <=120ms post-scroll/high-motion settle guard.
+		// 1. Wait cooperatively if human input triggered a quiet period, then run privacy & ExclusionHealth gated observation.
+		yielded, qErr := e.waitQuietPeriod(ctx, seq, startEpoch)
+		if qErr != nil {
+			res.Status = RunStoppedEpoch
+			res.Detail = qErr.Error()
+			res.Checkpoint = buildCheckpoint(false, true)
+			return res, qErr
+		}
+		if yielded {
+			advisoryHint = appendAdvisoryIfMissing(advisoryHint, humanInputYieldedAdvisoryText)
+			pendingInspect = nil
+			pendingVerifiedBefore = nil
+		}
 		tObs := time.Now()
 		before, err := e.capturePlannerObservation(ctx, startEpoch, lastScrollOrHighMotionAt)
 		if e.cfg.Clocks != nil {
@@ -1431,6 +1446,9 @@ func (e *Engine) runInternal(
 		var inspectJPEG []byte
 		var inspectTransform *grounding.ZoomTransform
 		stepAdvisory := advisoryHint
+		if strings.Contains(advisoryHint, humanInputYieldedAdvisoryText) {
+			advisoryHint = strings.TrimSpace(strings.ReplaceAll(advisoryHint, humanInputYieldedAdvisoryText, ""))
+		}
 		if pendingInspect != nil {
 			curDigest := computeInteriorPerceptualDigest(before.EncodedJPEG)
 			curROIDigest, curROIOK := computeROIPixelDigest(before.EncodedJPEG, pendingInspect.cropRect, pendingInspect.fullW, pendingInspect.fullH)
@@ -3080,6 +3098,35 @@ func (e *Engine) runInternal(
 					advisoryHint = appendAdvisoryIfMissing(driftNote, textInterruptNote)
 					break batchLoop
 				}
+				canQuietYield := outcome == domain.OutcomeRejected &&
+					!propRes.ApprovalRequired &&
+					strings.TrimSpace(propRes.ChallengeID) == "" &&
+					!propRes.ProgressUnconfirmed &&
+					propRes.DispatchedRunes == 0 &&
+					isQuietPeriodActiveError(propErr)
+				if canQuietYield {
+					if fErr != nil {
+						res.Status = RunPausedUnknown
+						res.Detail = fmt.Sprintf("finalize quiet-period yield failed: %v", fErr)
+						res.Checkpoint = buildCheckpoint(true, false)
+						return res, fErr
+					}
+					if isSideEffectActionKind(act.Kind) {
+						lastSideEffectFailed = true
+						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(propErr.Error())
+						sideEffectDoneRejections = 0
+					}
+					batchTurnOutcome = "rejected"
+					batchTurnVerified = false
+					batchHadRejectedOrFailed = true
+					pendingInspect = nil
+					pendingVerifiedBefore = nil
+					seq++
+					nextSeq = seq
+					e.emitProgress("yielding", seq, "human_input_yield")
+					advisoryHint = appendAdvisoryIfMissing(humanInputYieldedAdvisoryText, textInterruptNote)
+					break batchLoop
+				}
 				if outcome == domain.OutcomeRejected || outcome == domain.OutcomeFailed {
 					if !turnCommitted {
 						commitTurnPair(seq, curGoalVer, turnReqUserText, turnHistImg, isSensObs, turnUsedZoomCrop, turnCallTarget, plan, turnCallMeta, firstNonEmpty(act.Summary, plan.Summary), outcomeLabel(outcome), false)
@@ -3175,6 +3222,41 @@ func (e *Engine) runInternal(
 					res.Detail = "approval wait ended without a terminal broker outcome"
 					res.Checkpoint = buildCheckpoint(true, false)
 					return res, nil
+				}
+				if waited.Outcome == domain.OutcomeRejected &&
+					!waited.ProgressUnconfirmed &&
+					waited.DispatchedRunes == 0 &&
+					isQuietPeriodActiveReason(waited.Reason) {
+					if fErr := finalize(domain.OutcomeRejected, false, ""); fErr != nil {
+						res.Status = RunPausedUnknown
+						res.Detail = fmt.Sprintf("finalize quiet-period yield failed: %v", fErr)
+						res.Checkpoint = buildCheckpoint(true, false)
+						return res, fErr
+					}
+					if isSideEffectActionKind(act.Kind) {
+						lastSideEffectFailed = true
+						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(waited.Reason)
+						sideEffectDoneRejections = 0
+					}
+					batchTurnOutcome = "rejected"
+					batchTurnVerified = false
+					batchHadRejectedOrFailed = true
+					pendingInspect = nil
+					pendingVerifiedBefore = nil
+					seq++
+					nextSeq = seq
+					yielded, qErr := e.waitQuietPeriod(ctx, seq, startEpoch)
+					if qErr != nil {
+						res.Status = RunStoppedEpoch
+						res.Detail = qErr.Error()
+						res.Checkpoint = buildCheckpoint(false, true)
+						return res, qErr
+					}
+					if !yielded {
+						e.emitProgress("yielding", seq, "human_input_yield")
+					}
+					advisoryHint = appendAdvisoryIfMissing(humanInputYieldedAdvisoryText, textInterruptNote)
+					break batchLoop
 				}
 				propRes.Outcome = waited.Outcome
 				propRes.Reason = waited.Reason
@@ -4159,6 +4241,32 @@ func (e *Engine) runMicroCommandFastPath(
 		if rRec, fbRec, handled, errRec := tryRecoverMissingLocalApp(); handled {
 			return rRec, fbRec, errRec
 		}
+		if seq < 4 &&
+			!propRes.ApprovalRequired &&
+			strings.TrimSpace(propRes.ChallengeID) == "" &&
+			!propRes.ProgressUnconfirmed &&
+			propRes.DispatchedRunes == 0 &&
+			(propRes.Outcome == domain.OutcomeRejected || propRes.Outcome == domain.OutcomeNotStarted) &&
+			(isQuietPeriodActiveError(propErr) || isQuietPeriodActiveReason(propRes.Reason)) {
+			if fErr := finalize(domain.OutcomeRejected, false); fErr != nil {
+				res.Status = RunPausedUnknown
+				res.Detail = fmt.Sprintf("finalize quiet-period yield failed: %v", fErr)
+				res.Checkpoint = buildCheckpoint(true, false)
+				return *res, false, fErr
+			}
+			*nextSeq = seq + 1
+			yielded, qErr := e.waitQuietPeriod(ctx, seq+1, startEpoch)
+			if qErr != nil {
+				res.Status = RunStoppedEpoch
+				res.Detail = qErr.Error()
+				res.Checkpoint = buildCheckpoint(false, true)
+				return *res, false, qErr
+			}
+			if !yielded {
+				e.emitProgress("yielding", seq+1, "human_input_yield")
+			}
+			return e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, microAct, doneSummary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
+		}
 		outcome := propRes.Outcome
 		if outcome == domain.OutcomeNotStarted {
 			outcome = domain.OutcomeUnknown
@@ -4224,6 +4332,30 @@ func (e *Engine) runMicroCommandFastPath(
 			res.Detail = "approval wait ended without a terminal broker outcome"
 			res.Checkpoint = buildCheckpoint(true, false)
 			return *res, false, nil
+		}
+		if seq < 4 &&
+			waited.Outcome == domain.OutcomeRejected &&
+			!waited.ProgressUnconfirmed &&
+			waited.DispatchedRunes == 0 &&
+			isQuietPeriodActiveReason(waited.Reason) {
+			if fErr := finalize(domain.OutcomeRejected, false); fErr != nil {
+				res.Status = RunPausedUnknown
+				res.Detail = fmt.Sprintf("finalize quiet-period yield failed: %v", fErr)
+				res.Checkpoint = buildCheckpoint(true, false)
+				return *res, false, fErr
+			}
+			*nextSeq = seq + 1
+			yielded, qErr := e.waitQuietPeriod(ctx, seq+1, startEpoch)
+			if qErr != nil {
+				res.Status = RunStoppedEpoch
+				res.Detail = qErr.Error()
+				res.Checkpoint = buildCheckpoint(false, true)
+				return *res, false, qErr
+			}
+			if !yielded {
+				e.emitProgress("yielding", seq+1, "human_input_yield")
+			}
+			return e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, microAct, doneSummary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
 		}
 		propRes.Outcome = waited.Outcome
 		propRes.Reason = waited.Reason
@@ -6412,6 +6544,53 @@ func (s frameSignature) isFreshRelativeTo(prev frameSignature) bool {
 		return true
 	}
 	return false
+}
+
+func isQuietPeriodActiveReason(reason string) bool {
+	msg := strings.ToLower(reason)
+	return strings.Contains(msg, "quiet period active") || strings.Contains(msg, "human quiet period")
+}
+
+func isQuietPeriodActiveError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isQuietPeriodActiveReason(err.Error())
+}
+
+// waitQuietPeriod yields cooperatively in bounded <=50ms slices while human input quiet period is active.
+// Aborts immediately on context cancellation or epoch revocation (fail-closed).
+func (e *Engine) waitQuietPeriod(ctx context.Context, stepSeq int, expectedEpoch uint64) (yielded bool, err error) {
+	if e.cfg.QuietRemainingFn == nil {
+		return false, nil
+	}
+	for {
+		rem := e.cfg.QuietRemainingFn()
+		if rem <= 0 {
+			return yielded, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return yielded, err
+		}
+		if !e.epochValid(expectedEpoch) {
+			return yielded, errEpochRevokedDuringCapture
+		}
+		if !yielded {
+			yielded = true
+			e.emitProgress("yielding", stepSeq, "human_input_yield")
+		}
+		wait := min(rem, quietPeriodYieldPollSlice)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return yielded, ctx.Err()
+		case <-timer.C:
+		}
+		if !e.epochValid(expectedEpoch) {
+			return yielded, errEpochRevokedDuringCapture
+		}
+	}
 }
 
 // capturePlannerObservation applies a bounded <=120ms anti-stale settle check when within 1.5s

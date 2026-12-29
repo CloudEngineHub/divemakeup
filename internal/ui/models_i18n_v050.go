@@ -1182,18 +1182,18 @@ var v050Dict = map[string]locale8{
 		de: "CLI-Brücke", ko: "CLI 브리지", es: "Puente CLI", fr: "Pont CLI",
 	},
 	"cli_bridge_title": {
-		zh: "订阅 CLI 桥接（只读规划）", tw: "訂閱 CLI 橋接（唯讀規劃）", en: "CLI Subscription Bridge", ja: "CLI サブスクリプション連携",
+		zh: "订阅 CLI 桥接", tw: "訂閱 CLI 橋接", en: "CLI Subscription Bridge", ja: "CLI サブスクリプション連携",
 		de: "CLI-Abonnementbrücke", ko: "CLI 구독 브리지", es: "Puente de suscripción CLI", fr: "Pont d'abonnement CLI",
 	},
 	"cli_bridge_desc": {
-		zh: "复用本机已登录的命令行工具执行只读分步引导，无需额外接口密钥（仅支持回合制文字与看屏引导，不含全双工实时语音）。",
-		tw: "複用本機已登入的命令列工具執行唯讀分步引導，無需額外介面金鑰（僅支援回合制文字與看螢幕引導，不含全雙工即時語音）。",
-		en: "Reuses a locally signed-in CLI tool for read-only step-by-step planning with zero extra API key (turn-based only, no full-duplex live voice).",
-		ja: "ローカルでログイン済みの CLI ツールを再利用して読み取り専用の案内を行います（ターン制のみ・全二重音声非対応）。",
-		de: "Nutzt ein lokal angemeldetes CLI-Werkzeug für schreibgeschützte Schritt-für-Schritt-Planung ohne eigenen Schlüssel (nur rundenbasiert, ohne Voll-Duplex-Sprache).",
-		ko: "로컬에 로그인된 CLI 도구로 추가 API 키 없이 읽기 전용 단계별 안내를 수행합니다 (턴제 전용, 양방향 실시간 음성 미지원).",
-		es: "Reutiliza una CLI con sesión iniciada para planificación de solo lectura sin clave adicional (por turnos, sin voz dúplex).",
-		fr: "Réutilise un outil CLI connecté en local pour un guidage en lecture seule sans clé supplémentaire (tour par tour, sans voix duplex).",
+		zh: "复用本机已登录的命令行工具驱动桌面操作（受控执行）与看屏问答，无需额外接口密钥；CLI 自身工具保持锁定，所有桌面动作均经由安全代理审批执行（回合制，不含全双工实时语音）。",
+		tw: "複用本機已登入的命令列工具驅動桌面操作（受控執行）與看螢幕問答，無需額外介面金鑰；CLI 本身工具保持鎖定，所有桌面動作皆經由安全代理審批執行（回合制，不含全雙工即時語音）。",
+		en: "Reuses a locally signed-in CLI tool for both Desktop Operation (Controlled Execution) and Screen Q&A with zero extra API key. CLI native tools remain locked so every desktop action routes through SafetyBroker (turn-based only, no full-duplex live voice).",
+		ja: "ローカルでログイン済みの CLI ツールを追加 API キーなしでデスクトップ操作（制御実行）と画面 Q&A の両方に利用します。CLI 側のツールはロックされたまま、全操作が SafetyBroker 経由で実行されます（ターン制のみ・全二重音声非対応）。",
+		de: "Nutzt ein lokal angemeldetes CLI-Werkzeug ohne eigenen API-Schlüssel sowohl für Desktop-Bedienung (kontrollierte Ausführung) als auch Bildschirm-Q&A. Native CLI-Werkzeuge bleiben gesperrt; alle Aktionen laufen über SafetyBroker (nur rundenbasiert, ohne Voll-Duplex-Sprache).",
+		ko: "로컬에 로그인된 CLI 도구로 추가 API 키 없이 데스크톱 조작(제어 실행)과 화면 Q&A를 모두 지원합니다. CLI 자체 도구는 잠긴 상태로 유지되며 모든 동작은 SafetyBroker를 통해 실행됩니다 (턴제 전용, 양방향 실시간 음성 미지원).",
+		es: "Reutiliza una CLI con sesión iniciada tanto para operación de escritorio (ejecución controlada) como para preguntas de pantalla sin clave API adicional. Las herramientas nativas de la CLI permanecen bloqueadas para que cada acción pase por SafetyBroker (por turnos, sin voz dúplex).",
+		fr: "Réutilise un outil CLI connecté en local pour le pilotage du bureau (exécution contrôlée) et le Q&R d'écran sans clé API supplémentaire. Les outils natifs du CLI restent verrouillés afin que chaque action passe par SafetyBroker (tour par tour, sans voix duplex).",
 	},
 	"cli_bridge_rescan": {
 		zh: "重新检测", tw: "重新偵測", en: "Rescan", ja: "再スキャン",
@@ -1212,8 +1212,8 @@ var v050Dict = map[string]locale8{
 		de: "Installiert", ko: "설치됨", es: "Instalado", fr: "Installé",
 	},
 	"cli_bridge_verified_ro": {
-		zh: "已验证只读", tw: "已驗證唯讀", en: "Read-only verified", ja: "読み取り専用確認済み",
-		de: "Schreibgeschützt geprüft", ko: "읽기 전용 검증됨", es: "Solo lectura verificado", fr: "Lecture seule vérifiée",
+		zh: "已验证锁定", tw: "已驗證鎖定", en: "Tool-lock verified", ja: "ツールロック確認済み",
+		de: "Werkzeugsperre geprüft", ko: "도구 잠금 검증됨", es: "Bloqueo verificado", fr: "Verrouillage vérifié",
 	},
 	"cli_bridge_tier2_label": {
 		zh: "显示实验性二级 CLI", tw: "顯示實驗性二級 CLI", en: "Show Tier-2 experimental CLIs", ja: "実験的 Tier-2 CLI を表示",

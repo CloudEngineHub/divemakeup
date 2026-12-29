@@ -33,6 +33,9 @@ var (
 	// ErrDisallowedAudioDevice reports an attempt to open a system/loopback or non-microphone
 	// audio device (ADR-0002 forbids SystemAudio loopback in M1 even via DeviceID smuggling).
 	ErrDisallowedAudioDevice = errors.New("mygoadapter: system/loopback or non-microphone device is forbidden in M1")
+
+	// ErrNoAudioSource reports that neither a microphone nor a system-audio loopback source is active.
+	ErrNoAudioSource = errors.New("mic: no active audio capture source")
 )
 
 // MicFrame is a single fixed-duration (20ms) PCM16LE microphone frame bound to an explicit epoch.
@@ -43,10 +46,10 @@ type MicFrame struct {
 	CapturedAt time.Time
 }
 
-// MicOptions configures read-only microphone capture.
-// SystemAudio loopback is intentionally NOT exposed (ADR-0002 forbids SystemAudio in M1).
+// MicOptions configures read-only microphone capture and optional Direct-build system audio loopback mixing.
 type MicOptions struct {
 	DeviceID               string // Empty = OS default microphone; non-empty MUST match an enumerated KindMicrophone device.
+	IncludeSystemAudio     bool   // Direct builds only: mix system/desktop audio loopback into outgoing frames (ignored on Store builds).
 	SampleRate             int    // Default 16000 Hz mono (24000 Hz also supported).
 	FrameDuration          time.Duration
 	QueueCapacity          int           // Bounded frame channel capacity (default 128).
@@ -54,6 +57,7 @@ type MicOptions struct {
 	HighPass               bool          // Optional gentle DC/rumble high-pass filter in Recorder.
 	OnMaxDuration          func(epoch uint64)
 	OnError                func(err error)         // Invoked asynchronously on capture device disconnect/failure (Audit P1-4).
+	OnSystemAudioNotice    func(err error)         // Invoked when opt-in system audio loopback fails to open or degrades to mic-only.
 	Backend                audiocapture.Backend    // Optional injection for deterministic CI FakeBackend tests.
 	RecoveryBackoffs       []time.Duration         // Optional override for transient audio error reconnect backoffs (default [150ms, 400ms, 900ms]).
 	ShouldContinueRecovery func(epoch uint64) bool // Optional external lease/policy gate re-checked before each reconnect attempt.
@@ -180,16 +184,26 @@ func validateMicrophoneDeviceID(deviceID string, backend audiocapture.Backend) e
 //  4. Zero blocking or synchronous Stop() inside OnSamples (bounded non-blocking queue + RequestStop());
 //  5. Monotonic startGen ensures Abort() always wins over concurrent Start().
 type MicCapturer struct {
-	opts   MicOptions
-	rec    *audiocapture.Recorder // Mutated/closed strictly under m.mu.
-	recPtr atomic.Pointer[audiocapture.Recorder]
-	framer *media.PCMFramer
+	opts               MicOptions
+	rec                *audiocapture.Recorder // Mutated/closed strictly under m.mu.
+	recPtr             atomic.Pointer[audiocapture.Recorder]
+	sysRec             *audiocapture.Recorder // Optional loopback companion (Direct builds only); mutated/closed strictly under m.mu.
+	sysRecPtr          atomic.Pointer[audiocapture.Recorder]
+	sysOnly            atomic.Bool // True when no microphone opened/started and system audio loopback drives framer directly.
+	includeSystemAudio atomic.Bool // Runtime toggle for Direct-build system audio mixing (always false on Store builds).
+	framer             *media.PCMFramer
 
 	mu          sync.Mutex
 	cancelMu    sync.Mutex
 	capCtx      context.Context
 	capCancel   context.CancelFunc
 	framerMu    sync.Mutex
+	mixBuf      []byte // Scratch PCM16LE buffer protected by framerMu for mic+system mixing.
+	sysMu       sync.Mutex
+	sysBuf      []int16 // Bounded ring buffer (200ms jitter window, >= 1 frame) holding latest system-audio PCM16 samples.
+	sysHead     int
+	sysLen      int
+	sysDegraded atomic.Bool
 	startGen    atomic.Uint64
 	activeEpoch atomic.Uint64
 	aborted     atomic.Bool
@@ -207,7 +221,24 @@ type MicCapturer struct {
 	notifyWg        sync.WaitGroup
 }
 
-// NewMicCapturer constructs a read-only microphone capturer with SystemAudio & loopback devices forbidden.
+// systemJitterBufferCap returns a bounded 200ms jitter window in samples (always >= 1 frame).
+func systemJitterBufferCap(sampleRate int, frameDuration time.Duration) int {
+	jitterCap := sampleRate / 5
+	frameSamples := int(int64(sampleRate) * int64(frameDuration) / int64(time.Second))
+	if frameSamples < 1 {
+		frameSamples = 1
+	}
+	if jitterCap < frameSamples {
+		jitterCap = frameSamples
+	}
+	return jitterCap
+}
+
+// NewMicCapturer constructs a microphone capturer with loopback DeviceID smuggling forbidden.
+// On Direct builds, setting IncludeSystemAudio enables opt-in system-audio loopback mixing
+// alongside the microphone (degrading gracefully to mic-only if loopback fails to open, or
+// falling back to system-audio-only if no microphone can be opened). On Store builds,
+// IncludeSystemAudio is ignored and capture stays strictly microphone-only.
 func NewMicCapturer(opts MicOptions) (*MicCapturer, error) {
 	if opts.SampleRate <= 0 {
 		opts.SampleRate = DefaultMicSampleRate
@@ -235,20 +266,190 @@ func NewMicCapturer(opts MicOptions) (*MicCapturer, error) {
 		}
 	}
 
+	allowSys := opts.IncludeSystemAudio && systemAudioAllowedOnBuild()
 	mc := &MicCapturer{
 		opts:           opts,
 		framer:         framer,
 		frameCh:        make(chan MicFrame, opts.QueueCapacity),
 		maxFramesLimit: maxFrames,
 	}
+	mc.includeSystemAudio.Store(allowSys)
 
 	rec, err := mc.openRecorder()
 	if err != nil {
+		if allowSys {
+			sysRec, sysErr := openSystemAudioRecorder(
+				opts.SampleRate,
+				opts.FrameDuration,
+				opts.Backend,
+				mc.onSystemSamples,
+				mc.onSystemAudioError,
+			)
+			if sysErr == nil {
+				mc.sysOnly.Store(true)
+				mc.sysRec = sysRec
+				mc.sysRecPtr.Store(sysRec)
+				return mc, nil
+			}
+			return nil, fmt.Errorf("%w (system audio fallback failed: %v)", err, sysErr)
+		}
 		return nil, err
 	}
 	mc.rec = rec
 	mc.recPtr.Store(rec)
+
+	if allowSys {
+		mc.sysBuf = make([]int16, systemJitterBufferCap(opts.SampleRate, opts.FrameDuration))
+		sysRec, sysErr := openSystemAudioRecorder(
+			opts.SampleRate,
+			opts.FrameDuration,
+			opts.Backend,
+			mc.onSystemSamples,
+			mc.onSystemAudioError,
+		)
+		if sysErr != nil {
+			mc.sysDegraded.Store(true)
+			if opts.OnSystemAudioNotice != nil {
+				opts.OnSystemAudioNotice(sysErr)
+			}
+		} else {
+			mc.sysRec = sysRec
+			mc.sysRecPtr.Store(sysRec)
+		}
+	}
 	return mc, nil
+}
+
+// IsSysOnly reports whether capture fell back to system-audio-only loopback because no microphone opened or started.
+func (m *MicCapturer) IsSysOnly() bool {
+	if m == nil {
+		return false
+	}
+	return m.sysOnly.Load()
+}
+
+// SetIncludeSystemAudio toggles Direct-build system audio loopback mixing dynamically while idle or running.
+// Store builds always force this off. Disabling clears buffered system audio immediately and stops/closes
+// the loopback recorder so zero buffered system audio mixes into outgoing frames.
+func (m *MicCapturer) SetIncludeSystemAudio(enabled bool) {
+	if m == nil || m.closed.Load() {
+		return
+	}
+	want := enabled && systemAudioAllowedOnBuild()
+	if !want {
+		m.includeSystemAudio.Store(false)
+		m.sysDegraded.Store(true)
+		if sr := m.sysRecPtr.Load(); sr != nil {
+			sr.RequestStop()
+		}
+		m.resetSystemBuffer()
+
+		m.mu.Lock()
+		if m.closed.Load() {
+			m.mu.Unlock()
+			return
+		}
+		wasSysOnly := m.sysOnly.Load()
+		wasSysActive := m.sysRec != nil || wasSysOnly
+		if m.sysRec != nil {
+			oldSys := m.sysRec
+			m.sysRec = nil
+			m.sysRecPtr.Store(nil)
+			_ = oldSys.Close()
+		}
+		m.sysOnly.Store(false)
+		m.resetSystemBuffer()
+		if wasSysActive {
+			m.drainQueue()
+			m.framerMu.Lock()
+			m.framer.Reset()
+			m.framerMu.Unlock()
+		}
+		var recJustOpened bool
+		if m.rec == nil {
+			if rec, err := m.openRecorder(); err == nil {
+				m.rec = rec
+				m.recPtr.Store(rec)
+				recJustOpened = true
+			}
+		}
+		var (
+			termErr error
+			termGen uint64
+		)
+		if m.activeEpoch.Load() != 0 && !m.aborted.Load() && !m.maxDurFired.Load() {
+			if m.rec == nil {
+				termGen = m.startGen.Load()
+				termErr = ErrNoAudioSource
+			} else if wasSysOnly || recJustOpened {
+				if err := m.rec.Start(); err != nil && !errors.Is(err, audiocapture.ErrAlreadyStarted) {
+					termGen = m.startGen.Load()
+					termErr = err
+				}
+			}
+		}
+		m.mu.Unlock()
+		if termErr != nil {
+			m.failTerminalError(termGen, termErr)
+		}
+		return
+	}
+
+	m.mu.Lock()
+	if m.closed.Load() {
+		m.mu.Unlock()
+		return
+	}
+	if m.includeSystemAudio.Load() && m.sysRec != nil && !m.sysDegraded.Load() {
+		m.mu.Unlock()
+		return
+	}
+	m.includeSystemAudio.Store(true)
+	wantCap := systemJitterBufferCap(m.opts.SampleRate, m.opts.FrameDuration)
+	m.sysMu.Lock()
+	if len(m.sysBuf) != wantCap {
+		m.sysBuf = make([]int16, wantCap)
+	} else {
+		clear(m.sysBuf)
+	}
+	m.sysHead = 0
+	m.sysLen = 0
+	m.sysMu.Unlock()
+
+	if m.sysRec == nil {
+		sysRec, sysErr := openSystemAudioRecorder(
+			m.opts.SampleRate,
+			m.opts.FrameDuration,
+			m.opts.Backend,
+			m.onSystemSamples,
+			m.onSystemAudioError,
+		)
+		if sysErr != nil {
+			m.sysDegraded.Store(true)
+			m.mu.Unlock()
+			m.notifySystemAudioNotice(sysErr)
+			return
+		}
+		m.sysRec = sysRec
+		m.sysRecPtr.Store(sysRec)
+	}
+	m.sysDegraded.Store(false)
+	if m.activeEpoch.Load() != 0 && !m.aborted.Load() && !m.maxDurFired.Load() {
+		if startErr := m.sysRec.Start(); startErr != nil {
+			m.sysDegraded.Store(true)
+			oldSys := m.sysRec
+			m.sysRec = nil
+			m.sysRecPtr.Store(nil)
+			if oldSys != nil {
+				_ = oldSys.Close()
+			}
+			m.resetSystemBuffer()
+			m.mu.Unlock()
+			m.notifySystemAudioNotice(startErr)
+			return
+		}
+	}
+	m.mu.Unlock()
 }
 
 func (m *MicCapturer) openRecorder() (*audiocapture.Recorder, error) {
@@ -329,6 +530,157 @@ func (m *MicCapturer) onRecorderError(err error) {
 	m.failTerminalError(myGen, err)
 }
 
+func float32ToInt16Sample(s float32) int16 {
+	v := float64(s)
+	switch {
+	case math.IsNaN(v):
+		return 0
+	case v >= 1.0:
+		return 32767
+	case v <= -1.0:
+		return -32768
+	default:
+		scaled := math.Round(v * 32767.0)
+		if scaled > 32767 {
+			return 32767
+		}
+		if scaled < -32768 {
+			return -32768
+		}
+		return int16(scaled)
+	}
+}
+
+func saturateAddPCM16(a, b int16) int16 {
+	sum := int32(a) + int32(b)
+	if sum > 32767 {
+		return 32767
+	}
+	if sum < -32768 {
+		return -32768
+	}
+	return int16(sum)
+}
+
+func (m *MicCapturer) pushSystemSamples(samples []float32) {
+	if len(samples) == 0 {
+		return
+	}
+	m.sysMu.Lock()
+	capN := len(m.sysBuf)
+	if capN == 0 {
+		m.sysMu.Unlock()
+		return
+	}
+	for _, f := range samples {
+		s := float32ToInt16Sample(f)
+		if m.sysLen == capN {
+			m.sysBuf[m.sysHead] = s
+			m.sysHead++
+			if m.sysHead == capN {
+				m.sysHead = 0
+			}
+		} else {
+			idx := m.sysHead + m.sysLen
+			if idx >= capN {
+				idx -= capN
+			}
+			m.sysBuf[idx] = s
+			m.sysLen++
+		}
+	}
+	m.sysMu.Unlock()
+}
+
+func (m *MicCapturer) mixWithSystemSamples(dst []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	m.sysMu.Lock()
+	capN := len(m.sysBuf)
+	if capN == 0 || m.sysLen == 0 {
+		m.sysMu.Unlock()
+		return
+	}
+	n := min(count, m.sysLen)
+	for i := 0; i < n; i++ {
+		sysSample := m.sysBuf[m.sysHead]
+		m.sysBuf[m.sysHead] = 0
+		m.sysHead++
+		if m.sysHead == capN {
+			m.sysHead = 0
+		}
+		micSample := int16(binary.LittleEndian.Uint16(dst[i*2 : i*2+2]))
+		mixed := saturateAddPCM16(micSample, sysSample)
+		binary.LittleEndian.PutUint16(dst[i*2:i*2+2], uint16(mixed))
+	}
+	m.sysLen -= n
+	m.sysMu.Unlock()
+}
+
+func (m *MicCapturer) resetSystemBuffer() {
+	m.sysMu.Lock()
+	if len(m.sysBuf) > 0 {
+		clear(m.sysBuf)
+	}
+	m.sysHead = 0
+	m.sysLen = 0
+	m.sysMu.Unlock()
+}
+
+func (m *MicCapturer) onSystemSamples(samples []float32, info audiocapture.FrameInfo) {
+	if len(samples) == 0 || m.closed.Load() || m.aborted.Load() {
+		return
+	}
+	if m.sysOnly.Load() {
+		if !m.includeSystemAudio.Load() {
+			return
+		}
+		m.onSamples(samples, info)
+		return
+	}
+	if !m.includeSystemAudio.Load() || m.sysDegraded.Load() || m.activeEpoch.Load() == 0 {
+		return
+	}
+	m.pushSystemSamples(samples)
+}
+
+func (m *MicCapturer) onSystemAudioError(err error) {
+	if err == nil || m.closed.Load() || m.aborted.Load() {
+		return
+	}
+	if !m.includeSystemAudio.Load() {
+		return
+	}
+	if m.sysOnly.Load() {
+		m.onRecorderError(err)
+		return
+	}
+	if m.activeEpoch.Load() == 0 {
+		return
+	}
+	if m.sysDegraded.Swap(true) {
+		return
+	}
+	if sr := m.sysRecPtr.Load(); sr != nil {
+		sr.RequestStop()
+	}
+	m.resetSystemBuffer()
+	m.notifySystemAudioNotice(err)
+}
+
+func (m *MicCapturer) notifySystemAudioNotice(err error) {
+	if err == nil || m.opts.OnSystemAudioNotice == nil {
+		return
+	}
+	cb := m.opts.OnSystemAudioNotice
+	m.notifyWg.Add(1)
+	go func() {
+		defer m.notifyWg.Done()
+		cb(err)
+	}()
+}
+
 func (m *MicCapturer) failTerminalError(expectedGen uint64, err error) {
 	if m.closed.Load() || m.startGen.Load() != expectedGen {
 		return
@@ -375,6 +727,57 @@ func (m *MicCapturer) recoverTransientCapture(capCtx context.Context, myGen, ep 
 			m.mu.Unlock()
 			return
 		}
+		if m.sysOnly.Load() {
+			if !m.includeSystemAudio.Load() {
+				m.mu.Unlock()
+				return
+			}
+			newSysRec, err := openSystemAudioRecorder(
+				m.opts.SampleRate,
+				m.opts.FrameDuration,
+				m.opts.Backend,
+				m.onSystemSamples,
+				m.onSystemAudioError,
+			)
+			if err != nil {
+				lastErr = err
+				m.mu.Unlock()
+				if !isRecoverableAudioTransientErr(err) {
+					m.failTerminalError(myGen, err)
+					return
+				}
+				continue
+			}
+			oldRec := m.sysRec
+			m.sysRec = newSysRec
+			m.sysRecPtr.Store(newSysRec)
+			if oldRec != nil {
+				_ = oldRec.Close()
+			}
+			m.framerMu.Lock()
+			m.framer.Reset()
+			m.framerMu.Unlock()
+			m.resetSystemBuffer()
+
+			startErr := newSysRec.Start()
+			if startErr != nil {
+				lastErr = startErr
+				m.mu.Unlock()
+				if !isRecoverableAudioTransientErr(startErr) {
+					m.failTerminalError(myGen, startErr)
+					return
+				}
+				continue
+			}
+			if capCtx.Err() != nil || m.closed.Load() || m.aborted.Load() || m.startGen.Load() != myGen || m.activeEpoch.Load() != ep {
+				newSysRec.RequestStop()
+				m.mu.Unlock()
+				return
+			}
+			m.recoveredCount.Add(1)
+			m.mu.Unlock()
+			return
+		}
 		if err := validateMicrophoneDeviceID(m.opts.DeviceID, m.opts.Backend); err != nil {
 			m.mu.Unlock()
 			m.failTerminalError(myGen, err)
@@ -399,6 +802,7 @@ func (m *MicCapturer) recoverTransientCapture(capCtx context.Context, myGen, ep 
 		m.framerMu.Lock()
 		m.framer.Reset()
 		m.framerMu.Unlock()
+		m.resetSystemBuffer()
 
 		startErr := newRec.Start()
 		if startErr != nil {
@@ -459,7 +863,7 @@ func (m *MicCapturer) onSamples(samples []float32, info audiocapture.FrameInfo) 
 		now := time.Now()
 		m.framerMu.Lock()
 		if !m.aborted.Load() && m.activeEpoch.Load() == ep {
-			m.framer.PushFloat32(samples, func(pkt []byte) {
+			emit := func(pkt []byte) {
 				frame := MicFrame{
 					Epoch:      ep,
 					PCM16:      pkt,
@@ -472,7 +876,19 @@ func (m *MicCapturer) onSamples(samples []float32, info audiocapture.FrameInfo) 
 				default:
 					m.droppedFrames.Add(1)
 				}
-			})
+			}
+			if m.includeSystemAudio.Load() && !m.sysOnly.Load() && !m.sysDegraded.Load() && m.sysRecPtr.Load() != nil {
+				need := len(samples) * 2
+				if cap(m.mixBuf) < need {
+					m.mixBuf = make([]byte, need)
+				}
+				raw := m.mixBuf[:need]
+				media.Float32ToPCM16LE(raw, samples)
+				m.mixWithSystemSamples(raw, len(samples))
+				m.framer.PushPCM16(raw, emit)
+			} else {
+				m.framer.PushFloat32(samples, emit)
+			}
 		}
 		m.framerMu.Unlock()
 	}
@@ -481,6 +897,9 @@ func (m *MicCapturer) onSamples(samples []float32, info audiocapture.FrameInfo) 
 		m.maxDurationHits.Add(1)
 		if rec := m.recPtr.Load(); rec != nil {
 			rec.RequestStop()
+		}
+		if sr := m.sysRecPtr.Load(); sr != nil {
+			sr.RequestStop()
 		}
 		if fn := m.opts.OnMaxDuration; fn != nil {
 			m.notifyWg.Add(1)
@@ -492,7 +911,7 @@ func (m *MicCapturer) onSamples(samples []float32, info audiocapture.FrameInfo) 
 	}
 }
 
-// Start begins read-only microphone capture tagged with epoch (>0).
+// Start begins read-only microphone capture (plus optional Direct-build system audio loopback) tagged with epoch (>0).
 // If Abort() runs concurrently while Start() is resetting or opening hardware, Abort() wins
 // via startGen and Start() returns context.Canceled without leaving recording active.
 func (m *MicCapturer) Start(epoch uint64) error {
@@ -507,7 +926,12 @@ func (m *MicCapturer) Start(epoch uint64) error {
 
 	myGen := m.startGen.Add(1)
 	m.resetCaptureContext()
-	_ = m.rec.Stop()
+	if m.sysRec != nil {
+		_ = m.sysRec.Stop()
+	}
+	if m.rec != nil {
+		_ = m.rec.Stop()
+	}
 	m.drainQueue()
 
 	m.framerMu.Lock()
@@ -519,16 +943,63 @@ func (m *MicCapturer) Start(epoch uint64) error {
 		return context.Canceled
 	}
 	m.framer.Reset()
+	m.resetSystemBuffer()
+	if m.sysRec != nil {
+		m.sysDegraded.Store(false)
+	}
 	m.aborted.Store(false)
 	m.maxDurFired.Store(false)
 	m.runFrames.Store(0)
 	m.activeEpoch.Store(epoch)
 	m.framerMu.Unlock()
 
-	if err := m.rec.Start(); err != nil {
+	if m.rec != nil {
+		m.sysOnly.Store(false)
+	}
+	micStarted := false
+	sysStarted := false
+	if m.rec != nil {
+		if err := m.rec.Start(); err != nil {
+			if m.includeSystemAudio.Load() && systemAudioAllowedOnBuild() && m.sysRec != nil {
+				// Mic-less fallback: let system audio loopback drive framer directly.
+				if sysErr := m.sysRec.Start(); sysErr == nil {
+					m.sysOnly.Store(true)
+					m.sysDegraded.Store(false)
+					sysStarted = true
+				} else {
+					m.activeEpoch.Store(0)
+					m.cancelCaptureContext()
+					return fmt.Errorf("%w (system audio fallback failed: %v)", err, sysErr)
+				}
+			} else {
+				m.activeEpoch.Store(0)
+				m.cancelCaptureContext()
+				return err
+			}
+		} else {
+			micStarted = true
+		}
+	}
+	if m.sysRec != nil && m.includeSystemAudio.Load() && !sysStarted {
+		if err := m.sysRec.Start(); err != nil {
+			if m.sysOnly.Load() {
+				m.activeEpoch.Store(0)
+				m.cancelCaptureContext()
+				return err
+			}
+			// Degrade gracefully to microphone-only if companion system loopback fails to start.
+			m.sysDegraded.Store(true)
+			m.resetSystemBuffer()
+			m.notifySystemAudioNotice(err)
+		} else {
+			sysStarted = true
+		}
+	}
+	if !micStarted && !sysStarted {
+		m.sysOnly.Store(false)
 		m.activeEpoch.Store(0)
 		m.cancelCaptureContext()
-		return err
+		return ErrNoAudioSource
 	}
 
 	// Revalidate generation AFTER rec.Start() in case Abort()/Close() intervened mid-start.
@@ -536,10 +1007,16 @@ func (m *MicCapturer) Start(epoch uint64) error {
 	if (m.closed.Load() || m.startGen.Load() != myGen) && !m.maxDurFired.Load() {
 		m.activeEpoch.Store(0)
 		m.cancelCaptureContext()
-		m.rec.RequestStop()
+		if m.rec != nil {
+			m.rec.RequestStop()
+		}
+		if m.sysRec != nil {
+			m.sysRec.RequestStop()
+		}
 		m.framerMu.Lock()
 		m.framer.Reset()
 		m.framerMu.Unlock()
+		m.resetSystemBuffer()
 		m.drainQueue()
 		if m.closed.Load() {
 			return ErrMicClosed
@@ -550,7 +1027,7 @@ func (m *MicCapturer) Start(epoch uint64) error {
 }
 
 // StopAndCommit synchronously stops capture and returns the final silence-padded 20ms tail
-// frame ONLY if the run was not aborted AND Recorder reported no fatal terminal error.
+// frame ONLY if the run was not aborted AND the primary recorder reported no fatal terminal error.
 func (m *MicCapturer) StopAndCommit() (*MicFrame, error) {
 	// Invalidate generation and cancel any pending transient reconnect loop BEFORE locking/stopping.
 	m.startGen.Add(1)
@@ -562,8 +1039,24 @@ func (m *MicCapturer) StopAndCommit() (*MicFrame, error) {
 	}
 
 	ep := m.activeEpoch.Load()
-	stopErr := m.rec.Stop()
-	recErr := m.rec.Err()
+	var (
+		sysStopErr error
+		sysRecErr  error
+		stopErr    error
+		recErr     error
+	)
+	if m.sysRec != nil {
+		sysStopErr = m.sysRec.Stop()
+		sysRecErr = m.sysRec.Err()
+	}
+	if m.rec != nil {
+		stopErr = m.rec.Stop()
+		recErr = m.rec.Err()
+	}
+	if m.sysOnly.Load() {
+		stopErr = sysStopErr
+		recErr = sysRecErr
+	}
 
 	m.framerMu.Lock()
 	var tail *MicFrame
@@ -582,6 +1075,7 @@ func (m *MicCapturer) StopAndCommit() (*MicFrame, error) {
 	}
 	m.activeEpoch.Store(0)
 	m.framerMu.Unlock()
+	m.resetSystemBuffer()
 
 	if stopErr != nil {
 		return nil, stopErr
@@ -603,9 +1097,13 @@ func (m *MicCapturer) Abort() {
 	if rec := m.recPtr.Load(); rec != nil {
 		rec.RequestStop()
 	}
+	if sr := m.sysRecPtr.Load(); sr != nil {
+		sr.RequestStop()
+	}
 	m.framerMu.Lock()
 	m.framer.Reset()
 	m.framerMu.Unlock()
+	m.resetSystemBuffer()
 	m.drainQueue()
 }
 
@@ -642,13 +1140,26 @@ func (m *MicCapturer) Close() error {
 	m.aborted.Store(true)
 	m.activeEpoch.Store(0)
 	var err error
+	if m.sysRec != nil {
+		sysErr := m.sysRec.Close()
+		m.sysRecPtr.Store(nil)
+		m.sysRec = nil
+		if err == nil {
+			err = sysErr
+		}
+	}
 	if m.rec != nil {
-		err = m.rec.Close()
+		recErr := m.rec.Close()
 		m.recPtr.Store(nil)
+		m.rec = nil
+		if recErr != nil {
+			err = recErr
+		}
 	}
 	m.framerMu.Lock()
 	m.framer.Reset()
 	m.framerMu.Unlock()
+	m.resetSystemBuffer()
 	m.drainQueue()
 	m.mu.Unlock()
 	return err

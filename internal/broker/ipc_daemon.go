@@ -36,21 +36,26 @@ const (
 
 // DaemonConfig binds a SafetyBroker to an authenticated local AF_UNIX IPC server.
 type DaemonConfig struct {
-	SocketPath            string
-	BrokerConfig          Config
-	Store                 *store.Store // Optional authoritative single-writer SQLite WAL store owned by broker.
-	AllowedBinDir         string       // Canonical directory of trusted Dive Makeup sibling binaries for MsgProvisionPeer (Codex P0-2).
-	TicketDir             string       // Broker-owned 0700 directory for exclusive one-shot peer tickets.
-	MaxSkew               time.Duration
-	PeerInspector         func(conn net.Conn) (ipc.PeerIdentity, error)
-	OnApprovalStart       func(ttl time.Duration)
-	OnApprovalBounds      func(logicalBounds domain.Rect)
-	OnApprovalPointerEdge func(pressed bool)
-	OnApprovalEnd         func()
-	OnApprovalConnected   func(pid int)
-	OnApprovalDisconnect  func(pid int)
-	OnUIPIDUpdated        func(pid int)
-	OnShutdown            func() // Invoked strictly AFTER MsgBrokerShutdown response writes or on RoleLauncher disconnect.
+	SocketPath               string
+	BrokerConfig             Config
+	Store                    *store.Store // Optional authoritative single-writer SQLite WAL store owned by broker.
+	AllowedBinDir            string       // Canonical directory of trusted Dive Makeup sibling binaries for MsgProvisionPeer (Codex P0-2).
+	TicketDir                string       // Broker-owned 0700 directory for exclusive one-shot peer tickets.
+	MaxSkew                  time.Duration
+	PeerInspector            func(conn net.Conn) (ipc.PeerIdentity, error)
+	OnApprovalStart          func(ttl time.Duration)
+	OnApprovalBounds         func(logicalBounds domain.Rect)
+	OnApprovalPointerEdge    func(pressed bool)
+	OnApprovalFocus          func(focused bool)
+	OnApprovalFocusChallenge func(challengeID string, epoch uint64, focused bool)
+	OnApprovalEnd            func()
+	OnApprovalConnected      func(pid int)
+	OnApprovalDisconnect     func(pid int)
+	OnUIPIDUpdated           func(pid int)
+	OnShutdown               func() // Invoked strictly AFTER MsgBrokerShutdown response writes or on RoleLauncher disconnect.
+	ApprovalSink             func(prompt ApprovalPrompt)
+	OnChallengesEmpty        func()
+	InProcessApprovalReady   bool
 }
 
 // Daemon hosts the sole trusted SafetyBroker alongside its authenticated local IPC server.
@@ -62,20 +67,24 @@ type Daemon struct {
 	allowedBinDir string
 	ticketDir     string
 
-	mu                    sync.Mutex
-	launcherRegistered    bool
-	launcherPrincipalID   string
-	approvalPrincipalID   string
-	supervisorConnected   atomic.Bool
-	launcherConnected     atomic.Bool
-	onApprovalStart       func(time.Duration)
-	onApprovalBounds      func(domain.Rect)
-	onApprovalPointerEdge func(bool)
-	onApprovalEnd         func()
-	onApprovalConnected   func(int)
-	onApprovalDisconnect  func(int)
-	onUIPIDUpdated        func(int)
-	onShutdown            func()
+	mu                       sync.Mutex
+	launcherRegistered       bool
+	launcherPrincipalID      string
+	approvalPrincipalID      string
+	supervisorConnected      atomic.Bool
+	launcherConnected        atomic.Bool
+	onApprovalStart          func(time.Duration)
+	onApprovalBounds         func(domain.Rect)
+	onApprovalPointerEdge    func(bool)
+	onApprovalFocus          func(bool)
+	onApprovalFocusChallenge func(string, uint64, bool)
+	onApprovalEnd            func()
+	onApprovalConnected      func(int)
+	onApprovalDisconnect     func(int)
+	onUIPIDUpdated           func(int)
+	onShutdown               func()
+	onChallengesEmpty        func()
+	inProcessApprovalReady   bool
 }
 
 // NewDaemon initializes SafetyBroker + ipc.Authenticator + ipc.Server with strict role enforcement,
@@ -99,18 +108,22 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		auth:                  auth,
-		store:                 cfg.Store,
-		allowedBinDir:         allowedDir,
-		ticketDir:             ticketDir,
-		onApprovalStart:       cfg.OnApprovalStart,
-		onApprovalBounds:      cfg.OnApprovalBounds,
-		onApprovalPointerEdge: cfg.OnApprovalPointerEdge,
-		onApprovalEnd:         cfg.OnApprovalEnd,
-		onApprovalConnected:   cfg.OnApprovalConnected,
-		onApprovalDisconnect:  cfg.OnApprovalDisconnect,
-		onUIPIDUpdated:        cfg.OnUIPIDUpdated,
-		onShutdown:            cfg.OnShutdown,
+		auth:                     auth,
+		store:                    cfg.Store,
+		allowedBinDir:            allowedDir,
+		ticketDir:                ticketDir,
+		onApprovalStart:          cfg.OnApprovalStart,
+		onApprovalBounds:         cfg.OnApprovalBounds,
+		onApprovalPointerEdge:    cfg.OnApprovalPointerEdge,
+		onApprovalFocus:          cfg.OnApprovalFocus,
+		onApprovalFocusChallenge: cfg.OnApprovalFocusChallenge,
+		onApprovalEnd:            cfg.OnApprovalEnd,
+		onApprovalConnected:      cfg.OnApprovalConnected,
+		onApprovalDisconnect:     cfg.OnApprovalDisconnect,
+		onUIPIDUpdated:           cfg.OnUIPIDUpdated,
+		onShutdown:               cfg.OnShutdown,
+		onChallengesEmpty:        cfg.OnChallengesEmpty,
+		inProcessApprovalReady:   cfg.InProcessApprovalReady,
 	}
 
 	bcfg := cfg.BrokerConfig
@@ -118,55 +131,72 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		if d.onApprovalEnd != nil {
 			d.onApprovalEnd()
 		}
+		if d.onChallengesEmpty != nil {
+			d.onChallengesEmpty()
+		}
 	}
-	// Wire broker's isolated approvalSink strictly to the authenticated RoleApproval IPC channel.
-	bcfg.ApprovalSink = func(prompt ApprovalPrompt) {
-		if d.server == nil {
-			d.broker.FailPendingChallenges("ipc server unavailable")
-			return
-		}
-		if d.onApprovalStart != nil {
-			ttl := time.Until(prompt.ExpiresAt)
-			if ttl <= 0 {
-				ttl = defaultApprovalTTL
+	if cfg.ApprovalSink != nil {
+		// In-process approval sink override (combined IPC + in-process approval UI).
+		bcfg.ApprovalSink = func(prompt ApprovalPrompt) {
+			if d.onApprovalStart != nil {
+				ttl := time.Until(prompt.ExpiresAt)
+				if ttl <= 0 {
+					ttl = defaultApprovalTTL
+				}
+				d.onApprovalStart(ttl)
 			}
-			d.onApprovalStart(ttl)
+			cfg.ApprovalSink(prompt)
 		}
-		payload := ipc.ApprovalChallengePayload{
-			ChallengeID:          prompt.ChallengeID,
-			ChallengeNonce:       prompt.ChallengeNonce,
-			SessionID:            prompt.SessionID,
-			Epoch:                prompt.Epoch,
-			PrincipalID:          prompt.PrincipalID,
-			PrincipalRole:        prompt.PrincipalRole,
-			ActionID:             prompt.ActionID,
-			ActionDigest:         prompt.ActionDigest,
-			ActionKind:           prompt.ActionKind,
-			ActionTarget:         prompt.ActionTarget,
-			ProposerNote:         prompt.ProposerNote,
-			TargetWindowID:       prompt.TargetWindowID,
-			TargetAppID:          prompt.TargetAppID,
-			TargetTitle:          prompt.TargetTitle,
-			TargetX:              prompt.TargetX,
-			TargetY:              prompt.TargetY,
-			HasTarget:            prompt.HasTarget,
-			PolicyRevision:       prompt.PolicyRevision,
-			EffectiveRisk:        prompt.EffectiveRisk,
-			NeedsHand:            prompt.NeedsHand,
-			TypedEcho:            prompt.TypedEcho,
-			SensitiveRedacted:    prompt.SensitiveRedacted,
-			RequireScrollConfirm: prompt.RequireScrollConfirm,
-			Summary:              prompt.Summary,
-			Lang:                 prompt.Lang,
-			CurrentSafetyMode:    prompt.CurrentSafetyMode,
-			ExpiresAtUnix:        prompt.ExpiresAt.UTC().UnixMilli(),
-		}
-		if err := d.server.PushApprovalChallenge(payload); err != nil {
-			// Fail closed immediately if approval push could not be delivered.
-			if d.onApprovalEnd != nil {
-				d.onApprovalEnd()
+	} else {
+		// Wire broker's isolated approvalSink strictly to the authenticated RoleApproval IPC channel.
+		bcfg.ApprovalSink = func(prompt ApprovalPrompt) {
+			if d.server == nil {
+				d.broker.FailPendingChallenges("ipc server unavailable")
+				return
 			}
-			d.broker.FailPendingChallenges("approval push delivery failed")
+			if d.onApprovalStart != nil {
+				ttl := time.Until(prompt.ExpiresAt)
+				if ttl <= 0 {
+					ttl = defaultApprovalTTL
+				}
+				d.onApprovalStart(ttl)
+			}
+			payload := ipc.ApprovalChallengePayload{
+				ChallengeID:          prompt.ChallengeID,
+				ChallengeNonce:       prompt.ChallengeNonce,
+				SessionID:            prompt.SessionID,
+				Epoch:                prompt.Epoch,
+				PrincipalID:          prompt.PrincipalID,
+				PrincipalRole:        prompt.PrincipalRole,
+				ActionID:             prompt.ActionID,
+				ActionDigest:         prompt.ActionDigest,
+				ActionKind:           prompt.ActionKind,
+				ActionTarget:         prompt.ActionTarget,
+				ProposerNote:         prompt.ProposerNote,
+				TargetWindowID:       prompt.TargetWindowID,
+				TargetAppID:          prompt.TargetAppID,
+				TargetTitle:          prompt.TargetTitle,
+				TargetX:              prompt.TargetX,
+				TargetY:              prompt.TargetY,
+				HasTarget:            prompt.HasTarget,
+				PolicyRevision:       prompt.PolicyRevision,
+				EffectiveRisk:        prompt.EffectiveRisk,
+				NeedsHand:            prompt.NeedsHand,
+				TypedEcho:            prompt.TypedEcho,
+				SensitiveRedacted:    prompt.SensitiveRedacted,
+				RequireScrollConfirm: prompt.RequireScrollConfirm,
+				Summary:              prompt.Summary,
+				Lang:                 prompt.Lang,
+				CurrentSafetyMode:    prompt.CurrentSafetyMode,
+				ExpiresAtUnix:        prompt.ExpiresAt.UTC().UnixMilli(),
+			}
+			if err := d.server.PushApprovalChallenge(payload); err != nil {
+				// Fail closed immediately if approval push could not be delivered.
+				if d.onApprovalEnd != nil {
+					d.onApprovalEnd()
+				}
+				d.broker.FailPendingChallenges("approval push delivery failed")
+			}
 		}
 	}
 
@@ -213,6 +243,9 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 			}
 		},
 		OnApprovalDisconnect: func(vp ipc.VerifiedPrincipal) {
+			if d.inProcessApprovalReady {
+				return
+			}
 			if d.onApprovalEnd != nil {
 				d.onApprovalEnd()
 			}
@@ -246,6 +279,9 @@ func (d *Daemon) Server() *ipc.Server { return d.server }
 
 // LauncherConnected reports whether the bootstrapped RoleLauncher has authenticated at least once (Codex P1-16).
 func (d *Daemon) LauncherConnected() bool { return d.launcherConnected.Load() }
+
+// SupervisorConnected reports whether the watchdog RoleSupervisor has completed at least one ping.
+func (d *Daemon) SupervisorConnected() bool { return d.supervisorConnected.Load() }
 
 func sameOSDir(a, b string) bool {
 	ca := filepath.Clean(a)
@@ -877,21 +913,45 @@ func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgTyp
 		}
 		return nil, nil
 
+	case ipc.MsgApprovalFocus:
+		if vp.Role != domain.RoleApproval {
+			return nil, ipc.ErrForbiddenRole
+		}
+		var req ipc.ApprovalFocusPayload
+		if err := decodeStrictPayload(payload, &req); err != nil {
+			return nil, fmt.Errorf("broker: decode approval focus: %w", err)
+		}
+		if strings.TrimSpace(req.ChallengeID) == "" || req.Epoch == 0 {
+			return nil, errors.New("broker: challenge_id and positive epoch required")
+		}
+		if req.Focused && !d.broker.HasPendingChallenge(req.ChallengeID, req.Epoch) {
+			return nil, ErrInvalidApproval
+		}
+		if !req.Focused && !d.broker.HasPendingChallenge(req.ChallengeID, req.Epoch) && d.broker.PendingChallengeCount() > 0 {
+			return nil, nil
+		}
+		if d.onApprovalFocusChallenge != nil {
+			d.onApprovalFocusChallenge(req.ChallengeID, req.Epoch, req.Focused)
+		}
+		if d.onApprovalFocus != nil {
+			d.onApprovalFocus(req.Focused)
+		}
+		return nil, nil
+
 	case ipc.MsgApprovalDecision:
 		var req ipc.ApprovalDecisionPayload
 		if err := decodeStrictPayload(payload, &req); err != nil {
 			return nil, fmt.Errorf("broker: decode approval decision: %w", err)
 		}
-		if d.onApprovalEnd != nil {
-			d.onApprovalEnd()
-		}
 		res, err := d.broker.SubmitApproval(ctx, vp, ApprovalSubmission{
-			ChallengeID:    req.ChallengeID,
-			ChallengeNonce: req.ChallengeNonce,
-			Epoch:          req.Epoch,
-			Approved:       req.Approved,
-			SetSafetyMode:  req.SetSafetyMode,
-			SubmittedAt:    time.UnixMilli(req.SubmittedAtUnix).UTC(),
+			ChallengeID:        req.ChallengeID,
+			ChallengeNonce:     req.ChallengeNonce,
+			Epoch:              req.Epoch,
+			Approved:           req.Approved,
+			SetSafetyMode:      req.SetSafetyMode,
+			Origin:             ApprovalOrigin(req.Origin),
+			AllowAppForSession: req.AllowAppForSession,
+			SubmittedAt:        time.UnixMilli(req.SubmittedAtUnix).UTC(),
 		})
 		if err != nil {
 			return nil, err
@@ -941,7 +1001,7 @@ func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgTyp
 			SessionID:           d.broker.sessionID,
 			Epoch:               d.broker.epochs.Current(),
 			MonitorHealthy:      d.broker.monitorHealthy.Load(),
-			ApprovalReady:       d.server.ApprovalConnected(),
+			ApprovalReady:       d.inProcessApprovalReady || d.server.ApprovalConnected(),
 			SupervisorReady:     d.supervisorConnected.Load(),
 			Draining:            d.broker.IsDraining(),
 			WriteOwnerID:        owner,
@@ -959,14 +1019,19 @@ func (d *Daemon) handleIPC(ctx context.Context, vp ipc.VerifiedPrincipal, msgTyp
 	}
 }
 
-// handleProvisionPeer enforces exact role-to-sibling-executable mapping, broker-assigned
-// PrincipalIDs, singleton RoleApproval, and exclusive ticket files inside broker's private dir (Codex P0-2).
+// ProvisionPeer registers a verified sibling binary or unified dive-launcher peer and writes
+// an exclusive one-shot ticket using the daemon's authoritative locking and singleton tracking.
+func (d *Daemon) ProvisionPeer(req ipc.ProvisionPeerRequest) (ipc.ProvisionPeerResponse, error) {
+	return d.handleProvisionPeer(req)
+}
+
+// handleProvisionPeer enforces exact role-to-executable mapping (legacy sibling or unified dive-launcher),
+// broker-assigned PrincipalIDs, singleton RoleApproval, and exclusive ticket files inside broker's private dir (Codex P0-2).
 func (d *Daemon) handleProvisionPeer(req ipc.ProvisionPeerRequest) (ipc.ProvisionPeerResponse, error) {
 	if req.PID <= 0 {
 		return ipc.ProvisionPeerResponse{}, errors.New("broker: valid peer PID required")
 	}
-	expectedBase, ok := expectedExecutableForRole(req.Role)
-	if !ok {
+	if _, ok := expectedExecutableForRole(req.Role); !ok {
 		return ipc.ProvisionPeerResponse{}, ipc.ErrForbiddenRole
 	}
 	if d.allowedBinDir == "" {
@@ -980,14 +1045,8 @@ func (d *Daemon) handleProvisionPeer(req ipc.ProvisionPeerRequest) (ipc.Provisio
 		return ipc.ProvisionPeerResponse{}, errors.New("broker: peer binary outside trusted sibling directory")
 	}
 	actualBase := filepath.Base(canonBin)
-	if runtime.GOOS == "windows" {
-		if !strings.EqualFold(actualBase, expectedBase+".exe") {
-			return ipc.ProvisionPeerResponse{}, fmt.Errorf("broker: executable %q not allowed for role %s", actualBase, req.Role)
-		}
-	} else {
-		if actualBase != expectedBase {
-			return ipc.ProvisionPeerResponse{}, fmt.Errorf("broker: executable %q not allowed for role %s", actualBase, req.Role)
-		}
+	if !isAllowedPeerExecutableBase(req.Role, actualBase) {
+		return ipc.ProvisionPeerResponse{}, fmt.Errorf("broker: executable %q not allowed for role %s", actualBase, req.Role)
 	}
 
 	var randID [16]byte
@@ -1005,7 +1064,7 @@ func (d *Daemon) handleProvisionPeer(req ipc.ProvisionPeerRequest) (ipc.Provisio
 		return ipc.ProvisionPeerResponse{}, ErrBrokerDraining
 	}
 	if req.Role == domain.RoleApproval {
-		if d.server.ApprovalConnected() {
+		if d.inProcessApprovalReady || d.server.ApprovalConnected() {
 			d.mu.Unlock()
 			return ipc.ProvisionPeerResponse{}, ipc.ErrApprovalAlreadyOpen
 		}
@@ -1049,6 +1108,17 @@ func (d *Daemon) handleProvisionPeer(req ipc.ProvisionPeerRequest) (ipc.Provisio
 		TicketPath:      ticketPath,
 		ExpiresAtUnixMs: expiresAt,
 	}, nil
+}
+
+func isAllowedPeerExecutableBase(role domain.PrincipalRole, actualBase string) bool {
+	expectedBase, ok := expectedExecutableForRole(role)
+	if !ok {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(actualBase, expectedBase+".exe") || strings.EqualFold(actualBase, "dive-launcher.exe")
+	}
+	return actualBase == expectedBase || actualBase == "dive-launcher"
 }
 
 func expectedExecutableForRole(role domain.PrincipalRole) (string, bool) {

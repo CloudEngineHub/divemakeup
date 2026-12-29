@@ -37,14 +37,6 @@ func TestOrchestratorCLIBridgeGuardsRoleDenyAndReveal(t *testing.T) {
 	createStubBinaries(t, binDir)
 	stateDir := t.TempDir()
 
-	// Build real dive-runtime into binDir so lazy sidecar spawning works end-to-end.
-	rtDst := filepath.Join(binDir, binName("dive-runtime"))
-	_ = os.Remove(rtDst)
-	buildCmd := exec.Command("go", "build", "-o", rtDst, "../../cmd/dive-runtime")
-	if raw, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build dive-runtime for launcher test: %v\n%s", err, string(raw))
-	}
-
 	selfExe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -107,7 +99,7 @@ func TestOrchestratorCLIBridgeGuardsRoleDenyAndReveal(t *testing.T) {
 		}
 	}
 
-	// Discover lazily spawns real dive-runtime -readonly-bridge and returns Tier-1 + Tier-2 agents.
+	// Discover runs directly through the in-process runtimehost.BridgeManager and returns Tier-1 + Tier-2 agents.
 	snap, err := lc.CLIBridgeDiscover(ctx, false)
 	if err != nil {
 		t.Fatalf("CLIBridgeDiscover via launcher failed: %v", err)
@@ -126,14 +118,6 @@ func TestOrchestratorCLIBridgeCancelKillsHangingSubprocess(t *testing.T) {
 	stateDir := t.TempDir()
 	mockBinDir := t.TempDir()
 	pidFile := filepath.Join(t.TempDir(), "mock-pi.pid")
-
-	// Build real dive-runtime into binDir.
-	rtDst := filepath.Join(binDir, binName("dive-runtime"))
-	_ = os.Remove(rtDst)
-	buildCmd := exec.Command("go", "build", "-o", rtDst, "../../cmd/dive-runtime")
-	if raw, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build dive-runtime: %v\n%s", err, string(raw))
-	}
 
 	// Place a hanging mock `pi` binary on PATH that satisfies mandatory tool-lock flags,
 	// writes its PID to pidFile, and blocks until killed.

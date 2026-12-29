@@ -186,45 +186,21 @@ sed \
   packaging/macos/Info.plist.tmpl > "${APP_DIR}/Contents/Info.plist"
 
 LDFLAGS="-s -w -X github.com/web-casa/divemakeup/internal/launcher.Version=${VERSION} -X github.com/web-casa/divemakeup/internal/ui.AppVersion=${VERSION}"
-ALL_CMDS=(
-  dive
-  dive-broker
-  dive-approval
-  dive-supervisor
-  dive-runtime
-  dive-mcp
-  dive-launcher
-)
-
-for bin in "${ALL_CMDS[@]}"; do
-  echo "  -> building ./cmd/${bin} (darwin/${ARCH})"
-  CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" "$GO" build \
-    -trimpath \
-    -ldflags="$LDFLAGS" \
-    -o "${MACOS_DIR}/${bin}" \
-    "./cmd/${bin}"
-  chmod 0755 "${MACOS_DIR}/${bin}"
-done
+echo "  -> building ./cmd/dive-launcher (darwin/${ARCH})"
+CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" "$GO" build \
+  -trimpath \
+  -ldflags="$LDFLAGS" \
+  -o "${MACOS_DIR}/dive-launcher" \
+  "./cmd/dive-launcher"
+chmod 0755 "${MACOS_DIR}/dive-launcher"
 
 NOTARIZED=0
 # Strict bottom-up codesign on macOS (NEVER codesign --deep!) with per-binary least-privilege entitlements (Codex 7.2).
 if [[ "$IS_DARWIN" -eq 1 ]]; then
   ENT_DIVE="${ROOT_DIR}/packaging/macos/entitlements.plist"
   ENT_BASE="${ROOT_DIR}/packaging/macos/entitlements-base.plist"
-  # Every helper binary receives an explicit reverse-DNS --identifier so macOS Keychain ACLs
-  # and TCC diagnostics never fall back to bare basenames like "dive".
-  # The responsible main bundle executable (dive-launcher / DiveMakeup.app) MUST carry
-  # com.apple.security.device.audio-input alongside dive so Hardened Runtime TCC checks on
-  # the responsible process allow optional microphone capture.
-  HELPER_TARGETS=(
-    "dive-broker:com.webcasa.divemakeup.broker:${ENT_BASE}"
-    "dive-approval:com.webcasa.divemakeup.approval:${ENT_BASE}"
-    "dive-supervisor:com.webcasa.divemakeup.supervisor:${ENT_BASE}"
-    "dive-runtime:com.webcasa.divemakeup.runtime:${ENT_BASE}"
-    "dive-mcp:com.webcasa.divemakeup.mcp:${ENT_BASE}"
-    "dive-launcher:com.webcasa.divemakeup:${ENT_DIVE}"
-  )
-
+  # The unified single binary executable (dive-launcher / DiveMakeup.app, ADR-0007) carries
+  # com.webcasa.divemakeup identifier and ENT_DIVE entitlements (incl. optional audio-input).
   if [[ "$SIGNED_DEV_ID" -eq 1 ]]; then
     echo "  -> Developer ID bottom-up signing (Hardened Runtime + least-privilege entitlements)"
     if [[ "$BUNDLE_MODE" == "bundled" && -d "${RES_DIR}/local-llm/bin" ]]; then
@@ -236,18 +212,10 @@ if [[ "$IS_DARWIN" -eq 1 ]]; then
       done < <(find "${RES_DIR}/local-llm/bin" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.so' \) -print0)
     fi
     run_codesign --force --options runtime --timestamp \
-      --identifier "com.webcasa.divemakeup.dive" \
+      --identifier "com.webcasa.divemakeup" \
       --entitlements "$ENT_DIVE" \
       --sign "$SIGNING_ID" \
-      "${MACOS_DIR}/dive"
-    for spec in "${HELPER_TARGETS[@]}"; do
-      IFS=':' read -r bin ident ent <<<"$spec"
-      run_codesign --force --options runtime --timestamp \
-        --identifier "$ident" \
-        --entitlements "$ent" \
-        --sign "$SIGNING_ID" \
-        "${MACOS_DIR}/${bin}"
-    done
+      "${MACOS_DIR}/dive-launcher"
     run_codesign --force --options runtime --timestamp \
       --entitlements "$ENT_DIVE" \
       --sign "$SIGNING_ID" \
@@ -259,20 +227,12 @@ if [[ "$IS_DARWIN" -eq 1 ]]; then
         codesign --force --entitlements "$ENT_BASE" --sign - "$f"
       done < <(find "${RES_DIR}/local-llm/bin" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.so' \) -print0)
     fi
-    codesign --force --identifier "com.webcasa.divemakeup.dive" --entitlements "$ENT_DIVE" --sign - "${MACOS_DIR}/dive"
-    for spec in "${HELPER_TARGETS[@]}"; do
-      IFS=':' read -r bin ident ent <<<"$spec"
-      codesign --force --identifier "$ident" --entitlements "$ent" --sign - "${MACOS_DIR}/${bin}"
-    done
+    codesign --force --identifier "com.webcasa.divemakeup" --entitlements "$ENT_DIVE" --sign - "${MACOS_DIR}/dive-launcher"
     codesign --force --entitlements "$ENT_DIVE" --sign - "$APP_DIR"
   fi
 
   echo "  -> Verifying strict bottom-up code signatures"
-  codesign --verify --strict --verbose=2 "${MACOS_DIR}/dive"
-  for spec in "${HELPER_TARGETS[@]}"; do
-    IFS=':' read -r bin _ _ <<<"$spec"
-    codesign --verify --strict --verbose=2 "${MACOS_DIR}/${bin}"
-  done
+  codesign --verify --strict --verbose=2 "${MACOS_DIR}/dive-launcher"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
   # Notarize & staple DiveMakeup.app BEFORE creating .app.tar.gz so standalone tarballs carry stapled tickets (Codex 7.2 P1).

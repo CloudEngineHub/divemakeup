@@ -25,8 +25,8 @@ import (
 )
 
 const (
-	// ObserveTokenTTL bounds single-use observe-before-act tokens to 30 seconds.
-	ObserveTokenTTL = 30 * time.Second
+	// ObserveTokenTTL bounds single-use observe-before-act tokens to 5 minutes.
+	ObserveTokenTTL = 5 * time.Minute
 	// MaxActiveObserveTokens caps active observation tokens inside SafetyBroker to prevent unbounded growth.
 	MaxActiveObserveTokens = 1024
 	// DefaultObserveMaxEdge is the upper bound for optional MaxEdge downscaling on MsgBrokerObserve.
@@ -39,7 +39,7 @@ const (
 var (
 	ErrObserveTokenUnknown  = errors.New("broker: unknown observation token (divemakeup_observe required)")
 	ErrObserveTokenUsed     = errors.New("broker: observation token already consumed (fresh observation required)")
-	ErrObserveTokenExpired  = errors.New("broker: observation token expired (>30s TTL)")
+	ErrObserveTokenExpired  = errors.New("broker: observation token expired (>5m TTL)")
 	ErrObserveTokenStale    = errors.New("broker: observation token stale (epoch or display/target revision changed)")
 	ErrObserveTokenCapacity = errors.New("broker: active observation token capacity exceeded (fail-closed)")
 	ErrObserveTokenRedacted = errors.New("broker: observation was redacted or blocked; cannot execute blind MCP action")
@@ -54,13 +54,18 @@ type observeTokenEntry struct {
 	epoch            uint64
 	displayRev       uint64
 	targetRev        uint64
+	windowID         string
+	windowPID        int
+	windowAppID      string
+	hasWindow        bool
 	issuedAt         time.Time
 	consumed         bool
 	unusableRedacted bool
 }
 
-// ObserveTokenStore holds SafetyBroker-authoritative, single-use, 30s observation tokens
-// bound to (Principal.PrincipalID, Principal.Role, SessionID, Epoch, DisplayRevision, TargetRevision).
+// ObserveTokenStore holds SafetyBroker-authoritative, single-use, 5m observation tokens
+// bound to (Principal.PrincipalID, Principal.Role, SessionID, Epoch, DisplayRevision)
+// with monotonic target revision checks that tolerate benign window title/clock increments.
 type ObserveTokenStore struct {
 	mu      sync.Mutex
 	ttl     time.Duration
@@ -90,16 +95,23 @@ func NewObserveTokenStore(ttl time.Duration, maxSize int, nowFn func() time.Time
 
 // Issue mints a fresh CSPRNG obs-<hex> token bound to the authoritative observation envelope.
 func (s *ObserveTokenStore) Issue(principalID string, role domain.PrincipalRole, sessionID string, epoch, displayRev, targetRev uint64) (string, error) {
-	return s.issueEntry(principalID, role, sessionID, epoch, displayRev, targetRev, false)
+	return s.issueEntry(principalID, role, sessionID, epoch, displayRev, targetRev, domain.WindowIdentity{}, false, false)
+}
+
+// IssueWithWindow mints a fresh CSPRNG obs-<hex> token bound to the authoritative observation
+// envelope and immutable active window identity (WindowID, PID, AppID).
+func (s *ObserveTokenStore) IssueWithWindow(principalID string, role domain.PrincipalRole, sessionID string, epoch, displayRev, targetRev uint64, win domain.WindowIdentity) (string, error) {
+	hasWin := strings.TrimSpace(win.WindowID) != "" || win.PID > 0 || strings.TrimSpace(win.AppID) != ""
+	return s.issueEntry(principalID, role, sessionID, epoch, displayRev, targetRev, win, hasWin, false)
 }
 
 // IssueRedacted mints a non-consumable status-only obs-<hex> token for redacted/blocked observations
 // so observe callers receive a clean response while Peek/Consume always fail closed.
 func (s *ObserveTokenStore) IssueRedacted(principalID string, role domain.PrincipalRole, sessionID string, epoch, displayRev, targetRev uint64) (string, error) {
-	return s.issueEntry(principalID, role, sessionID, epoch, displayRev, targetRev, true)
+	return s.issueEntry(principalID, role, sessionID, epoch, displayRev, targetRev, domain.WindowIdentity{}, false, true)
 }
 
-func (s *ObserveTokenStore) issueEntry(principalID string, role domain.PrincipalRole, sessionID string, epoch, displayRev, targetRev uint64, unusableRedacted bool) (string, error) {
+func (s *ObserveTokenStore) issueEntry(principalID string, role domain.PrincipalRole, sessionID string, epoch, displayRev, targetRev uint64, win domain.WindowIdentity, hasWindow bool, unusableRedacted bool) (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("broker: mint observe token: %w", err)
@@ -125,6 +137,10 @@ func (s *ObserveTokenStore) issueEntry(principalID string, role domain.Principal
 		epoch:            epoch,
 		displayRev:       displayRev,
 		targetRev:        targetRev,
+		windowID:         strings.TrimSpace(win.WindowID),
+		windowPID:        win.PID,
+		windowAppID:      strings.TrimSpace(win.AppID),
+		hasWindow:        hasWindow,
 		issuedAt:         now,
 		unusableRedacted: unusableRedacted,
 	}
@@ -161,9 +177,25 @@ func (s *ObserveTokenStore) Peek(obsID, principalID string, role domain.Principa
 	return nil
 }
 
+func isWindowIndependentObserveAction(kind domain.ActionKind) bool {
+	switch kind {
+	case domain.ActionOpenApp, domain.ActionOpenURL, domain.ActionFocusWindow:
+		return true
+	default:
+		return false
+	}
+}
+
 // Consume atomically validates TTL, single-use status, principal identity, role, session, epoch,
-// display revision, target revision, and non-redacted state, marking the token consumed even on mismatch/expiry.
+// display revision, non-regressing target revision (allowing benign increments from title/clock updates),
+// and non-redacted state, marking the token consumed even on mismatch/expiry.
 func (s *ObserveTokenStore) Consume(obsID, principalID string, role domain.PrincipalRole, sessionID string, epoch, displayRev, targetRev uint64) error {
+	return s.ConsumeWithWindow(obsID, principalID, role, sessionID, epoch, displayRev, targetRev, domain.WindowIdentity{}, "")
+}
+
+// ConsumeWithWindow validates the observation envelope plus immutable active window identity
+// (WindowID, PID, case-insensitive AppID) for all window-dependent actions.
+func (s *ObserveTokenStore) ConsumeWithWindow(obsID, principalID string, role domain.PrincipalRole, sessionID string, epoch, displayRev, targetRev uint64, win domain.WindowIdentity, kind domain.ActionKind) error {
 	obsID = strings.TrimSpace(obsID)
 	if obsID == "" {
 		return ErrObserveTokenUnknown
@@ -188,13 +220,30 @@ func (s *ObserveTokenStore) Consume(obsID, principalID string, role domain.Princ
 		rec.sessionID != sessionID ||
 		rec.epoch != epoch ||
 		rec.displayRev != displayRev ||
-		rec.targetRev != targetRev {
+		targetRev < rec.targetRev {
 		rec.consumed = true
 		return ErrObserveTokenStale
 	}
 	if rec.unusableRedacted {
 		rec.consumed = true
 		return ErrObserveTokenRedacted
+	}
+	if rec.hasWindow && !isWindowIndependentObserveAction(kind) {
+		if strings.TrimSpace(win.WindowID) != rec.windowID ||
+			win.PID != rec.windowPID ||
+			!strings.EqualFold(strings.TrimSpace(win.AppID), rec.windowAppID) {
+			rec.consumed = true
+			return ErrObserveTokenStale
+		}
+	}
+	if !isWindowIndependentObserveAction(kind) &&
+		(rec.windowID == "wayland-desktop" ||
+			strings.TrimSpace(win.WindowID) == "wayland-desktop" ||
+			(rec.hasWindow && rec.windowPID <= 0 && strings.EqualFold(rec.windowAppID, "wayland-compositor"))) {
+		if targetRev != rec.targetRev {
+			rec.consumed = true
+			return ErrObserveTokenStale
+		}
 	}
 	rec.consumed = true
 	return nil
@@ -207,7 +256,7 @@ type singleWindowCapturer interface {
 }
 
 // Observe captures a sanitized, privacy-redacted observation snapshot and mints a single-use
-// 30s obs-<hex> token bound to the caller's role, session, epoch, display revision, and target revision.
+// 5m obs-<hex> token bound to the caller's role, session, epoch, display revision, and target revision.
 // Sensitive-window, SecureInput, lockscreen, and self-pollution redaction are ALWAYS enforced
 // independently of full_auto mode.
 func (b *SafetyBroker) Observe(ctx context.Context, caller ipc.VerifiedPrincipal, req ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
@@ -326,9 +375,10 @@ func (b *SafetyBroker) Observe(ctx context.Context, caller ipc.VerifiedPrincipal
 				}
 			}
 		}
-		if !redacted && !usedDirectWindow && req.IncludeImage && len(snap.EncodedJPEG) > 0 && !snap.ActiveWindow.Bounds.Valid() {
+		if !redacted && !snap.ActiveWindow.Bounds.Valid() {
 			redacted = true
 			redactionReason = "window_lock_bounds_unverified"
+			snap.ActiveWindow = domain.WindowIdentity{}
 		}
 	}
 
@@ -350,7 +400,7 @@ func (b *SafetyBroker) Observe(ctx context.Context, caller ipc.VerifiedPrincipal
 	if unusableRedacted {
 		tokenID, err = b.observeTokens.IssueRedacted(caller.PrincipalID, caller.Role, b.sessionID, epoch, snap.DisplayRevision, snap.TargetRevision)
 	} else {
-		tokenID, err = b.observeTokens.Issue(caller.PrincipalID, caller.Role, b.sessionID, epoch, snap.DisplayRevision, snap.TargetRevision)
+		tokenID, err = b.observeTokens.IssueWithWindow(caller.PrincipalID, caller.Role, b.sessionID, epoch, snap.DisplayRevision, snap.TargetRevision, snap.ActiveWindow)
 	}
 	if err != nil {
 		return ipc.BrokerObserveResponse{}, err
@@ -838,6 +888,39 @@ type VerifiedTarget struct {
 	UnderCursorLabel       string
 }
 
+func isInteractiveControlRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "button", "axbutton", "link", "axlink", "hyperlink",
+		"menuitem", "axmenuitem", "checkbox", "axcheckbox",
+		"radiobutton", "axradiobutton", "switch", "tab", "tabitem",
+		"listitem", "splitbutton", "menubutton":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRootContainerRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "axwindow", "window", "axapplication", "axwebarea", "document":
+		return true
+	default:
+		return false
+	}
+}
+
+func combineTargetLabels(interactiveName, smallestName string) string {
+	interactiveName = strings.TrimSpace(interactiveName)
+	smallestName = strings.TrimSpace(smallestName)
+	if interactiveName != "" && smallestName != "" && !strings.EqualFold(interactiveName, smallestName) {
+		return interactiveName + " | " + smallestName
+	}
+	if interactiveName != "" {
+		return interactiveName
+	}
+	return smallestName
+}
+
 func resolveVerifiedTargetFromElements(act domain.Action, elements []observe.UIElement) VerifiedTarget {
 	var out VerifiedTarget
 	if len(elements) == 0 {
@@ -865,27 +948,38 @@ func resolveVerifiedTargetFromElements(act domain.Action, elements []observe.UIE
 		if !anyFocused && anyPasswordControl {
 			out.TargetControlSensitive = true
 		}
-	case domain.ActionClick, domain.ActionDoubleClick:
-		if !act.TargetPoint.Valid() {
+	case domain.ActionPress, domain.ActionHotkey:
+		if !isKeyboardActivationAction(act) {
 			return out
 		}
+		hasNonRootFocused := false
+		for _, el := range elements {
+			if el.Focused && !isRootContainerRole(el.Role) {
+				hasNonRootFocused = true
+				break
+			}
+		}
 		var (
-			hasBest      bool
-			bestArea     float64
-			bestSens     bool
-			hasBestNamed bool
-			bestNameArea float64
-			bestName     string
+			hasBestNamed            bool
+			bestNameArea            float64
+			bestName                string
+			hasBestInteractiveNamed bool
+			bestInteractiveArea     float64
+			bestInteractiveName     string
 		)
 		for _, el := range elements {
-			if !el.Bounds.Valid() || !el.Bounds.Contains(act.TargetPoint) {
+			if !el.Focused {
 				continue
 			}
-			area := el.Bounds.Width * el.Bounds.Height
-			if !hasBest || area < bestArea {
-				hasBest = true
-				bestArea = area
-				bestSens = el.Sensitive || IsPasswordElementRoleOrClass(el.Role)
+			if hasNonRootFocused && isRootContainerRole(el.Role) {
+				continue
+			}
+			if el.Sensitive || IsPasswordElementRoleOrClass(el.Role) {
+				out.TargetControlSensitive = true
+			}
+			area := math.Inf(1)
+			if el.Bounds.Valid() {
+				area = el.Bounds.Width * el.Bounds.Height
 			}
 			if name := strings.TrimSpace(el.Name); name != "" {
 				if !hasBestNamed || area < bestNameArea {
@@ -893,12 +987,66 @@ func resolveVerifiedTargetFromElements(act domain.Action, elements []observe.UIE
 					bestNameArea = area
 					bestName = name
 				}
+				if isInteractiveControlRole(el.Role) {
+					if !hasBestInteractiveNamed || area < bestInteractiveArea {
+						hasBestInteractiveNamed = true
+						bestInteractiveArea = area
+						bestInteractiveName = name
+					}
+				}
 			}
 		}
-		out.TargetControlSensitive = bestSens
-		if hasBestNamed {
-			out.UnderCursorLabel = bestName
+		out.UnderCursorLabel = combineTargetLabels(bestInteractiveName, bestName)
+	case domain.ActionClick, domain.ActionDoubleClick, domain.ActionRightClick:
+		if !act.TargetPoint.Valid() {
+			return out
 		}
+		var (
+			hasBest                 bool
+			bestArea                float64
+			bestSens                bool
+			hasBestInteractive      bool
+			bestInteractiveSensArea float64
+			bestInteractiveSens     bool
+			hasBestNamed            bool
+			bestNameArea            float64
+			bestName                string
+			hasBestInteractiveNamed bool
+			bestInteractiveArea     float64
+			bestInteractiveName     string
+		)
+		for _, el := range elements {
+			if !el.Bounds.Valid() || !el.Bounds.Contains(act.TargetPoint) {
+				continue
+			}
+			area := el.Bounds.Width * el.Bounds.Height
+			elSens := el.Sensitive || IsPasswordElementRoleOrClass(el.Role)
+			if !hasBest || area < bestArea {
+				hasBest = true
+				bestArea = area
+				bestSens = elSens
+			}
+			interactive := isInteractiveControlRole(el.Role)
+			if interactive && (!hasBestInteractive || area < bestInteractiveSensArea) {
+				hasBestInteractive = true
+				bestInteractiveSensArea = area
+				bestInteractiveSens = elSens
+			}
+			if name := strings.TrimSpace(el.Name); name != "" {
+				if !hasBestNamed || area < bestNameArea {
+					hasBestNamed = true
+					bestNameArea = area
+					bestName = name
+				}
+				if interactive && (!hasBestInteractiveNamed || area < bestInteractiveArea) {
+					hasBestInteractiveNamed = true
+					bestInteractiveArea = area
+					bestInteractiveName = name
+				}
+			}
+		}
+		out.TargetControlSensitive = bestSens || bestInteractiveSens
+		out.UnderCursorLabel = combineTargetLabels(bestInteractiveName, bestName)
 	}
 	return out
 }
@@ -907,7 +1055,11 @@ func (b *SafetyBroker) inspectVerifiedTarget(ctx context.Context, act domain.Act
 	if targetWin.PID <= 0 {
 		return VerifiedTarget{}
 	}
-	if act.Kind != domain.ActionText && act.Kind != domain.ActionClick && act.Kind != domain.ActionDoubleClick {
+	if act.Kind != domain.ActionText &&
+		act.Kind != domain.ActionClick &&
+		act.Kind != domain.ActionDoubleClick &&
+		act.Kind != domain.ActionRightClick &&
+		!isKeyboardActivationAction(act) {
 		return VerifiedTarget{}
 	}
 	var (

@@ -141,22 +141,77 @@ func (b *linuxWaylandBackend) Displays(ctx context.Context) ([]domain.DisplayInf
 	return nil, fmt.Errorf("portal screencast: %w: no active Wayland outputs or portal streams", ErrUnsupportedPlatform)
 }
 
+func unionDisplayLogicalBounds(rects []domain.Rect) domain.Rect {
+	var (
+		hasValid bool
+		minX     float64
+		minY     float64
+		maxX     float64
+		maxY     float64
+	)
+	for _, r := range rects {
+		if !r.Valid() {
+			continue
+		}
+		x2 := r.X + r.Width
+		y2 := r.Y + r.Height
+		if !hasValid {
+			minX, minY, maxX, maxY = r.X, r.Y, x2, y2
+			hasValid = true
+			continue
+		}
+		if r.X < minX {
+			minX = r.X
+		}
+		if r.Y < minY {
+			minY = r.Y
+		}
+		if x2 > maxX {
+			maxX = x2
+		}
+		if y2 > maxY {
+			maxY = y2
+		}
+	}
+	if !hasValid {
+		return domain.Rect{}
+	}
+	out := domain.Rect{
+		X:      minX,
+		Y:      minY,
+		Width:  maxX - minX,
+		Height: maxY - minY,
+	}
+	if !out.Valid() {
+		return domain.Rect{}
+	}
+	return out
+}
+
 func (b *linuxWaylandBackend) ActiveWindow(ctx context.Context, _ []int) (domain.WindowIdentity, *domain.WindowIdentity, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.WindowIdentity{}, nil, fmt.Errorf("portal screencast: %w", err)
 	}
 	b.mu.Lock()
 	conn := b.conn
-	var primaryBounds domain.Rect
+	var bounds domain.Rect
 	if len(b.streams) > 0 {
-		primaryBounds = b.streams[0].display.LogicalBounds
+		rects := make([]domain.Rect, len(b.streams))
+		for i, st := range b.streams {
+			rects[i] = st.display.LogicalBounds
+		}
+		bounds = unionDisplayLogicalBounds(rects)
 	}
 	b.mu.Unlock()
 
 	locked := b.opts.isLocked(ctx, conn)
-	if !primaryBounds.Valid() {
+	if !bounds.Valid() {
 		if outs, err := b.opts.enumerateOutputs(ctx); err == nil && len(outs) > 0 {
-			primaryBounds = outs[0].LogicalBounds
+			rects := make([]domain.Rect, len(outs))
+			for i, out := range outs {
+				rects[i] = out.LogicalBounds
+			}
+			bounds = unionDisplayLogicalBounds(rects)
 		}
 	}
 	integrity := domain.IntegrityMedium
@@ -166,7 +221,7 @@ func (b *linuxWaylandBackend) ActiveWindow(ctx context.Context, _ []int) (domain
 	return domain.WindowIdentity{
 		WindowID:      "wayland-desktop",
 		AppID:         "wayland-compositor",
-		Bounds:        primaryBounds,
+		Bounds:        bounds,
 		Integrity:     integrity,
 		IsSecureInput: locked,
 		SensitiveApp:  locked,

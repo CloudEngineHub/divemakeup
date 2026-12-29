@@ -131,24 +131,46 @@ func TestV0715FeaturesBlackBox(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
-	rtBin := filepath.Join(binDir, "dive-runtime"+ext)
+	launcherBin := filepath.Join(binDir, "dive-launcher"+ext)
 	buildCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	buildCmd := exec.CommandContext(buildCtx, "go", "build", "-o", rtBin, "./cmd/dive-runtime")
+	buildCmd := exec.CommandContext(buildCtx, "go", "build", "-o", launcherBin, "./cmd/dive-launcher")
 	buildCmd.Dir = repoRoot
 	buildCmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
 	if out, bErr := buildCmd.CombinedOutput(); bErr != nil {
 		cancel()
-		t.Fatalf("build dive-runtime failed: %v\n%s", bErr, string(out))
+		t.Fatalf("build ./cmd/dive-launcher failed: %v\n%s", bErr, string(out))
 	}
 	cancel()
 
-	resolvedRTBin := v0710CanonicalPath(t, rtBin)
-	resolvedBinDir := filepath.Dir(resolvedRTBin)
+	// Verify unified binary handles --eval in-process and --internal-supervisor -recover-ledger cleanly.
+	evalCtx, evalCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	evalCmd := exec.CommandContext(evalCtx, launcherBin, "--eval")
+	evalOut, evalErr := evalCmd.CombinedOutput()
+	evalCancel()
+	if evalErr != nil {
+		t.Fatalf("dive-launcher --eval failed: %v\n%s", evalErr, string(evalOut))
+	}
+	var evalRep struct {
+		AllPassed bool `json:"all_passed"`
+	}
+	if err := json.Unmarshal(evalOut, &evalRep); err != nil || !evalRep.AllPassed {
+		t.Fatalf("dive-launcher --eval unexpected output: err=%v out=%s", err, string(evalOut))
+	}
+	supCtx, supCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	supCmd := exec.CommandContext(supCtx, launcherBin, "--internal-supervisor", "-ledger-snapshot", filepath.Join(t.TempDir(), "none.json"), "-session-id", "bb-v0715-sup", "-recover-ledger")
+	supOut, supErr := supCmd.CombinedOutput()
+	supCancel()
+	if supErr != nil {
+		t.Fatalf("dive-launcher --internal-supervisor -recover-ledger failed: %v\n%s", supErr, string(supOut))
+	}
+
 	testSelfBin, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	resolvedSelfBin := v0710CanonicalPath(t, testSelfBin)
+	resolvedRTBin := resolvedSelfBin
+	resolvedBinDir := filepath.Dir(resolvedRTBin)
 
 	rtDir, mkErr := os.MkdirTemp("", "dv-v0715-bb-")
 	if mkErr != nil {
@@ -251,7 +273,9 @@ func TestV0715FeaturesBlackBox(t *testing.T) {
 		defer cCancel()
 
 		principalID := fmt.Sprintf("rt-sub-%d", actionSeq)
-		cmd := exec.CommandContext(ctx, resolvedRTBin, "-ticket-file", filepath.Join(rtDir, principalID+".ticket"), "-proposal-file", "-")
+		tPath := filepath.Join(rtDir, principalID+".ticket")
+		cmd := exec.CommandContext(ctx, resolvedRTBin)
+		cmd.Env = append(os.Environ(), "DIVEMAKEUP_BB_HELPER=runtime", "DIVEMAKEUP_BB_TICKET_FILE="+tPath)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			t.Fatalf("stdin pipe: %v", err)
@@ -272,7 +296,6 @@ func TestV0715FeaturesBlackBox(t *testing.T) {
 			_ = cmd.Wait()
 			t.Fatalf("register runtime principal: %v", regErr)
 		}
-		tPath := filepath.Join(rtDir, principalID+".ticket")
 		if wErr := ipc.WriteTicketFileExclusive(tPath, ipc.Ticket{
 			PrincipalID:     principalID,
 			Role:            domain.RoleRuntime,

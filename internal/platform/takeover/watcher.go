@@ -118,6 +118,7 @@ type rawInputEvent struct {
 	winFlags        uint32
 	extraZero       bool
 	isRepeat        bool
+	isApprovalKey   bool
 	hasPoint        bool
 	point           domain.Point
 	detail          string
@@ -159,18 +160,21 @@ type Watcher struct {
 	mouseButtonHeldCount     atomic.Int32
 	mouseButtonHeldSinceNano atomic.Int64 // monotonic offset from baseTime in ns; -1 when unset
 
-	approvalMu              sync.RWMutex
-	approvalUntil           time.Time
-	approvalWindowRect      domain.Rect
-	approvalPressInside     bool
-	approvalLastEdgeAt      time.Time
-	pendingUnposClick       bool
-	pendingUnposClickSeq    uint64
-	pendingUnposClickDetail string
-	pendingUnposClickAt     time.Time
-	pendingUnposClickTimer  *time.Timer
-	unposClickExpireFn      func(ports.TakeoverSignal)
-	unposClickSyncFn        func(ports.TakeoverSignal)
+	approvalMu               sync.RWMutex
+	approvalUntil            time.Time
+	approvalWindowRect       domain.Rect
+	approvalPressInside      bool
+	approvalFocused          bool
+	approvalFocusChallengeID string
+	approvalFocusEpoch       uint64
+	approvalLastEdgeAt       time.Time
+	pendingUnposClick        bool
+	pendingUnposClickSeq     uint64
+	pendingUnposClickDetail  string
+	pendingUnposClickAt      time.Time
+	pendingUnposClickTimer   *time.Timer
+	unposClickExpireFn       func(ports.TakeoverSignal)
+	unposClickSyncFn         func(ports.TakeoverSignal)
 
 	// Bounded, opt-in gentle mouse micro-jitter dead-zone (default 0 = disabled, Codex P0-1).
 	deadZoneMu        sync.Mutex
@@ -370,6 +374,9 @@ func (w *Watcher) SetApprovalInProgress(ttl time.Duration) {
 	flushSig, fire = w.takePendingUnposClickLocked(true)
 	w.approvalPressInside = false
 	w.approvalLastEdgeAt = time.Time{}
+	w.approvalFocused = false
+	w.approvalFocusChallengeID = ""
+	w.approvalFocusEpoch = 0
 	if ttl <= 0 {
 		w.approvalUntil = time.Time{}
 	} else {
@@ -425,6 +432,41 @@ func (w *Watcher) NotifyApprovalWindowPointerEdge(pressed bool) {
 	w.approvalLastEdgeAt = now
 }
 
+// SetApprovalWindowFocused records whether the trusted approval window currently holds
+// keyboard focus. While focused during an active approval window, approval shortcut keys
+// (Enter/Return/KeypadEnter and Cmd/Super/Meta/Ctrl/Shift modifiers) are exempted from
+// triggering human takeover; Escape, all other keys, and clicks outside remain armed.
+func (w *Watcher) SetApprovalWindowFocused(focused bool) {
+	w.SetApprovalWindowFocusedForChallenge("", 0, focused)
+}
+
+// SetApprovalWindowFocusedForChallenge updates approval window keyboard focus ownership for a
+// specific (challengeID, epoch) so late blur reports from a previous challenge cannot clear focus
+// belonging to a newer active challenge.
+func (w *Watcher) SetApprovalWindowFocusedForChallenge(challengeID string, epoch uint64, focused bool) {
+	cid := strings.TrimSpace(challengeID)
+	now := w.nowFn()
+	w.approvalMu.Lock()
+	if focused {
+		if !w.approvalUntil.IsZero() && now.Before(w.approvalUntil) {
+			w.approvalFocused = true
+			w.approvalFocusChallengeID = cid
+			w.approvalFocusEpoch = epoch
+		} else {
+			w.approvalFocused = false
+			w.approvalFocusChallengeID = ""
+			w.approvalFocusEpoch = 0
+		}
+	} else {
+		if cid == "" || w.approvalFocusChallengeID == "" || (w.approvalFocusChallengeID == cid && w.approvalFocusEpoch == epoch) {
+			w.approvalFocused = false
+			w.approvalFocusChallengeID = ""
+			w.approvalFocusEpoch = 0
+		}
+	}
+	w.approvalMu.Unlock()
+}
+
 // ClearApprovalInProgress immediately resumes pointer-move takeover monitoring, clears approval
 // bounds, and synchronously invokes onSignal for any pending unpositioned click before returning
 // so broker decision handlers cannot race ahead of epoch revocation.
@@ -438,6 +480,9 @@ func (w *Watcher) ClearApprovalInProgress() {
 	w.approvalUntil = time.Time{}
 	w.approvalWindowRect = domain.Rect{}
 	w.approvalPressInside = false
+	w.approvalFocused = false
+	w.approvalFocusChallengeID = ""
+	w.approvalFocusEpoch = 0
 	w.approvalLastEdgeAt = time.Time{}
 	w.approvalMu.Unlock()
 	if flushSig != nil {
@@ -656,6 +701,9 @@ func (w *Watcher) handleApprovalPointer(now time.Time, ev rawInputEvent, detail 
 	rect := w.approvalWindowRect
 	if until.IsZero() || !now.Before(until) {
 		w.approvalPressInside = false
+		w.approvalFocused = false
+		w.approvalFocusChallengeID = ""
+		w.approvalFocusEpoch = 0
 		w.approvalLastEdgeAt = time.Time{}
 		flushSig, fire = w.takePendingUnposClickLocked(true)
 		w.approvalMu.Unlock()
@@ -714,6 +762,15 @@ func (w *Watcher) handleApprovalPointer(now time.Time, ev rawInputEvent, detail 
 		}
 		// Once a drag leaves rect (or started outside), fail closed.
 		w.approvalPressInside = false
+		return false, false
+	case rawKeyDown:
+		if ev.isApprovalKey && w.approvalFocused {
+			return true, false
+		}
+		if w.pendingUnposClick {
+			w.takePendingUnposClickLocked(false)
+			w.approvalPressInside = false
+		}
 		return false, false
 	default:
 		if w.pendingUnposClick {

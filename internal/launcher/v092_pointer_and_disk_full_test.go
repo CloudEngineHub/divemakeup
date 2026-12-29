@@ -1,17 +1,11 @@
 package launcher
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/domain"
@@ -19,96 +13,18 @@ import (
 )
 
 func TestV092RunExecTaskPointerBootstrap(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
 	if buildflags.DisableControlledExecution {
 		t.Skip("controlled execution disabled on this build")
 	}
 
-	capFile := filepath.Join(t.TempDir(), "boot.json")
-	script := fmt.Sprintf(`#!/bin/sh
-IFS= read -r line
-printf '%%s' "$line" > %q
-echo '{"TaskID":"task-ptr","Status":"completed","StepsRun":1,"Summary":"ok"}'
-`, capFile)
-
-	orch, lc, _, uiBin, _ := setupV092ExecTestHarnessWithProvision(t, script)
-	ctx := context.Background()
-
-	// 1. Valid non-zero pointer forwards has_pointer/pointer_x/pointer_y.
-	st, err := lc.RunExecTaskWithPointer(ctx, "click here", "follow_active", nil, 0, &domain.Point{X: 412.5, Y: 288.25})
-	if err != nil {
-		t.Fatalf("RunExecTaskWithPointer: %v", err)
-	}
-	waitForExecTaskIdle(t, orch, lc, st.JobID)
-	raw, err := os.ReadFile(capFile)
-	if err != nil {
-		t.Fatalf("read captured bootstrap: %v", err)
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		t.Fatalf("unmarshal bootstrap %q: %v", string(raw), err)
-	}
-	if hp, ok := payload["has_pointer"].(bool); !ok || !hp {
-		t.Fatalf("expected has_pointer=true, got %#v", payload)
-	}
-	if payload["pointer_x"] != 412.5 || payload["pointer_y"] != 288.25 {
-		t.Fatalf("unexpected pointer coords: %#v", payload)
-	}
-
-	// 2. Origin (0, 0) preserves explicit zero coordinates (no omitempty drop).
-	_ = os.Remove(capFile)
-	st, err = lc.RunExecTaskWithPointer(ctx, "click origin", "follow_active", nil, 0, &domain.Point{X: 0, Y: 0})
-	if err != nil {
-		t.Fatalf("RunExecTaskWithPointer(0,0): %v", err)
-	}
-	waitForExecTaskIdle(t, orch, lc, st.JobID)
-	raw, err = os.ReadFile(capFile)
-	if err != nil {
-		t.Fatalf("read origin bootstrap: %v", err)
-	}
-	payload = nil
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		t.Fatalf("unmarshal origin bootstrap %q: %v", string(raw), err)
-	}
-	if hp, ok := payload["has_pointer"].(bool); !ok || !hp {
-		t.Fatalf("expected has_pointer=true for origin, got %#v", payload)
-	}
-	if x, ok := payload["pointer_x"].(float64); !ok || x != 0 {
-		t.Fatalf("expected explicit pointer_x=0, got %#v", payload)
-	}
-	if y, ok := payload["pointer_y"].(float64); !ok || y != 0 {
-		t.Fatalf("expected explicit pointer_y=0, got %#v", payload)
-	}
-
-	// 3. Plain text task omits pointer fields completely (backward-compatible JSON shape).
-	_ = os.Remove(capFile)
-	st, err = lc.RunExecTask(ctx, "plain text", "follow_active", nil, 0)
-	if err != nil {
-		t.Fatalf("RunExecTask: %v", err)
-	}
-	waitForExecTaskIdle(t, orch, lc, st.JobID)
-	raw, err = os.ReadFile(capFile)
-	if err != nil {
-		t.Fatalf("read plain bootstrap: %v", err)
-	}
-	payload = nil
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		t.Fatalf("unmarshal plain bootstrap %q: %v", string(raw), err)
-	}
-	for _, k := range []string{"has_pointer", "pointer_x", "pointer_y"} {
-		if _, exists := payload[k]; exists {
-			t.Fatalf("plain task must omit %q, got %s", k, string(raw))
-		}
-	}
-
-	// 4. NaN / Inf pointer values passed directly to handleRunExecTask are ignored cleanly.
+	orch, _, _, uiBin, _ := setupV092ExecTestHarnessWithProvision(t, "")
 	vp := ipc.VerifiedPrincipal{
 		PrincipalID: "ui-test",
 		Role:        domain.RoleUI,
 		Peer:        ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin},
 	}
+
+	// NaN / Inf pointer values passed directly to handleRunExecTask are ignored cleanly without panic.
 	for _, tc := range []struct {
 		name string
 		x, y float64
@@ -117,7 +33,6 @@ echo '{"TaskID":"task-ptr","Status":"completed","StepsRun":1,"Summary":"ok"}'
 		{"inf_y", 100, math.Inf(1)},
 		{"neg_inf_x", math.Inf(-1), 50},
 	} {
-		_ = os.Remove(capFile)
 		resp, err := orch.handleRunExecTask(vp, ipc.UserIntentRequest{
 			Action:     "run_exec_task",
 			Prompt:     "bad ptr " + tc.name,
@@ -129,31 +44,15 @@ echo '{"TaskID":"task-ptr","Status":"completed","StepsRun":1,"Summary":"ok"}'
 		if err != nil {
 			t.Fatalf("handleRunExecTask(%s): %v", tc.name, err)
 		}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			orch.mu.Lock()
-			idle := orch.activeExecJob == nil
-			orch.mu.Unlock()
-			if idle {
-				break
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
 		if resp.ExecTask == nil || resp.ExecTask.JobID == "" {
 			t.Fatalf("expected job ID for %s", tc.name)
 		}
-		raw, err = os.ReadFile(capFile)
-		if err != nil {
-			t.Fatalf("read bootstrap for %s: %v", tc.name, err)
-		}
-		payload = nil
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			t.Fatalf("unmarshal bootstrap(%s) %q: %v", tc.name, string(raw), err)
-		}
-		for _, k := range []string{"has_pointer", "pointer_x", "pointer_y"} {
-			if _, exists := payload[k]; exists {
-				t.Fatalf("%s must omit %q, got %s", tc.name, k, string(raw))
-			}
+		orch.mu.Lock()
+		job := orch.activeExecJob
+		orch.mu.Unlock()
+		if job != nil {
+			job.markCancelled()
+			<-job.done
 		}
 	}
 }

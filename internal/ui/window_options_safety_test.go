@@ -73,7 +73,7 @@ func TestWindowOptionsPlatformSafety(t *testing.T) {
 	}
 
 	// AST scan guards all existing and future mygo.WindowOptions{...} literals.
-	scanDirs := []string{".", filepath.Join("..", "..", "cmd", "dive-approval")}
+	scanDirs := []string{".", filepath.Join("..", "approvalui")}
 	for _, dir := range scanDirs {
 		violations, err := scanWindowOptionsLiteralsInDir(dir)
 		if err != nil {
@@ -416,7 +416,7 @@ func checkWindowOptionsLiteralsInFile(fset *token.FileSet, file *ast.File) []str
 }
 
 func TestASTNoDragWindowWithClickOrPointer(t *testing.T) {
-	scanDirs := []string{".", filepath.Join("..", "..", "cmd", "dive-approval")}
+	scanDirs := []string{".", filepath.Join("..", "approvalui")}
 	for _, dir := range scanDirs {
 		violations, err := scanDragWindowConflictsInDir(dir)
 		if err != nil {

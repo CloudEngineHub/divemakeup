@@ -24,7 +24,7 @@ const (
 	qsAccessIdleTrim = 128
 	// MaxCustomInstructionsRunes caps user-entered guidance instructions safely.
 	MaxCustomInstructionsRunes = 2000
-	defaultQuickSettingsVer    = "v0.10.2"
+	defaultQuickSettingsVer    = "v0.11.0"
 )
 
 // QuickSettingsPage identifies the active page inside the inline Quick Settings drawer.
@@ -96,20 +96,22 @@ type QuickSettingsState struct {
 	OnOpenSkillsManager  func()
 
 	// Row 3: Voice & Sound
-	VoiceEnabled         *ui.Signal[bool]
-	MicPermissionOK      *ui.Signal[bool]
-	MicTestRunning       *ui.Signal[bool]
-	MicTestLevel         *ui.Signal[float32]
-	MicTestStatus        *ui.Signal[string]
-	MicTestTone          *ui.Signal[string]
-	OnTestMicrophone     func()
-	AutoListen           *ui.Signal[bool]
-	EarconsEnabled       *ui.Signal[bool]
-	OnVoiceEnabledChange func(enabled bool)
-	OnAutoListenChange   func(enabled bool)
-	OnEarconsChange      func(enabled bool)
-	OnLangChange         func(lang Language)
-	LangMenuOpen         *ui.Signal[bool]
+	VoiceEnabled               *ui.Signal[bool]
+	MicPermissionOK            *ui.Signal[bool]
+	MicTestRunning             *ui.Signal[bool]
+	MicTestLevel               *ui.Signal[float32]
+	MicTestStatus              *ui.Signal[string]
+	MicTestTone                *ui.Signal[string]
+	OnTestMicrophone           func()
+	AutoListen                 *ui.Signal[bool]
+	SystemAudioEnabled         *ui.Signal[bool]
+	EarconsEnabled             *ui.Signal[bool]
+	OnVoiceEnabledChange       func(enabled bool)
+	OnAutoListenChange         func(enabled bool)
+	OnSystemAudioEnabledChange func(enabled bool)
+	OnEarconsChange            func(enabled bool)
+	OnLangChange               func(lang Language)
+	LangMenuOpen               *ui.Signal[bool]
 
 	// Row 4: Safety
 	ExecMode               *ui.Signal[bool]
@@ -195,6 +197,7 @@ func NewQuickSettingsStateWithLang(langSig *ui.Signal[Language]) *QuickSettingsS
 		MicTestStatus:        ui.NewSignal(""),
 		MicTestTone:          ui.NewSignal(""),
 		AutoListen:           ui.NewSignal(false),
+		SystemAudioEnabled:   ui.NewSignal(false),
 		LangMenuOpen:         ui.NewSignal(false),
 		EarconsEnabled:       ui.NewSignal(true),
 		ExecMode:             ui.NewSignal(false),
@@ -420,6 +423,9 @@ func QuickSettingsDesiredHeightWithConfirm(page QuickSettingsPage, masReadOnly b
 	case QSSkills:
 		return 370
 	case QSVoice:
+		if !buildflags.IsStoreBuild() {
+			return 344
+		}
 		return 310
 	case QSSafety:
 		if masReadOnly {
@@ -1159,6 +1165,18 @@ func renderQSVoice(state *QuickSettingsState, rad RadiusSpec) {
 					})
 				}
 			})
+			// Opt-in System Audio loopback toggle (Direct builds only; strictly hidden in Store builds).
+			if !buildflags.IsStoreBuild() && state.SystemAudioEnabled != nil {
+				sysAudioLbl := v092Label(lang, "system_audio_label")
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+					ui.Text(sysAudioLbl).Style(s.FontSize(14), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.Grow(1))
+					ui.Switch(state.SystemAudioEnabled, "").Label(sysAudioLbl).OnChange(func() {
+						if state.OnSystemAudioEnabledChange != nil {
+							state.OnSystemAudioEnabledChange(state.SystemAudioEnabled.Get())
+						}
+					})
+				})
+			}
 			// Earcons sound cues toggle
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 				ui.Text(earconLbl).Style(s.FontSize(14), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.Grow(1))

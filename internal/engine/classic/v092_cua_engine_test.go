@@ -1333,12 +1333,13 @@ func TestV092PreDispatchVisualDriftAutoRetryAndSafetyInvariants(t *testing.T) {
 		}
 	})
 
-	// 4. Third consecutive drift pauses safely as RunPausedRejected.
-	t.Run("third_drift_pauses_rejected", func(t *testing.T) {
+	// 4. Fourth consecutive drift pauses safely as RunPausedRejected (maxPreDispatchDriftRetries = 3).
+	t.Run("fourth_drift_pauses_rejected", func(t *testing.T) {
 		prop := &scriptedResultProposer{results: []struct {
 			res domain.ActionResult
 			err error
 		}{
+			{res: domain.ActionResult{Outcome: domain.OutcomeRejected}, err: driftErr},
 			{res: domain.ActionResult{Outcome: domain.OutcomeRejected}, err: driftErr},
 			{res: domain.ActionResult{Outcome: domain.OutcomeRejected}, err: driftErr},
 			{res: domain.ActionResult{Outcome: domain.OutcomeRejected}, err: driftErr},
@@ -1360,8 +1361,8 @@ func TestV092PreDispatchVisualDriftAutoRetryAndSafetyInvariants(t *testing.T) {
 			t.Fatalf("NewEngine: %v", err)
 		}
 		res, err := eng.Run(context.Background(), "t-drift-cap", "click ok", 1)
-		if err == nil || res.Status != RunPausedRejected || len(prop.calls) != 3 {
-			t.Fatalf("expected RunPausedRejected after 3rd drift (2 retries), got status=%s calls=%d err=%v", res.Status, len(prop.calls), err)
+		if err == nil || res.Status != RunPausedRejected || len(prop.calls) != 4 {
+			t.Fatalf("expected RunPausedRejected after 4th drift (3 retries), got status=%s calls=%d err=%v", res.Status, len(prop.calls), err)
 		}
 	})
 

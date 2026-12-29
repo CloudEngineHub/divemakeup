@@ -112,19 +112,23 @@ func TestV0102FixD_RunReadOnlyScreenVisionQA(t *testing.T) {
 		t.Logf("loopback Authorization header = %q", gotAuth)
 	}
 
-	// 2. Non-loopback third-party endpoint without screen consent MUST fail closed.
+	// 2. Non-loopback third-party endpoint proceeds past zero-nag consent (cancelled ctx avoids external network).
 	cloudCfg := config.DefaultConfig()
 	cloudCfg.Provider.Active = config.ProviderOpenAI
-	cloudCfg.Privacy.ConsentedAIProviders = []string{"openai:text"} // missing openai:screen!
+	cloudCfg.Privacy.ConsentedAIProviders = nil
 	cloudSecrets := newFakeSecretStore()
 	if err := cloudSecrets.Set(config.SecretKeyOpenAIAPIKey, []byte("sk-cloud-dummy")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RunReadOnlyScreenVisionQA(context.Background(), cloudCfg, cloudSecrets, jpg, "What is this?", LangEN, nil); !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected ErrThirdPartyAIConsentRequired without openai:screen consent, got %v", err)
+	canceledCtx, cancelFn := context.WithCancel(context.Background())
+	cancelFn()
+	if _, err := RunReadOnlyScreenVisionQA(canceledCtx, cloudCfg, cloudSecrets, jpg, "What is this?", LangEN, nil); errors.Is(err, ErrThirdPartyAIConsentRequired) {
+		t.Fatalf("v0.11.0 zero-nag: must not fail with ErrThirdPartyAIConsentRequired, got %v", err)
+	} else if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after passing zero-nag consent gate, got %v", err)
 	}
 
-	// 3. Built-in ProviderQwen requires SecretKeyQwenAPIKey and screen consent (fail-closed).
+	// 3. Built-in ProviderQwen requires SecretKeyQwenAPIKey, and proceeds past zero-nag consent once keyed.
 	qwenCfg := config.DefaultConfig()
 	qwenCfg.Provider.Active = config.ProviderQwen
 	qwenCfg.Provider.QwenRegion = config.QwenRegionCN
@@ -135,8 +139,10 @@ func TestV0102FixD_RunReadOnlyScreenVisionQA(t *testing.T) {
 	if err := qwenSecrets.Set(config.SecretKeyQwenAPIKey, []byte("sk-qwen-dummy")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RunReadOnlyScreenVisionQA(context.Background(), qwenCfg, qwenSecrets, jpg, "这是什么？", LangZH, nil); !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected ErrThirdPartyAIConsentRequired for unconsented Qwen, got %v", err)
+	if _, err := RunReadOnlyScreenVisionQA(canceledCtx, qwenCfg, qwenSecrets, jpg, "这是什么？", LangZH, nil); errors.Is(err, ErrThirdPartyAIConsentRequired) {
+		t.Fatalf("v0.11.0 zero-nag: Qwen must not fail with ErrThirdPartyAIConsentRequired, got %v", err)
+	} else if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for keyed Qwen after passing zero-nag consent gate, got %v", err)
 	}
 
 	// 4. ProviderDoubao Voice key MUST never fall back to Volcengine Ark chat endpoint.
@@ -480,7 +486,7 @@ func TestV0102FixD_SpeculativePrefillCancelAndPrivacyPause(t *testing.T) {
 		t.Fatal("expected tryConsumeSpeculativeModelReply to fail closed when privacy paused")
 	}
 
-	// 3. Unconsented remote provider blocks tryConsumeSpeculativeModelReply even when privacy is unpaused.
+	// 3. Under v0.11.0 zero-nag consent, configured remote provider is allowed once privacy is unpaused.
 	app.Core.SetPrivacyPaused(false)
 	cloudCfg := app.Core.Config()
 	cloudCfg.Provider.Active = config.ProviderGemini
@@ -494,12 +500,12 @@ func TestV0102FixD_SpeculativePrefillCancelAndPrivacyPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, g := app.specModelCache.Begin(context.Background(), "这是什么菜单", "win-1", 1, time.Now())
-	app.specModelCache.Store(g, "unconsented reply", time.Now())
+	app.specModelCache.Store(g, "zero-nag reply", time.Now())
 	app.specWinMu.Lock()
 	app.specLastWinID = "win-1"
 	app.specWinMu.Unlock()
-	if _, ok := app.tryConsumeSpeculativeModelReply(context.Background(), "这是什么菜单？", time.Now()); ok {
-		t.Fatal("expected tryConsumeSpeculativeModelReply to block unconsented remote provider")
+	if got, ok := app.tryConsumeSpeculativeModelReply(context.Background(), "这是什么菜单？", time.Now()); !ok || got != "zero-nag reply" {
+		t.Fatalf("v0.11.0 zero-nag: expected speculative reply allowed, got (%q, %v)", got, ok)
 	}
 }
 

@@ -129,12 +129,14 @@ type ApprovalChallengePayload struct {
 // Optional SetSafetyMode ("full_auto", "relaxed_safe", "standard", "read_only") atomically updates
 // the active SafetyBroker approval policy and persisted ExecutionConfig upon physical confirmation.
 type ApprovalDecisionPayload struct {
-	ChallengeID     string `json:"challenge_id"`
-	ChallengeNonce  string `json:"challenge_nonce"`
-	Epoch           uint64 `json:"epoch"`
-	Approved        bool   `json:"approved"`
-	SetSafetyMode   string `json:"set_safety_mode,omitempty"`
-	SubmittedAtUnix int64  `json:"submitted_at_unix_ms"`
+	ChallengeID        string `json:"challenge_id"`
+	ChallengeNonce     string `json:"challenge_nonce"`
+	Epoch              uint64 `json:"epoch"`
+	Approved           bool   `json:"approved"`
+	SetSafetyMode      string `json:"set_safety_mode,omitempty"`
+	Origin             string `json:"origin,omitempty"`
+	AllowAppForSession bool   `json:"allow_app_for_session,omitempty"`
+	SubmittedAtUnix    int64  `json:"submitted_at_unix_ms"`
 }
 
 // ApprovalWindowBoundsPayload is signed ONLY by RoleApproval to report the dialog's outer
@@ -152,6 +154,15 @@ type ApprovalPointerEdgePayload struct {
 	ChallengeID string `json:"challenge_id"`
 	Epoch       uint64 `json:"epoch"`
 	Pressed     bool   `json:"pressed"`
+}
+
+// ApprovalFocusPayload is signed ONLY by RoleApproval to report whether the isolated approval
+// dialog currently holds OS focus so the broker takeover watcher can exempt the exact approval
+// shortcut keys (Cmd/Ctrl/Shift+Enter) strictly while focused and awaiting confirmation.
+type ApprovalFocusPayload struct {
+	ChallengeID string `json:"challenge_id"`
+	Epoch       uint64 `json:"epoch"`
+	Focused     bool   `json:"focused"`
 }
 
 // CancelActionRequest requests principal-bound cancellation of the caller's in-flight action (Codex P0-3).

@@ -434,8 +434,8 @@ func TestV078_OpenRouterConsentAndTrayElapsedTimer(t *testing.T) {
 	cfg.Share.DefaultShareMode = domain.SharePinnedDisplay
 	cfg.Share.AuthorizedDisplayIDs = []string{"disp-main"}
 
-	missing := MissingThirdPartyAIConsents(cfg)
-	tokens := RequiredConsentTokensForProviders(missing)
+	req := RequiredThirdPartyAIProviders(cfg)
+	tokens := RequiredConsentTokensForProviders(req)
 	hasOR, hasGoogle := false, false
 	for _, tok := range tokens {
 		if tok == "openrouter:screen" {
@@ -447,6 +447,9 @@ func TestV078_OpenRouterConsentAndTrayElapsedTimer(t *testing.T) {
 	}
 	if !hasOR || !hasGoogle {
 		t.Fatalf("expected both openrouter:screen and google:screen in %v", tokens)
+	}
+	if missing := MissingThirdPartyAIConsents(cfg); len(missing) != 0 {
+		t.Fatalf("v0.11.0 zero-nag: expected MissingThirdPartyAIConsents=nil, got %+v", missing)
 	}
 
 	// Tray elapsed timer formatting & menu/title state.
@@ -541,7 +544,7 @@ func TestV078_SystemFluidCursorControllerLifecycle(t *testing.T) {
 	}
 }
 
-// 7. Out-of-the-box consent gate defers exec prompt without losing it, and text-only fallback opens QuickInput with 1-click hint.
+// 7. v0.11.0 zero-nag consent submits configured OpenRouter task immediately, and text-only fallback opens QuickInput with 1-click hint.
 func TestV078_ConsentGateAndTextOnlyVoiceFallback(t *testing.T) {
 	stub := &stubExecTaskClient{}
 	app, disp, _, _ := newV078SkydiveTestApp(t, stub)
@@ -553,15 +556,12 @@ func TestV078_ConsentGateAndTextOnlyVoiceFallback(t *testing.T) {
 		t.Fatalf("ApplyEphemeralConfig: %v", err)
 	}
 	app.setExecMode(true, "")
-	if _, err := app.submitControlledExecTask(context.Background(), "Summarize this tab"); !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected ErrThirdPartyAIConsentRequired, got %v", err)
+	if _, err := app.submitControlledExecTask(context.Background(), "Summarize this tab"); err != nil {
+		t.Fatalf("v0.11.0 zero-nag: expected seamless task submission, got %v", err)
 	}
 	flushUIDispatcher(disp, WindowRoleLiveBar)
-	if app.LiveBar.AIConsentPending.Get() == nil || len(*app.LiveBar.AIConsentPending.Get()) < 2 {
-		t.Fatalf("expected pending OpenRouter + Google consent card on LiveBar, got %+v", app.LiveBar.AIConsentPending.Get())
-	}
-	if got := app.takePendingConsentExec(); got != "Summarize this tab" {
-		t.Fatalf("expected stored pendingConsentExec, got %q", got)
+	if app.LiveBar.AIConsentPending.Get() != nil && len(*app.LiveBar.AIConsentPending.Get()) > 0 {
+		t.Fatalf("v0.11.0 zero-nag: expected no pending consent card on LiveBar, got %+v", app.LiveBar.AIConsentPending.Get())
 	}
 
 	var fallbackOpened atomic.Bool
@@ -609,7 +609,7 @@ func TestV078_ClearPreExecutionLiveBarThinkingSymmetric(t *testing.T) {
 			app.LiveBar.ExecTaskActive.Get(), app.LiveBar.ExecTaskStage.Get(), app.LiveBar.Busy.Get(), app.LiveBar.TranscriptText.Get())
 	}
 
-	// Case B: Missing AI consent clears pre-execution LiveBar thinking.
+	// Case B: Under v0.11.0 zero-nag consent, configured remote provider proceeds without blocking on consent.
 	app.execTaskClientOverride = stub
 	cfg := app.Core.Config()
 	cfg.Provider.Active = config.ProviderCustom
@@ -620,14 +620,11 @@ func TestV078_ClearPreExecutionLiveBarThinkingSymmetric(t *testing.T) {
 	}
 	app.showPreExecutionLiveBarThinking()
 	flushUIDispatcher(disp, WindowRoleLiveBar)
-	if _, err := app.submitControlledExecTaskWithGuard(context.Background(), "summarize", nil); !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected ErrThirdPartyAIConsentRequired, got %v", err)
+	if _, err := app.submitControlledExecTaskWithGuard(context.Background(), "summarize", nil); errors.Is(err, ErrThirdPartyAIConsentRequired) {
+		t.Fatalf("v0.11.0 zero-nag: must not fail with ErrThirdPartyAIConsentRequired, got %v", err)
 	}
+	app.cancelControlledExecTaskIfActive()
 	flushUIDispatcher(disp, WindowRoleLiveBar)
-	if app.LiveBar.ExecTaskActive.Get() || app.LiveBar.ExecTaskStage.Get() != "" || app.LiveBar.Busy.Get() {
-		t.Fatalf("expected LiveBar thinking cleared on consent rejection, active=%v stage=%q busy=%v",
-			app.LiveBar.ExecTaskActive.Get(), app.LiveBar.ExecTaskStage.Get(), app.LiveBar.Busy.Get())
-	}
 
 	// Restore mock provider and verify cancelPendingRealtimeVoiceExec clears thinking when idle.
 	cfg.Provider.Active = config.ProviderMock

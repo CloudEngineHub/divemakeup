@@ -41,14 +41,14 @@ icons:
 	GOTOOLCHAIN=local $(GO) run ./scripts/gen_icons.go
 
 build-all:
-	rm -rf bin/darwin-arm64 bin/darwin-amd64 bin/windows-amd64 bin/windows-arm64
-	mkdir -p bin/darwin-arm64 bin/darwin-amd64 bin/windows-amd64 bin/windows-arm64
-	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -o bin/darwin-arm64/ ./cmd/...
-	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(GO) build -o bin/darwin-amd64/ ./cmd/...
-	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -ldflags="-H=windowsgui" -o bin/windows-amd64/ ./cmd/dive ./cmd/dive-approval ./cmd/dive-launcher
-	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -o bin/windows-amd64/ ./cmd/dive-broker ./cmd/dive-supervisor ./cmd/dive-runtime ./cmd/dive-mcp
-	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build -ldflags="-H=windowsgui" -o bin/windows-arm64/ ./cmd/dive ./cmd/dive-approval ./cmd/dive-launcher
-	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build -o bin/windows-arm64/ ./cmd/dive-broker ./cmd/dive-supervisor ./cmd/dive-runtime ./cmd/dive-mcp
+	rm -rf bin/darwin-arm64 bin/darwin-amd64 bin/windows-amd64 bin/windows-arm64 bin/linux-amd64 bin/linux-arm64
+	mkdir -p bin/darwin-arm64 bin/darwin-amd64 bin/windows-amd64 bin/windows-arm64 bin/linux-amd64 bin/linux-arm64
+	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -o bin/darwin-arm64/dive-launcher ./cmd/dive-launcher
+	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(GO) build -o bin/darwin-amd64/dive-launcher ./cmd/dive-launcher
+	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -ldflags="-H=windowsgui" -o bin/windows-amd64/dive-launcher.exe ./cmd/dive-launcher
+	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build -ldflags="-H=windowsgui" -o bin/windows-arm64/dive-launcher.exe ./cmd/dive-launcher
+	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -o bin/linux-amd64/dive-launcher ./cmd/dive-launcher
+	GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -o bin/linux-arm64/dive-launcher ./cmd/dive-launcher
 
 package-macos:
 	GO_BIN="$(GO)" VERSION="$(VERSION)" BUNDLE_MODE="$(or $(BUNDLE_MODE),thin)" ARCH=arm64 ./scripts/package_macos.sh

@@ -359,6 +359,11 @@ func defaultProviderBuilderWithSTTOverrideAndConfig(
 			}
 		}
 	}
+	realtimeVoice := strings.TrimSpace(policy.Speech().RealtimeVoice)
+	nonOpenAIVoice := realtimeVoice
+	if strings.EqualFold(nonOpenAIVoice, config.DefaultTTSVoice) {
+		nonOpenAIVoice = ""
+	}
 	switch policy.Provider() {
 	case config.ProviderMock:
 		return mockprov.NewProvider(mockprov.Options{
@@ -371,6 +376,7 @@ func defaultProviderBuilderWithSTTOverrideAndConfig(
 		return qwen.NewProvider(qwen.Options{
 			Secrets:           secrets,
 			Budget:            budget,
+			Voice:             nonOpenAIVoice,
 			LanguageDirective: langDirective,
 		})
 	case config.ProviderGemini:
@@ -380,6 +386,7 @@ func defaultProviderBuilderWithSTTOverrideAndConfig(
 		return gemini.NewProvider(gemini.Options{
 			Secrets:           secrets,
 			Budget:            budget,
+			Voice:             nonOpenAIVoice,
 			LanguageDirective: langDirective,
 		})
 	case config.ProviderOpenAI:
@@ -389,15 +396,21 @@ func defaultProviderBuilderWithSTTOverrideAndConfig(
 		return openaiprov.NewProvider(openaiprov.Options{
 			Secrets:           secrets,
 			Budget:            budget,
+			Voice:             realtimeVoice,
 			LanguageDirective: langDirective,
 		})
 	case config.ProviderDoubao:
 		if secrets == nil {
 			return nil, config.ErrSecretStoreUnsupported
 		}
+		doubaoVoice := policy.DoubaoVoice()
+		if doubaoVoice == "" || (doubaoVoice == config.DefaultDoubaoVoice && nonOpenAIVoice != "") {
+			doubaoVoice = nonOpenAIVoice
+		}
 		return doubaoprov.NewProvider(doubaoprov.Options{
 			Secrets:           secrets,
 			Budget:            budget,
+			Voice:             doubaoVoice,
 			LanguageDirective: langDirective,
 		})
 	case config.ProviderCustom:
@@ -674,8 +687,18 @@ func NewSessionCore(opts SessionCoreOptions) *SessionCore {
 	sc.recoveredFromCorrupt.Store(recoveredFromCorrupt)
 	sc.lastActivityNano.Store(nowFn().UnixNano())
 	sc.applyRuntimePreferences(cfg)
+	sc.syncMicSystemAudioPreference(cfg)
 	sc.rebuildDecisionRouterLocked()
 	return sc
+}
+
+func (c *SessionCore) syncMicSystemAudioPreference(cfg config.Config) {
+	if c == nil || c.mic == nil {
+		return
+	}
+	if sa, ok := c.mic.(interface{ SetIncludeSystemAudio(bool) }); ok {
+		sa.SetIncludeSystemAudio(cfg.Audio.EffectiveSystemAudioEnabled())
+	}
 }
 
 // RecoveredFromCorrupt reports whether startup loaded a read-only fallback config after
@@ -963,6 +986,7 @@ func (c *SessionCore) ApplyEphemeralConfig(cfg config.Config) error {
 	c.opMu.Unlock()
 	c.echoGate.SetRoute(toMediaRoute(clean.Audio.OutputRoute), c.epochs.Current())
 	c.applyRuntimePreferences(clean)
+	c.syncMicSystemAudioPreference(clean)
 	return nil
 }
 
@@ -1354,6 +1378,7 @@ func (c *SessionCore) commitPlatformBundleInternal(
 	locked = false
 
 	c.applyRuntimePreferences(clean)
+	c.syncMicSystemAudioPreference(clean)
 	if shareSelectionInvalidatesPortalToken(oldShare, clean.Share) {
 		c.clearPortalRestoreTokenIfLinux()
 	}
@@ -2299,6 +2324,7 @@ func (c *SessionCore) commitConfigWhileTransitioning(clean config.Config) (reaut
 	locked = false
 
 	c.applyRuntimePreferences(clean)
+	c.syncMicSystemAudioPreference(clean)
 	if shareSelectionInvalidatesPortalToken(oldShare, clean.Share) {
 		c.clearPortalRestoreTokenIfLinux()
 	}
@@ -2582,12 +2608,6 @@ func (c *SessionCore) StartLiveSession(ctx context.Context) error {
 		c.emitIssue(control.ClassifyError(err))
 		return err
 	}
-	if missing := MissingThirdPartyAIConsents(cfg); len(missing) > 0 {
-		if c.cb.OnAIConsentRequired != nil {
-			c.cb.OnAIConsentRequired(missing)
-		}
-		return ErrThirdPartyAIConsentRequired
-	}
 
 	var secretReader config.SecretReader
 	var resolvedPrimarySlot config.SecretKey
@@ -2812,19 +2832,7 @@ func (c *SessionCore) StartLiveSession(ctx context.Context) error {
 		_ = eng.Close()
 		return errors.New("session: cannot activate screen sharing while Replay window is open without verified capture exclusion")
 	}
-	// Codex Shard A P1-A1: Fail closed if third-party AI consent was revoked or became insufficient
-	// while StartLiveSession was connecting off-lock.
-	if len(RequiredThirdPartyAIProviders(cfg)) > 0 {
-		missingNow := missingThirdPartyAIConsentsForPrivacy(cfg, c.cfg.Privacy)
-		if c.consentRev.Load() != startConsentRev || len(missingNow) > 0 {
-			c.opMu.Unlock()
-			_ = eng.Close()
-			if len(missingNow) > 0 && c.cb.OnAIConsentRequired != nil {
-				c.cb.OnAIConsentRequired(missingNow)
-			}
-			return ErrThirdPartyAIConsentRequired
-		}
-	}
+	_ = startConsentRev
 	c.activeEngine = eng
 	c.activePolicy = &pol
 	c.activeResolvedSecretSlot = resolvedPrimarySlot
@@ -5833,8 +5841,7 @@ func (c *SessionCore) AbortSpeculativeSTT() {
 }
 
 // NewConfiguredTTSClient builds a standalone TTSClient from the current config and SecretStore
-// without leaking credentials outside the callback. Returns (nil, nil) when TTS is disabled or unconfigured,
-// and ErrThirdPartyAIConsentRequired when a non-loopback endpoint lacks explicit user consent.
+// without leaking credentials outside the callback. Returns (nil, nil) when TTS is disabled or unconfigured.
 func (c *SessionCore) NewConfiguredTTSClient() (*speech.TTSClient, error) {
 	if c == nil {
 		return nil, nil
@@ -5843,9 +5850,6 @@ func (c *SessionCore) NewConfiguredTTSClient() (*speech.TTSClient, error) {
 	spCfg := cfg.Speech
 	if !spCfg.TTSEnabled || spCfg.EffectiveTTSProvider() == config.SpeechTTSNone || strings.TrimSpace(spCfg.TTSBaseURL) == "" {
 		return nil, nil
-	}
-	if !hasTTSThirdPartyConsent(cfg) {
-		return nil, ErrThirdPartyAIConsentRequired
 	}
 	secrets := c.secrets
 	localCfg := cfg.LocalLLM

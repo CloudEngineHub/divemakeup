@@ -444,6 +444,10 @@ ZERO_MYGO_PKGS=(
   ./internal/uiclient/...
   ./internal/eval/...
   ./internal/launcher/...
+  ./internal/brokerhost/...
+  ./internal/runtimehost/...
+  ./internal/supervisorhost/...
+  ./internal/mcphost/...
   ./internal/broker/...
   ./internal/executor/...
   ./internal/store/...
@@ -451,11 +455,6 @@ ZERO_MYGO_PKGS=(
   ./internal/telemetry/...
   ./internal/privacy/...
   ./internal/platform/...
-  ./cmd/dive-launcher
-  ./cmd/dive-broker
-  ./cmd/dive-supervisor
-  ./cmd/dive-runtime
-  ./cmd/dive-mcp
 )
 for opt_pkg in ./internal/config ./internal/media ./internal/engine ./internal/adapters/realtime; do
   if [[ -d "$opt_pkg" ]]; then
@@ -464,14 +463,14 @@ for opt_pkg in ./internal/config ./internal/media ./internal/engine ./internal/a
 done
 
 # Relational gate (Pi P1-5): Fail closed if ANY top-level package directory under ./internal/
-# (other than explicitly UI-bound ./internal/ui and ./internal/adapters) is missing from ZERO_MYGO_PKGS.
+# (other than explicitly UI-bound ./internal/ui, ./internal/approvalui, and ./internal/adapters) is missing from ZERO_MYGO_PKGS.
 check_internal_pkg_coverage() {
   local d base covered pkg
   for d in ./internal/*; do
     [[ -d "$d" ]] || continue
     base="$(basename "$d")"
     case "$base" in
-      ui|adapters) continue ;;
+      ui|approvalui|adapters) continue ;;
     esac
     covered=0
     for pkg in "${ZERO_MYGO_PKGS[@]}"; do
@@ -528,13 +527,8 @@ TARGETS=(
 )
 
 EXPECTED_CMDS=(
-  "dive"
   "dive-launcher"
-  "dive-approval"
-  "dive-broker"
-  "dive-supervisor"
-  "dive-runtime"
-  "dive-mcp"
+  "dive"
 )
 
 BUILD_DIR="$(mktemp -d)"
@@ -572,8 +566,9 @@ run_target_isolation_and_build() {
     echo "$ipc_importers" >&2
     exit 1
   fi
-  # Gate 2e (Codex P1-6 & P2-6 & ADR-0004): Proposers & Launcher NEVER link broker/executor/input/takeover, internal/store, or modernc.org/sqlite directly.
-  check_forbidden_deps "Gate2e-Proposer:${target}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|platform/takeover)|modernc\.org/sqlite)($|/)' ./cmd/dive-launcher ./internal/launcher/... ./cmd/dive-runtime ./cmd/dive-mcp ./internal/engine/classic/... ./internal/mcpserver/...
+  # Gate 2e (ADR-0007): Proposers NEVER link broker/executor/input/takeover, internal/store, or modernc.org/sqlite directly.
+  # Note: internal/launcher hosts internal/brokerhost in-process in the unified dive-launcher binary.
+  check_forbidden_deps "Gate2e-Proposer:${target}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|platform/takeover)|modernc\.org/sqlite)($|/)' ./internal/runtimehost/... ./internal/engine/classic/... ./internal/mcpserver/...
   # Verify cmd/dive never directly imports github.com/egoist/mygo (must route through Gate2d-checked internal/ui).
   if ! dive_imports="$("$GO_BIN" list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}' ./cmd/dive)"; then
     echo "FAIL [Gate2d:${target}]: go list imports for ./cmd/dive failed" >&2
@@ -584,20 +579,25 @@ run_target_isolation_and_build() {
     echo "FAIL [Gate2d:${target}]: cmd/dive directly imports MyGo (route via internal/ui): $direct_mygo" >&2
     exit 1
   fi
-  check_forbidden_deps "Gate3:${target}" '^(github\.com/web-casa/divemakeup/internal/(dsl|skills|ui|uiclient|launcher|broker|ports|privacy|platform|executor|store|mcpserver)|modernc\.org/sqlite)($|/)' ./cmd/dive-approval
+  check_forbidden_deps "Gate3:${target}" '^(github\.com/web-casa/divemakeup/internal/(dsl|skills|ui|uiclient|launcher|broker|ports|privacy|platform|executor|store|mcpserver)|modernc\.org/sqlite)($|/)' ./internal/approvalui
   ui_go_files="$("$GO_BIN" list -f '{{range .GoFiles}}{{.}}{{"\n"}}{{end}}' ./internal/ui)"
   if grep -qx "content_protection_qa.go" <<<"$ui_go_files"; then
     echo "FAIL [Gate3-QATag:${target}]: content_protection_qa.go leaked into default build of ./internal/ui" >&2
+    exit 1
+  fi
+  local approval_go_files
+  approval_go_files="$("$GO_BIN" list -f '{{range .GoFiles}}{{.}}{{"\n"}}{{end}}' ./internal/approvalui)"
+  if grep -qx "content_protection_qa.go" <<<"$approval_go_files"; then
+    echo "FAIL [Gate3-QATag:${target}]: content_protection_qa.go leaked into default build of ./internal/approvalui" >&2
     exit 1
   fi
 
   out_dir="${BUILD_DIR}/${target_os}-${target_arch}"
   mkdir -p "$out_dir"
   if [[ "$target_os" == "windows" ]]; then
-    "$GO_BIN" build -ldflags="-H=windowsgui" -o "${out_dir}/" ./cmd/dive ./cmd/dive-approval ./cmd/dive-launcher
-    "$GO_BIN" build -o "${out_dir}/" ./cmd/dive-broker ./cmd/dive-supervisor ./cmd/dive-runtime ./cmd/dive-mcp
+    "$GO_BIN" build -ldflags="-H=windowsgui" -o "${out_dir}/" ./cmd/dive-launcher ./cmd/dive
   else
-    "$GO_BIN" build -o "${out_dir}/" ./cmd/...
+    "$GO_BIN" build -o "${out_dir}/" ./cmd/dive-launcher ./cmd/dive
   fi
 
   ext=""
@@ -640,7 +640,7 @@ for target in "${TARGETS[@]}"; do
     echo "FAIL [Gate2c:${target}]: empty pure-core package list" >&2
     exit 1
   fi
-  ui_mygo_out="$(GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 "$GO_BIN" list -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./cmd/dive)"
+  ui_mygo_out="$(GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 "$GO_BIN" list -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
   mapfile -t ui_mygo_dirs <<<"$ui_mygo_out"
   if [[ -z "$ui_mygo_out" || "${#ui_mygo_dirs[@]}" -eq 0 ]]; then
     echo "FAIL [Gate2d:${target}]: empty ui/mygo package list" >&2
@@ -654,11 +654,11 @@ for target in "${TARGETS[@]}"; do
   fi
   "$GO_BIN" run ./scripts/check_readonly_ast.go -mode readonly-ffi -goos "$target_os" -goarch "$target_arch" "${readonly_dirs[@]}"
   "$GO_BIN" run ./scripts/check_readonly_ast.go -mode pure-core -goos "$target_os" -goarch "$target_arch" "${pure_core_dirs[@]}"
-  "$GO_BIN" run ./scripts/check_readonly_ast.go -mode mygo-ui-allowlist -goos "$target_os" -goarch "$target_arch" "${ui_mygo_dirs[@]}"
+  "$GO_BIN" run ./scripts/check_readonly_ast.go -mode mygo-ui-allowlist -store=false -goos "$target_os" -goarch "$target_arch" "${ui_mygo_dirs[@]}"
   "$GO_BIN" run ./scripts/check_readonly_ast.go -mode uiclient-readonly -goos "$target_os" -goarch "$target_arch" "${uiclient_dirs[@]}"
   (run_target_isolation_and_build "$target" "$target_os" "$target_arch")
 done
-echo "PASS: All ${#TARGETS[@]} targets passed isolation gates, AST read-only allowlist, and produced all 7 CGO_ENABLED=0 binaries."
+echo "PASS: All ${#TARGETS[@]} targets passed isolation gates, AST read-only allowlist, and produced all ${#EXPECTED_CMDS[@]} CGO_ENABLED=0 binaries."
 
 echo "=== Gate 5a: Unit tests (CGO_ENABLED=0) ==="
 CGO_ENABLED=0 "$GO_BIN" test -count=1 ./...
@@ -678,12 +678,19 @@ run_mas_gate7_arch() {
   local mas_arch="$1"
   local mas_out="${BUILD_DIR}/mas-darwin-${mas_arch}"
   export GOOS=darwin GOARCH="$mas_arch" CGO_ENABLED=0
+  local ui_mygo_out
+  ui_mygo_out="$("$GO_BIN" list -tags="mygo_appstore,mas" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
+  mapfile -t ui_mygo_dirs <<<"$ui_mygo_out"
+  if [[ -z "$ui_mygo_out" || "${#ui_mygo_dirs[@]}" -eq 0 ]]; then
+    echo "FAIL [Gate7-MAS-Gate2d:darwin/${mas_arch}]: empty ui/mygo package list" >&2
+    exit 1
+  fi
+  "$GO_BIN" run ./scripts/check_readonly_ast.go -mode mygo-ui-allowlist -store=true -tags="mygo_appstore,mas" -goos darwin -goarch "$mas_arch" "${ui_mygo_dirs[@]}"
   check_forbidden_deps "Gate7-MAS-Gate1:darwin/${mas_arch}" '^github\.com/egoist/mygo($|/)' -tags="mygo_appstore,mas" "${ZERO_MYGO_PKGS[@]}"
   check_forbidden_deps "Gate7-MAS-Gate2:darwin/${mas_arch}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|mcpserver|launcher|platform/takeover)|modernc\.org/sqlite)($|/)' -tags="mygo_appstore,mas" ./cmd/dive
-  check_forbidden_deps "Gate7-MAS-Runtime-NoExec:darwin/${mas_arch}" '^os/exec($|/)' -tags="mygo_appstore,mas" ./cmd/dive-runtime
+  check_forbidden_deps "Gate7-MAS-RuntimeHost-NoExec:darwin/${mas_arch}" '^os/exec($|/)' -tags="mygo_appstore,mas" ./internal/runtimehost
   mkdir -p "$mas_out"
   "$GO_BIN" build -trimpath -tags="mygo_appstore,mas" -o "${mas_out}/dive" ./cmd/dive
-  "$GO_BIN" build -trimpath -tags="mygo_appstore,mas" -o "${mas_out}/dive-runtime" ./cmd/dive-runtime
   GO_BIN="$GO_BIN" python3 - "${mas_out}/dive" <<'PY'
 import os, re, subprocess, sys
 go_bin = os.environ["GO_BIN"]
@@ -707,14 +714,21 @@ run_msstore_gate7_arch() {
   local ms_arch="$1"
   local ms_out="${BUILD_DIR}/msstore-windows-${ms_arch}"
   export GOOS=windows GOARCH="$ms_arch" CGO_ENABLED=0
+  local ui_mygo_out
+  ui_mygo_out="$("$GO_BIN" list -tags="msstore" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
+  mapfile -t ui_mygo_dirs <<<"$ui_mygo_out"
+  if [[ -z "$ui_mygo_out" || "${#ui_mygo_dirs[@]}" -eq 0 ]]; then
+    echo "FAIL [Gate7-MSStore-Gate2d:windows/${ms_arch}]: empty ui/mygo package list" >&2
+    exit 1
+  fi
+  "$GO_BIN" run ./scripts/check_readonly_ast.go -mode mygo-ui-allowlist -store=true -tags="msstore" -goos windows -goarch "$ms_arch" "${ui_mygo_dirs[@]}"
   check_forbidden_deps "Gate7-MSStore-Gate1:windows/${ms_arch}" '^github\.com/egoist/mygo($|/)' -tags="msstore" "${ZERO_MYGO_PKGS[@]}"
   check_forbidden_deps "Gate7-MSStore-Gate2:windows/${ms_arch}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|mcpserver|launcher|platform/takeover)|modernc\.org/sqlite)($|/)' -tags="msstore" ./cmd/dive
-  check_forbidden_deps "Gate7-MSStore-Gate2e:windows/${ms_arch}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|platform/takeover)|modernc\.org/sqlite)($|/)' -tags="msstore" ./cmd/dive-launcher ./internal/launcher/... ./cmd/dive-runtime ./cmd/dive-mcp ./internal/engine/classic/... ./internal/mcpserver/...
-  check_forbidden_deps "Gate7-MSStore-Runtime-NoExec:windows/${ms_arch}" '^os/exec($|/)' -tags="msstore" ./cmd/dive-runtime
-  check_forbidden_deps "Gate7-MSStore-Gate3:windows/${ms_arch}" '^(github\.com/web-casa/divemakeup/internal/(dsl|skills|ui|uiclient|launcher|broker|ports|privacy|platform|executor|store|mcpserver)|modernc\.org/sqlite)($|/)' -tags="msstore" ./cmd/dive-approval
+  check_forbidden_deps "Gate7-MSStore-Gate2e:windows/${ms_arch}" '^(github\.com/web-casa/divemakeup/internal/(broker|input|executor|store|platform/takeover)|modernc\.org/sqlite)($|/)' -tags="msstore" ./internal/runtimehost/... ./internal/engine/classic/... ./internal/mcpserver/...
+  check_forbidden_deps "Gate7-MSStore-RuntimeHost-NoExec:windows/${ms_arch}" '^os/exec($|/)' -tags="msstore" ./internal/runtimehost
+  check_forbidden_deps "Gate7-MSStore-Gate3:windows/${ms_arch}" '^(github\.com/web-casa/divemakeup/internal/(dsl|skills|ui|uiclient|launcher|broker|ports|privacy|platform|executor|store|mcpserver)|modernc\.org/sqlite)($|/)' -tags="msstore" ./internal/approvalui
   mkdir -p "$ms_out"
-  "$GO_BIN" build -trimpath -tags="msstore" -ldflags="-H=windowsgui" -o "${ms_out}/" ./cmd/dive ./cmd/dive-approval ./cmd/dive-launcher
-  "$GO_BIN" build -trimpath -tags="msstore" -o "${ms_out}/" ./cmd/dive-broker ./cmd/dive-supervisor ./cmd/dive-runtime ./cmd/dive-mcp
+  "$GO_BIN" build -trimpath -tags="msstore" -ldflags="-H=windowsgui" -o "${ms_out}/dive-launcher.exe" ./cmd/dive-launcher
 }
 
 for mas_arch in arm64 amd64; do

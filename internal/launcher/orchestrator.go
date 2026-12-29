@@ -1,7 +1,6 @@
 package launcher
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -26,16 +25,24 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/web-casa/divemakeup/internal/broker"
+	"github.com/web-casa/divemakeup/internal/brokerhost"
 	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/config"
 	"github.com/web-casa/divemakeup/internal/domain"
+	"github.com/web-casa/divemakeup/internal/engine/classic"
 	"github.com/web-casa/divemakeup/internal/ipc"
+	"github.com/web-casa/divemakeup/internal/mcphost"
+	"github.com/web-casa/divemakeup/internal/mcpserver"
 	"github.com/web-casa/divemakeup/internal/platform"
+	"github.com/web-casa/divemakeup/internal/ports"
+	"github.com/web-casa/divemakeup/internal/runtimehost"
+	"github.com/web-casa/divemakeup/internal/store"
 	"github.com/web-casa/divemakeup/internal/telemetry"
 )
 
 // Version is stamped at release build time via -ldflags "-X github.com/web-casa/divemakeup/internal/launcher.Version=...".
-var Version = "0.10.2"
+var Version = "0.11.0"
 
 const (
 	defaultControlHeartbeat = 5 * time.Second
@@ -46,9 +53,11 @@ const (
 	supervisorExitTimeout   = 6 * time.Second
 )
 
-// SiblingBinaries stores verified, non-symlink canonical paths to Dive Makeup's 6 sibling binaries.
+// SiblingBinaries stores verified, non-symlink canonical paths for the unified dive-launcher
+// binary (legacy fields all alias Launcher for compatibility during ADR-0007 migration).
 type SiblingBinaries struct {
 	Dir        string
+	Launcher   string
 	Dive       string
 	Broker     string
 	Approval   string
@@ -107,9 +116,9 @@ func classifyBrokerExitCause(stderrText string) string {
 		return "macos_accessibility_required"
 	case strings.Contains(low, "os_execution_permission_required") || strings.Contains(low, "permission denied") || strings.Contains(low, "tap permission"):
 		return "os_execution_permission_required"
-	case strings.Contains(low, "store locked") || strings.Contains(low, "database is locked") || strings.Contains(low, "another instance"):
+	case strings.Contains(low, "store locked") || strings.Contains(low, "store_locked") || strings.Contains(low, "database is locked") || strings.Contains(low, "another instance"):
 		return "store_locked"
-	case strings.Contains(low, "reparse") || strings.Contains(low, "unsafe db path") || strings.Contains(low, "symlink"):
+	case strings.Contains(low, "reparse") || strings.Contains(low, "unsafe db path") || strings.Contains(low, "unsafe_db_path") || strings.Contains(low, "symlink"):
 		return "unsafe_db_path"
 	default:
 		return ""
@@ -131,13 +140,13 @@ func randHex12() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// DiscoverSiblingBinaries resolves and verifies sibling binaries inside binDir, rejecting symlinks
-// or paths escaping binDir (Codex P0-2 & P1-06).
-func DiscoverSiblingBinaries(binDir string) (SiblingBinaries, error) {
+// ResolveUnifiedBinary verifies that dive-launcher[.exe] inside binDir is a regular,
+// non-symlink file whose canonical path stays inside binDir.
+func ResolveUnifiedBinary(binDir string) (string, error) {
 	if strings.TrimSpace(binDir) == "" {
 		exe, err := os.Executable()
 		if err != nil {
-			return SiblingBinaries{}, fmt.Errorf("launcher: resolve executable: %w", err)
+			return "", fmt.Errorf("launcher: resolve executable: %w", err)
 		}
 		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
 			exe = resolved
@@ -146,54 +155,59 @@ func DiscoverSiblingBinaries(binDir string) (SiblingBinaries, error) {
 	}
 	resolvedDir, err := filepath.EvalSymlinks(binDir)
 	if err != nil {
-		return SiblingBinaries{}, fmt.Errorf("launcher: resolve binary directory: %w", err)
+		return "", fmt.Errorf("launcher: resolve binary directory: %w", err)
 	}
 	resolvedDir = filepath.Clean(resolvedDir)
 
-	verify := func(base string) (string, error) {
-		p := filepath.Join(resolvedDir, binName(base))
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return "", fmt.Errorf("launcher: missing sibling binary %s: %w", binName(base), err)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return "", fmt.Errorf("launcher: sibling binary %s must be a regular non-symlink file", binName(base))
-		}
-		canon, err := filepath.EvalSymlinks(p)
-		if err != nil {
-			return "", fmt.Errorf("launcher: canonicalize sibling binary %s: %w", binName(base), err)
-		}
-		canon = filepath.Clean(canon)
-		if !sameLauncherDir(filepath.Dir(canon), resolvedDir) {
-			return "", fmt.Errorf("launcher: sibling binary %s escapes trusted directory", binName(base))
-		}
-		return canon, nil
+	p := filepath.Join(resolvedDir, binName("dive-launcher"))
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return "", fmt.Errorf("launcher: missing unified binary %s: %w", binName("dive-launcher"), err)
 	}
-
-	var out SiblingBinaries
-	out.Dir = resolvedDir
-	if out.Dive, err = verify("dive"); err != nil {
-		return SiblingBinaries{}, err
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("launcher: unified binary %s must be a regular non-symlink file", binName("dive-launcher"))
 	}
-	if out.Broker, err = verify("dive-broker"); err != nil {
-		return SiblingBinaries{}, err
+	canon, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", fmt.Errorf("launcher: canonicalize unified binary %s: %w", binName("dive-launcher"), err)
 	}
-	if out.Approval, err = verify("dive-approval"); err != nil {
-		return SiblingBinaries{}, err
+	canon = filepath.Clean(canon)
+	if !sameLauncherDir(filepath.Dir(canon), resolvedDir) {
+		return "", fmt.Errorf("launcher: unified binary %s escapes trusted directory", binName("dive-launcher"))
 	}
-	if out.Supervisor, err = verify("dive-supervisor"); err != nil {
-		return SiblingBinaries{}, err
-	}
-	if out.Runtime, err = verify("dive-runtime"); err != nil {
-		return SiblingBinaries{}, err
-	}
-	if out.MCP, err = verify("dive-mcp"); err != nil {
-		return SiblingBinaries{}, err
-	}
-	return out, nil
+	return canon, nil
 }
 
-// Config configures the zero-MyGo dive-launcher process orchestrator (ADR-0004).
+// DiscoverSiblingBinaries is deprecated in favor of ResolveUnifiedBinary (ADR-0007 unified single binary).
+// It verifies dive-launcher[.exe] is a regular non-symlink file inside binDir and populates all
+// legacy SiblingBinaries fields with that canonical path.
+func DiscoverSiblingBinaries(binDir string) (SiblingBinaries, error) {
+	launcherPath, err := ResolveUnifiedBinary(binDir)
+	if err != nil {
+		return SiblingBinaries{}, err
+	}
+	return SiblingBinaries{
+		Dir:        filepath.Dir(launcherPath),
+		Launcher:   launcherPath,
+		Dive:       launcherPath,
+		Broker:     launcherPath,
+		Approval:   launcherPath,
+		Supervisor: launcherPath,
+		Runtime:    launcherPath,
+		MCP:        launcherPath,
+	}, nil
+}
+
+// InProcessUIStart carries ticket and control socket paths into an in-process UI runner
+// so internal/launcher remains 100% zero-MyGo.
+type InProcessUIStart struct {
+	Args                  []string
+	LauncherTicketPath    string
+	LauncherTicketPointer string
+	ControlSocketPath     string
+}
+
+// Config configures the zero-MyGo dive-launcher orchestrator (ADR-0004 & ADR-0007).
 type Config struct {
 	BinDir                   string
 	LauncherBinary           string
@@ -205,6 +219,10 @@ type Config struct {
 	RequireHealthyTakeover   bool
 	PeerInspector            func(conn net.Conn) (ipc.PeerIdentity, error)
 	Logger                   *slog.Logger
+	InProcessUIRunner        func(ctx context.Context, start InProcessUIStart) error
+	InProcessApproval        brokerhost.InProcessApprovalBridge
+	OnExecutionReady         func(hb *brokerhost.HostedBroker)
+	ApprovalFallbackBin      string
 }
 
 // ExecutionStatus reports the sanitized state of the controlled-execution plane.
@@ -217,8 +235,9 @@ type ExecutionStatus struct {
 }
 
 type managedProc struct {
-	cmd  *exec.Cmd
-	done chan error
+	cmd     *exec.Cmd
+	done    chan struct{}
+	waitErr error // written strictly before close(done)
 }
 
 func startManaged(cmd *exec.Cmd) (*managedProc, error) {
@@ -227,10 +246,10 @@ func startManaged(cmd *exec.Cmd) (*managedProc, error) {
 	}
 	mp := &managedProc{
 		cmd:  cmd,
-		done: make(chan error, 1),
+		done: make(chan struct{}),
 	}
 	go func() {
-		mp.done <- cmd.Wait()
+		mp.waitErr = cmd.Wait()
 		close(mp.done)
 	}()
 	return mp, nil
@@ -243,6 +262,18 @@ func (mp *managedProc) pid() int {
 	return mp.cmd.Process.Pid
 }
 
+func (mp *managedProc) exited() bool {
+	if mp == nil {
+		return true
+	}
+	select {
+	case <-mp.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (mp *managedProc) waitTimeout(d time.Duration) (bool, error) {
 	if mp == nil {
 		return true, nil
@@ -250,11 +281,8 @@ func (mp *managedProc) waitTimeout(d time.Duration) (bool, error) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
-	case err, ok := <-mp.done:
-		if !ok {
-			return true, nil
-		}
-		return true, err
+	case <-mp.done:
+		return true, mp.waitErr
 	case <-timer.C:
 		return false, nil
 	}
@@ -279,11 +307,13 @@ func (mp *managedProc) stopBounded(grace time.Duration) {
 	_, _ = mp.waitTimeout(2 * time.Second)
 }
 
-// Orchestrator coordinates the strictly isolated Dive Makeup multi-process topology (ADR-0004):
-//   - Default startup launches ONLY read-only cmd/dive (zero broker/approval/supervisor, zero write permissions).
-//   - Explicit user consent launches dive-broker (via inherited stdin bootstrap pipe),
-//     dive-supervisor (NOT in Windows Job Object), and persistent cmd/dive-approval.
-//   - All Enable/Disable/Close lifecycle transitions are strictly serialized under opMu + generation (Codex P1-07).
+// Orchestrator coordinates the unified single-binary Dive Makeup runtime (ADR-0004 & ADR-0007):
+//   - Default startup runs ONLY read-only Tutor UI (in-process via InProcessUIRunner or StartTutorUI fallback).
+//   - Explicit user consent starts brokerhost.HostedBroker in-process alongside a lightweight
+//     self-spawned `--internal-supervisor` crash-recovery watchdog (NOT in Windows Job Object).
+//   - Headless `--mcp-stdio` runs mcphost.RunStdioWithBackend in-process and lazily spawns
+//     `--internal-approval` ONLY when an actual approval challenge arrives and InProcessApproval == nil.
+//   - All Enable/Disable/Close lifecycle transitions are strictly serialized under opMu + generation.
 type Orchestrator struct {
 	cfg           Config
 	bins          SiblingBinaries
@@ -303,12 +333,16 @@ type Orchestrator struct {
 	cliBridgeHostState
 	ticketSeq      atomic.Uint64
 	uiPrincipalSeq atomic.Uint64
+	runtimeInstSeq atomic.Uint64
 
 	// opMu strictly serializes EnableExecution / DisableExecution / Close transactions (Codex P1-07).
 	opMu sync.Mutex
 	// tierMu serializes set_approval_tier hot-switches against the live broker and pendingTier.
 	// Lock ordering: opMu -> tierMu -> mu (never hold mu while acquiring tierMu or doing IPC).
 	tierMu sync.Mutex
+	// fallbackApprovalMu serializes lazy on-demand spawning of `--internal-approval` for headless sessions.
+	// Lock ordering: opMu -> fallbackApprovalMu -> mu (never hold mu while acquiring fallbackApprovalMu).
+	fallbackApprovalMu sync.Mutex
 
 	mu                       sync.Mutex
 	closed                   bool
@@ -324,10 +358,9 @@ type Orchestrator struct {
 	activeSession            string
 	uiProc                   *managedProc
 	uiPID                    int
-	brokerProc               *managedProc
-	brokerClient             *ipc.Client
-	brokerHBCancel           context.CancelFunc
-	approvalProc             *managedProc
+	hostedBroker             *brokerhost.HostedBroker
+	fallbackApprovalProc     *managedProc
+	fallbackApprovalCancel   context.CancelFunc
 	supervisorProc           *managedProc
 	mcpProcs                 map[*managedProc]struct{}
 	activeExecJob            *activeExecJob
@@ -336,6 +369,7 @@ type Orchestrator struct {
 	lastErrCode              string
 	tccResetRunner           func(ctx context.Context, args []string) error
 	durableUnfinishedTasksFn func(ctx context.Context) ([]string, error)
+	afterTaskSetupHook       func()
 }
 
 type activeExecJob struct {
@@ -343,7 +377,7 @@ type activeExecJob struct {
 	ownerID            string
 	sourceResumeTaskID string
 	gen                uint64
-	mp                 *managedProc
+	cancelFn           context.CancelFunc
 	cancelCh           chan struct{}
 	cancelOnce         sync.Once
 	cancelFlag         atomic.Bool
@@ -353,7 +387,12 @@ type activeExecJob struct {
 
 func (j *activeExecJob) markCancelled() {
 	j.cancelFlag.Store(true)
-	j.cancelOnce.Do(func() { close(j.cancelCh) })
+	j.cancelOnce.Do(func() {
+		if j.cancelFn != nil {
+			j.cancelFn()
+		}
+		close(j.cancelCh)
+	})
 }
 
 func (j *activeExecJob) markDone() {
@@ -428,30 +467,53 @@ func sanitizeLauncherText(raw string, maxBytes int) string {
 	return norm[:cut]
 }
 
-// New creates an Orchestrator, validates sibling binaries, provisions a short owner-only 0700
-// runtime directory (guaranteed <= 96-byte AF_UNIX socket paths on macOS & Windows), and prepares
-// the local RoleUI control server.
+// New creates an Orchestrator, resolves the unified dive-launcher executable without requiring
+// 6 sibling binaries, provisions a short owner-only 0700 runtime directory (guaranteed <= 96-byte
+// AF_UNIX socket paths on macOS & Windows), and prepares the local RoleUI control server.
 func New(cfg Config) (*Orchestrator, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(platform.NewSafeStderrWriter(os.Stderr), nil))
 	}
-	bins, err := DiscoverSiblingBinaries(cfg.BinDir)
-	if err != nil {
-		return nil, err
-	}
 	launcherBin := strings.TrimSpace(cfg.LauncherBinary)
 	if launcherBin == "" {
-		exe, exeErr := os.Executable()
-		if exeErr != nil {
-			return nil, fmt.Errorf("launcher: resolve own executable: %w", exeErr)
+		if strings.TrimSpace(cfg.BinDir) != "" {
+			resolved, rErr := ResolveUnifiedBinary(cfg.BinDir)
+			if rErr != nil {
+				return nil, rErr
+			}
+			launcherBin = resolved
+		} else {
+			exe, exeErr := os.Executable()
+			if exeErr != nil {
+				return nil, fmt.Errorf("launcher: resolve own executable: %w", exeErr)
+			}
+			launcherBin = exe
 		}
-		launcherBin = exe
 	}
 	if resolved, rErr := filepath.EvalSymlinks(launcherBin); rErr == nil && resolved != "" {
 		launcherBin = resolved
 	}
 	launcherBin = filepath.Clean(launcherBin)
+
+	localLLMBinDir := filepath.Dir(launcherBin)
+	if strings.TrimSpace(cfg.BinDir) != "" {
+		if resolvedDir, rErr := filepath.EvalSymlinks(cfg.BinDir); rErr == nil && resolvedDir != "" {
+			localLLMBinDir = filepath.Clean(resolvedDir)
+		} else {
+			localLLMBinDir = filepath.Clean(cfg.BinDir)
+		}
+	}
+	bins := SiblingBinaries{
+		Dir:        localLLMBinDir,
+		Launcher:   launcherBin,
+		Dive:       launcherBin,
+		Broker:     launcherBin,
+		Approval:   launcherBin,
+		Supervisor: launcherBin,
+		Runtime:    launcherBin,
+		MCP:        launcherBin,
+	}
 
 	rtDir := strings.TrimSpace(cfg.RuntimeDir)
 	ownRT := false
@@ -532,7 +594,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		logger:        logger,
 		guard:         guard,
 		controlAuth:   ipc.NewAuthenticator(30 * time.Second),
-		localLLM:      NewLocalLLMManager(bins.Dir, filepath.Join(stateDir, "local-llm"), guard, logger),
+		localLLM:      NewLocalLLMManager(localLLMBinDir, filepath.Join(stateDir, "local-llm"), guard, logger),
 		localSTT:      NewLocalSTTManager(filepath.Join(stateDir, "local-stt"), guard, logger),
 		mode:          "tutor",
 		approvalTier:  string(config.ApprovalPolicyStandard),
@@ -585,6 +647,34 @@ func (o *Orchestrator) launcherExePath() string {
 // BrokerSocketPath returns the short socket path used when dive-broker is active.
 func (o *Orchestrator) BrokerSocketPath() string { return o.brokerSocket }
 
+// HostedBroker returns the active in-process HostedBroker, or nil when controlled execution is inactive.
+func (o *Orchestrator) HostedBroker() *brokerhost.HostedBroker {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hostedBroker
+}
+
+// SubmitApprovalInProcess submits an approval decision directly to the active in-process broker.
+func (o *Orchestrator) SubmitApprovalInProcess(ctx context.Context, sub broker.ApprovalSubmission) (domain.ActionResult, error) {
+	hb := o.HostedBroker()
+	if hb == nil {
+		return domain.ActionResult{Outcome: domain.OutcomeRejected, Reason: "broker is not active"}, errors.New("launcher: broker is not active")
+	}
+	return hb.SubmitApprovalInProcess(ctx, sub)
+}
+
+func (o *Orchestrator) approvalPIDLocked() int {
+	if o.fallbackApprovalProc != nil {
+		if pid := o.fallbackApprovalProc.pid(); pid > 0 {
+			return pid
+		}
+	}
+	if o.cfg.InProcessApproval != nil && o.hostedBroker != nil && o.mode == "controlled_exec" {
+		return os.Getpid()
+	}
+	return 0
+}
+
 // Mode reports the current launcher mode ("tutor", "starting", "controlled_exec", "stopping", or "failed").
 func (o *Orchestrator) Mode() string {
 	o.mu.Lock()
@@ -599,7 +689,7 @@ func (o *Orchestrator) ProvisionControlUITicket(pid int, uiBinary string) (strin
 		return "", errors.New("launcher: valid UI pid required")
 	}
 	if strings.TrimSpace(uiBinary) == "" {
-		uiBinary = o.bins.Dive
+		uiBinary = o.launcherExePath()
 	}
 	if resolved, err := filepath.EvalSymlinks(uiBinary); err == nil && resolved != "" {
 		uiBinary = filepath.Clean(resolved)
@@ -663,8 +753,8 @@ func formatExcludePIDsArg(pids ...int) string {
 	return strings.Join(out, ",")
 }
 
-// StartTutorUI spawns ONLY the read-only cmd/dive desktop binary and delivers its one-shot
-// RoleUI control ticket via an atomic non-secret pointer file (zero secrets in argv/env).
+// StartTutorUI spawns the read-only UI executable as a subprocess fallback (used only when
+// Config.InProcessUIRunner is nil) and delivers its RoleUI control ticket via a pointer file.
 func (o *Orchestrator) StartTutorUI(uiArgs []string) (*managedProc, error) {
 	if cfgFromArgs := extractConfigPathFromArgs(uiArgs); cfgFromArgs != "" {
 		o.mu.Lock()
@@ -673,17 +763,28 @@ func (o *Orchestrator) StartTutorUI(uiArgs []string) (*managedProc, error) {
 		}
 		o.mu.Unlock()
 	}
-	// Re-verify sibling binaries right before spawn (Codex P1-06).
-	bins, err := DiscoverSiblingBinaries(o.bins.Dir)
-	if err != nil {
-		return nil, err
+	uiExe := o.launcherExePath()
+	if strings.TrimSpace(o.cfg.LauncherBinary) == "" && strings.TrimSpace(o.cfg.BinDir) != "" {
+		resolved, err := ResolveUnifiedBinary(o.bins.Dir)
+		if err != nil {
+			return nil, err
+		}
+		uiExe = resolved
+	} else {
+		fi, err := os.Lstat(uiExe)
+		if err != nil {
+			return nil, fmt.Errorf("launcher: stat UI executable: %w", err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return nil, errors.New("launcher: UI executable must be a regular non-symlink file")
+		}
 	}
 	ptrPath := filepath.Join(o.runtimeDir, fmt.Sprintf("ui-%d.ptr", o.ticketSeq.Add(1)))
-	args := make([]string, 0, len(uiArgs)+2)
-	args = append(args, "-launcher-ticket-pointer", ptrPath)
+	args := make([]string, 0, len(uiArgs)+3)
+	args = append(args, "--internal-ui", "-launcher-ticket-pointer", ptrPath)
 	args = append(args, uiArgs...)
 
-	cmd := exec.Command(bins.Dive, args...)
+	cmd := exec.Command(uiExe, args...)
 	env := replaceOrAppendEnv(os.Environ(), config.LocalLLMTokenFileEnv, o.localLLM.TokenFilePath())
 	if desktopHint := resolveLinuxDesktopFileHint(env); desktopHint != "" {
 		env = replaceOrAppendEnv(env, "BAMF_DESKTOP_FILE_HINT", desktopHint)
@@ -701,7 +802,7 @@ func (o *Orchestrator) StartTutorUI(uiArgs []string) (*managedProc, error) {
 		return nil, fmt.Errorf("launcher: attach dive UI to process guard failed: %w", err)
 	}
 
-	ticketPath, err := o.ProvisionControlUITicket(pid, bins.Dive)
+	ticketPath, err := o.ProvisionControlUITicket(pid, uiExe)
 	if err != nil {
 		mp.stopBounded(2 * time.Second)
 		return nil, err
@@ -823,12 +924,20 @@ func (o *Orchestrator) RunUI(ctx context.Context, uiArgs []string, initialConsen
 	return o.RunUIWithOptions(ctx, uiArgs, initialConsent, "")
 }
 
-// RunUIWithOptions starts cmd/dive in read-only Tutor mode, validating and storing initialTier
-// even when initialConsent is false. When initialConsent is true on a build that supports
-// controlled execution, autoStarting and initialTier are published BEFORE StartTutorUI so the
-// UI's first Status() call observes "starting" immediately. Invalid/forbidden tiers fail closed
-// and leave the launcher in read-only Tutor mode with the safe "standard" tier.
+// RunUIWithOptions starts the read-only Tutor UI (in-process via Config.InProcessUIRunner on the
+// calling/OS main thread when configured, or via StartTutorUI subprocess fallback otherwise),
+// validating and storing initialTier even when initialConsent is false. When initialConsent is true
+// on a build that supports controlled execution, autoStarting and initialTier are published BEFORE
+// starting the UI so its first Status() call observes "starting" immediately.
 func (o *Orchestrator) RunUIWithOptions(ctx context.Context, uiArgs []string, initialConsent bool, initialTier string) error {
+	if cfgFromArgs := extractConfigPathFromArgs(uiArgs); cfgFromArgs != "" {
+		o.mu.Lock()
+		if o.configPath == "" {
+			o.configPath = cfgFromArgs
+		}
+		o.mu.Unlock()
+	}
+
 	tier := string(config.ApprovalPolicyStandard)
 	tierOK := true
 	if strings.TrimSpace(initialTier) != "" {
@@ -859,6 +968,68 @@ func (o *Orchestrator) RunUIWithOptions(ctx context.Context, uiArgs []string, in
 	}
 	o.mu.Unlock()
 
+	launchAutoStart := func() {
+		if !shouldAutoStart {
+			return
+		}
+		o.mu.Lock()
+		if o.closed || o.autoStartCancel == nil {
+			o.autoStarting = false
+			o.autoStartCancel = nil
+			o.mu.Unlock()
+			if autoCancel != nil {
+				autoCancel()
+			}
+			return
+		}
+		o.autoStartWG.Add(1)
+		o.mu.Unlock()
+		go func() {
+			defer o.autoStartWG.Done()
+			defer func() {
+				autoCancel()
+				o.mu.Lock()
+				o.autoStarting = false
+				o.autoStartCancel = nil
+				o.mu.Unlock()
+			}()
+			if _, err := o.EnableExecutionWithTier(autoCtx, true, tier); err != nil {
+				o.logger.Warn("initial execution plane startup failed; staying in read-only tutor mode", "err", err)
+			}
+		}()
+	}
+
+	if o.cfg.InProcessUIRunner != nil {
+		ticketPath, err := o.ProvisionControlUITicket(os.Getpid(), o.launcherExePath())
+		if err != nil {
+			if autoCancel != nil {
+				o.mu.Lock()
+				o.autoStarting = false
+				o.autoStartCancel = nil
+				o.mu.Unlock()
+				autoCancel()
+			}
+			return err
+		}
+		o.mu.Lock()
+		o.uiPID = os.Getpid()
+		o.mu.Unlock()
+
+		launchAutoStart()
+
+		uiErr := o.cfg.InProcessUIRunner(ctx, InProcessUIStart{
+			Args:               uiArgs,
+			LauncherTicketPath: ticketPath,
+			ControlSocketPath:  o.controlSocket,
+		})
+		_ = os.Remove(ticketPath)
+		closeErr := o.Close(context.Background())
+		if uiErr != nil {
+			return uiErr
+		}
+		return closeErr
+	}
+
 	uiProc, err := o.StartTutorUI(uiArgs)
 	if err != nil {
 		if autoCancel != nil {
@@ -870,37 +1041,12 @@ func (o *Orchestrator) RunUIWithOptions(ctx context.Context, uiArgs []string, in
 		}
 		return err
 	}
-	if shouldAutoStart {
-		o.mu.Lock()
-		if o.closed || o.autoStartCancel == nil {
-			o.autoStarting = false
-			o.autoStartCancel = nil
-			o.mu.Unlock()
-			if autoCancel != nil {
-				autoCancel()
-			}
-		} else {
-			o.autoStartWG.Add(1)
-			o.mu.Unlock()
-			go func() {
-				defer o.autoStartWG.Done()
-				defer func() {
-					autoCancel()
-					o.mu.Lock()
-					o.autoStarting = false
-					o.autoStartCancel = nil
-					o.mu.Unlock()
-				}()
-				if _, err := o.EnableExecutionWithTier(autoCtx, true, tier); err != nil {
-					o.logger.Warn("initial execution plane startup failed; staying in read-only tutor mode", "err", err)
-				}
-			}()
-		}
-	}
+	launchAutoStart()
 	select {
 	case <-ctx.Done():
 		return o.Close(context.Background())
-	case waitErr := <-uiProc.done:
+	case <-uiProc.done:
+		waitErr := uiProc.waitErr
 		closeErr := o.Close(context.Background())
 		if waitErr != nil {
 			return waitErr
@@ -971,18 +1117,18 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 		o.mu.Unlock()
 		return ExecutionStatus{Mode: "failed"}, fmt.Errorf("launcher: execution plane locked after unconfirmed cleanup (%s)", errMsg)
 	}
-	if o.mode == "controlled_exec" && o.brokerClient != nil {
-		bc := o.brokerClient
-		appPID := o.approvalProc.pid()
+	if o.mode == "controlled_exec" && o.hostedBroker != nil {
+		hb := o.hostedBroker
+		appPID := o.approvalPIDLocked()
 		activeTier := o.approvalTier
 		if activeTier == "" {
 			activeTier = string(config.ApprovalPolicyStandard)
 		}
 		o.mu.Unlock()
-		// Always push/confirm normTier against the live broker because dive-approval may mutate
+		// Always push/confirm normTier against the live broker because the approval UI may mutate
 		// the broker mode externally (e.g. standard -> full_auto -> read_only) without updating o.approvalTier.
 		o.tierMu.Lock()
-		confirmedTier, swErr := o.setLiveBrokerTier(ctx, bc, normTier)
+		confirmedTier, swErr := o.setLiveBrokerTier(ctx, hb, normTier)
 		o.tierMu.Unlock()
 		if swErr != nil {
 			return ExecutionStatus{
@@ -990,6 +1136,7 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 				BrokerReady:  true,
 				ApprovalPID:  appPID,
 				ApprovalTier: activeTier,
+				Epoch:        hb.Epochs().Current(),
 			}, swErr
 		}
 		return ExecutionStatus{
@@ -997,6 +1144,7 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 			BrokerReady:  true,
 			ApprovalPID:  appPID,
 			ApprovalTier: confirmedTier,
+			Epoch:        hb.Epochs().Current(),
 		}, nil
 	}
 	o.transitionGen++
@@ -1004,17 +1152,26 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 	o.mode = "starting"
 	o.autoStarting = false
 	o.lastErrCode = ""
+	brokerCustomCfg := strings.TrimSpace(o.configPath)
 	o.mu.Unlock()
 
-	// Codex P1-06: Re-verify all sibling binaries immediately prior to spawning privileged helpers!
-	bins, err := DiscoverSiblingBinaries(o.bins.Dir)
+	launcherBin := o.launcherExePath()
+	fi, err := os.Lstat(launcherBin)
 	if err != nil {
+		errCode := classifyBrokerExitCause(err.Error())
+		o.setModeIfGen(myGen, "tutor", "", errCode)
+		return ExecutionStatus{Mode: "tutor"}, fmt.Errorf("launcher: stat unified binary: %w", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		o.setModeIfGen(myGen, "tutor", "", "")
-		return ExecutionStatus{Mode: "tutor"}, err
+		return ExecutionStatus{Mode: "tutor"}, errors.New("launcher: unified binary must be a regular non-symlink file")
+	}
+	if resolved, rErr := filepath.EvalSymlinks(launcherBin); rErr == nil && resolved != "" {
+		launcherBin = filepath.Clean(resolved)
 	}
 
-	// Codex P1-14: Fresh unpredictable session ID + session-scoped ledger file so old supervisors
-	// can NEVER interfere with or delete a newer session's ledger snapshot!
+	// Fresh unpredictable session ID + session-scoped ledger file so old supervisors can NEVER
+	// interfere with or delete a newer session's ledger snapshot (Codex P1-14).
 	sessSuffix, err := randHex12()
 	if err != nil {
 		o.setModeIfGen(myGen, "tutor", "", "")
@@ -1030,83 +1187,48 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 	_ = os.Remove(o.brokerSocket)
 	_ = os.RemoveAll(filepath.Join(o.runtimeDir, "t"))
 
-	// 1. Mint 32-byte CSPRNG launcher bootstrap secret (passed strictly via inherited stdin pipe, NEVER on disk!).
-	bootSecret := make([]byte, 32)
-	if _, err := rand.Read(bootSecret); err != nil {
-		o.setModeIfGen(myGen, "tutor", "", "")
-		return ExecutionStatus{Mode: "tutor"}, fmt.Errorf("launcher: mint bootstrap secret: %w", err)
-	}
-	defer clear(bootSecret)
-
-	launcherPrincipalID := fmt.Sprintf("launcher-%d-%s", os.Getpid(), sessSuffix[:8])
+	fbCtx, fbCancel := context.WithCancel(context.Background())
 	o.mu.Lock()
-	brokerCustomCfg := strings.TrimSpace(o.configPath)
+	o.fallbackApprovalCancel = fbCancel
 	o.mu.Unlock()
-	brokerArgs := []string{
-		"-smoke=false",
-		"-serve",
-		"-socket", o.brokerSocket,
-		"-db", o.dbPath,
-		"-session", sessionID,
-		"-ledger-snapshot", ledgerPath,
-		"-approval-tier", normTier,
-		"-launcher-stdin-bootstrap",
-	}
-	if brokerCustomCfg != "" {
-		brokerArgs = append(brokerArgs, "-config", brokerCustomCfg)
-	}
-	uiLang := o.configuredUILang()
-	brokerCmd := exec.Command(bins.Broker, brokerArgs...)
-	brokerEnv := replaceOrAppendEnv(os.Environ(), config.LocalLLMTokenFileEnv, o.localLLM.TokenFilePath())
-	if uiLang != "" {
-		brokerEnv = replaceOrAppendEnv(brokerEnv, "DIVE_LANG", uiLang)
-	}
-	brokerCmd.Env = brokerEnv
-	configureBackgroundCmd(brokerCmd)
-	brokerStderr := newBoundedStderrCapture(4096)
-	brokerCmd.Stderr = io.MultiWriter(platform.NewSafeStderrWriter(os.Stderr), brokerStderr)
-	stdinPipe, err := brokerCmd.StdinPipe()
-	if err != nil {
-		o.setModeIfGen(myGen, "tutor", "", "")
-		return ExecutionStatus{Mode: "tutor"}, fmt.Errorf("launcher: create broker stdin pipe: %w", err)
-	}
-	brokerMP, err := startManaged(brokerCmd)
-	if err != nil {
-		_ = stdinPipe.Close()
-		o.setModeIfGen(myGen, "tutor", "", "")
-		return ExecutionStatus{Mode: "tutor"}, fmt.Errorf("launcher: start dive-broker: %w", err)
-	}
 
-	var localBC *ipc.Client
-	var localHBCancel context.CancelFunc
-	var localAppMP *managedProc
-	var localSupMP *managedProc
-
-	// Scoped local rollback touches ONLY processes created in this failed transaction (Codex P1-07).
+	var (
+		hb      *brokerhost.HostedBroker
+		supMP   *managedProc
+		hbRef   atomic.Pointer[brokerhost.HostedBroker]
+		errCode string
+	)
 	rollbackLocal := func(cause error) (ExecutionStatus, error) {
-		if localHBCancel != nil {
-			localHBCancel()
+		fbCancel()
+		o.fallbackApprovalMu.Lock()
+		o.mu.Lock()
+		appMP := o.fallbackApprovalProc
+		o.fallbackApprovalProc = nil
+		if o.fallbackApprovalCancel != nil {
+			o.fallbackApprovalCancel = nil
 		}
-		if localBC != nil {
-			sdCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = localBC.Call(sdCtx, ipc.MsgBrokerShutdown, ipc.BrokerShutdownRequest{Reason: "startup rollback"}, nil)
-			cancel()
-			_ = localBC.Close()
+		o.mu.Unlock()
+		o.fallbackApprovalMu.Unlock()
+		if appMP != nil {
+			appMP.stopBounded(defaultChildStopGrace)
 		}
-		if brokerMP != nil {
-			brokerMP.stopBounded(defaultChildStopGrace)
+		if hb != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), gracefulExitTimeout)
+			_ = hb.Close(closeCtx)
+			closeCancel()
 		}
-		if localAppMP != nil {
-			localAppMP.stopBounded(defaultChildStopGrace)
-		}
-		if localSupMP != nil {
-			if exited, _ := localSupMP.waitTimeout(2 * time.Second); !exited {
-				localSupMP.stopBounded(defaultChildStopGrace)
+		if supMP != nil {
+			if exited, _ := supMP.waitTimeout(2 * time.Second); !exited {
+				supMP.stopBounded(defaultChildStopGrace)
 			}
 		}
 		_ = os.RemoveAll(filepath.Join(o.runtimeDir, "t"))
 		_ = os.Remove(o.brokerSocket)
-		errCode := classifyBrokerExitCause(brokerStderr.String())
+		if cause != nil {
+			if detected := classifyBrokerExitCause(cause.Error()); detected != "" {
+				errCode = detected
+			}
+		}
 		if errCode != "" && cause != nil && !strings.Contains(strings.ToLower(cause.Error()), errCode) {
 			cause = fmt.Errorf("%w (%s)", cause, errCode)
 		}
@@ -1114,52 +1236,45 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 		return ExecutionStatus{Mode: "tutor"}, cause
 	}
 
-	o.mu.Lock()
-	bootUIPID := o.uiPID
-	o.mu.Unlock()
-	bootPayload := ipc.LauncherBootstrap{
-		PrincipalID:    launcherPrincipalID,
-		LauncherPID:    os.Getpid(),
-		UIPID:          bootUIPID,
-		LauncherBinary: o.launcherBin,
-		SecretHex:      hex.EncodeToString(bootSecret),
-		IssuedAtUnixMs: time.Now().UTC().UnixMilli(),
-	}
-	wErr := ipc.WriteBootstrapToWriter(stdinPipe, bootPayload)
-	bootPayload.SecretHex = ""
-	cErr := stdinPipe.Close()
-	if wErr != nil || cErr != nil {
-		return rollbackLocal(fmt.Errorf("launcher: write broker bootstrap pipe: %w", errors.Join(wErr, cErr)))
-	}
-
-	// 2. Dial dive-broker with bounded retry until socket is bound and mutually authenticated.
-	dialCtx, dialCancel := context.WithTimeout(ctx, brokerDialTimeout)
-	defer dialCancel()
-	brokerClient, err := o.dialBrokerWithRetry(dialCtx, brokerMP, brokerStderr, launcherPrincipalID, bootSecret)
-	if err != nil {
-		return rollbackLocal(err)
-	}
-	localBC = brokerClient
-	hbCtx, hbCancel := context.WithCancel(context.Background())
-	localHBCancel = hbCancel
-	brokerClient.StartHeartbeat(hbCtx, defaultControlHeartbeat)
-
-	provisionLocal := func(role domain.PrincipalRole, pid int, binPath string) (ipc.ProvisionPeerResponse, error) {
-		pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer pCancel()
-		var resp ipc.ProvisionPeerResponse
-		if err := brokerClient.Call(pCtx, ipc.MsgProvisionPeer, ipc.ProvisionPeerRequest{
-			Role:       role,
-			PID:        pid,
-			BinaryPath: binPath,
-		}, &resp); err != nil {
-			return ipc.ProvisionPeerResponse{}, err
+	var fallbackSink func(broker.ApprovalPrompt)
+	if o.cfg.InProcessApproval == nil {
+		fallbackSink = func(prompt broker.ApprovalPrompt) {
+			liveHB := hbRef.Load()
+			if liveHB == nil {
+				return
+			}
+			go o.dispatchFallbackApprovalChallenge(fbCtx, myGen, liveHB, launcherBin, prompt)
 		}
-		return resp, nil
 	}
 
-	// 3. Spawn dive-supervisor (crash-recovery watchdog — intentionally NOT attached to Windows Job Object!).
-	supCmd := exec.Command(bins.Supervisor,
+	// 1. Start in-process HostedBroker (SQLite WAL store, observer, takeover watcher, IPC daemon).
+	hb, err = brokerhost.Start(context.Background(), brokerhost.HostedConfig{
+		SocketPath:                  o.brokerSocket,
+		DBPath:                      o.dbPath,
+		SessionID:                   sessionID,
+		LedgerSnapshotPath:          ledgerPath,
+		ConfigPath:                  brokerCustomCfg,
+		ApprovalTier:                normTier,
+		AllowedBinDir:               filepath.Dir(launcherBin),
+		TicketDir:                   filepath.Join(o.runtimeDir, "t"),
+		RuntimeDir:                  o.runtimeDir,
+		ExcludePIDs:                 []int{os.Getpid()},
+		RequireHealthyTakeover:      o.cfg.RequireHealthyTakeover,
+		InProcessApproval:           o.cfg.InProcessApproval,
+		OnApprovalChallengeFallback: fallbackSink,
+		OnHardTakeover:              o.cancelActiveExecJobOnHardTakeover,
+		CurrentLangFn:               o.configuredUILang,
+		Logger:                      o.logger,
+	})
+	if err != nil {
+		return rollbackLocal(fmt.Errorf("launcher: start in-process brokerhost: %w", err))
+	}
+	hbRef.Store(hb)
+	hb.SetUIPID(os.Getpid())
+
+	// 2. Spawn lightweight crash-recovery watchdog via unified binary (NOT in Windows Job Object!).
+	supCmd := exec.Command(launcherBin,
+		"--internal-supervisor",
 		"-ledger-snapshot", ledgerPath,
 		"-session-id", sessionID,
 		"-ticket-stdin",
@@ -1170,66 +1285,38 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 	if err != nil {
 		return rollbackLocal(fmt.Errorf("launcher: supervisor stdin pipe: %w", err))
 	}
-	supMP, err := startManaged(supCmd)
+	supMP, err = startManaged(supCmd)
 	if err != nil {
 		_ = supStdin.Close()
-		return rollbackLocal(fmt.Errorf("launcher: start dive-supervisor: %w", err))
+		return rollbackLocal(fmt.Errorf("launcher: start --internal-supervisor: %w", err))
 	}
-	localSupMP = supMP
 
-	supProv, err := provisionLocal(domain.RoleSupervisor, supMP.pid(), bins.Supervisor)
+	provCtx, provCancel := context.WithTimeout(ctx, 5*time.Second)
+	supProv, err := hb.ProvisionPeer(provCtx, domain.RoleSupervisor, supMP.pid(), launcherBin)
+	provCancel()
 	if err != nil {
 		_ = supStdin.Close()
 		return rollbackLocal(fmt.Errorf("launcher: provision supervisor peer: %w", err))
 	}
-	_, wErr = io.WriteString(supStdin, supProv.TicketPath+"\n")
-	cErr = supStdin.Close()
+	_, wErr := io.WriteString(supStdin, supProv.TicketPath+"\n")
+	cErr := supStdin.Close()
 	if wErr != nil || cErr != nil {
 		return rollbackLocal(fmt.Errorf("launcher: deliver supervisor ticket path: %w", errors.Join(wErr, cErr)))
 	}
 
-	// 4. Spawn persistent isolated cmd/dive-approval (MUST attach to ChildGuard on Windows; Codex P1-17).
-	appCmd := exec.Command(bins.Approval, "-ticket-stdin")
-	if uiLang != "" {
-		appCmd.Env = replaceOrAppendEnv(os.Environ(), "DIVE_LANG", uiLang)
-	}
-	appCmd.Stderr = platform.NewSafeStderrWriter(os.Stderr)
-	appStdin, err := appCmd.StdinPipe()
-	if err != nil {
-		return rollbackLocal(fmt.Errorf("launcher: approval stdin pipe: %w", err))
-	}
-	appMP, err := startManaged(appCmd)
-	if err != nil {
-		_ = appStdin.Close()
-		return rollbackLocal(fmt.Errorf("launcher: start dive-approval: %w", err))
-	}
-	localAppMP = appMP
-	if err := o.guard.Attach(appMP.pid()); err != nil {
-		_ = appStdin.Close()
-		return rollbackLocal(fmt.Errorf("launcher: attach dive-approval to process guard failed: %w", err))
-	}
-
-	appProv, err := provisionLocal(domain.RoleApproval, appMP.pid(), bins.Approval)
-	if err != nil {
-		_ = appStdin.Close()
-		return rollbackLocal(fmt.Errorf("launcher: provision approval peer: %w", err))
-	}
-	_, wErr = io.WriteString(appStdin, appProv.TicketPath+"\n")
-	cErr = appStdin.Close()
-	if wErr != nil || cErr != nil {
-		return rollbackLocal(fmt.Errorf("launcher: deliver approval ticket path: %w", errors.Join(wErr, cErr)))
-	}
-
-	// 5. Wait until broker confirms RoleApproval, RoleSupervisor, !Draining, and MonitorHealthy (Codex P1-09).
+	// 3. Wait until in-process approval (when configured), takeover monitor health (when required),
+	//    and the supervisor watchdog are ready. Headless fallback approval spawns lazily on demand.
 	readyCtx, readyCancel := context.WithTimeout(ctx, execReadyTimeout)
 	defer readyCancel()
-	status, err := o.waitForExecutionReady(readyCtx, brokerClient, brokerMP, appMP, supMP, brokerStderr)
-	if err != nil {
+	if err := o.waitForHostedExecutionReady(readyCtx, hb, supMP); err != nil {
 		return rollbackLocal(err)
 	}
 
 	// Apply any approval tier changes requested while startup was in flight before exposing controlled_exec.
-	appliedTier := normTier
+	appliedTier := string(hb.Broker().ApprovalTier())
+	if appliedTier == "" {
+		appliedTier = normTier
+	}
 	const maxPendingTierApplies = 16
 	var committed bool
 	for range maxPendingTierApplies {
@@ -1237,10 +1324,7 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 		pending := o.pendingTier
 		if pending == "" {
 			o.activeSession = sessionID
-			o.brokerProc = brokerMP
-			o.brokerClient = brokerClient
-			o.brokerHBCancel = hbCancel
-			o.approvalProc = appMP
+			o.hostedBroker = hb
 			o.supervisorProc = supMP
 			o.approvalTier = appliedTier
 			o.pendingTier = ""
@@ -1257,21 +1341,11 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 		if pending == appliedTier {
 			continue
 		}
-		o.mu.Lock()
-		reqUIPID := o.uiPID
-		o.mu.Unlock()
 		o.tierMu.Lock()
-		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
-		var resp ipc.SetApprovalTierResponse
-		callErr := brokerClient.Call(callCtx, ipc.MsgSetApprovalTier, ipc.SetApprovalTierRequest{Tier: pending, UIPID: reqUIPID}, &resp)
-		callCancel()
+		confirmedTier, swErr := o.setLiveBrokerTier(ctx, hb, pending)
 		o.tierMu.Unlock()
-		if callErr != nil {
-			return rollbackLocal(fmt.Errorf("launcher: apply pending approval tier %q: %w", pending, callErr))
-		}
-		confirmedTier, normErr := normalizeExecApprovalTier(resp.Tier)
-		if normErr != nil {
-			return rollbackLocal(fmt.Errorf("launcher: broker returned invalid pending approval tier confirmation: %w", normErr))
+		if swErr != nil {
+			return rollbackLocal(fmt.Errorf("launcher: apply pending approval tier %q: %w", pending, swErr))
 		}
 		appliedTier = confirmedTier
 	}
@@ -1279,25 +1353,216 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 		return rollbackLocal(errors.New("launcher: exceeded pending approval tier updates during startup"))
 	}
 
-	// Codex P1-10: Monitor liveness of all mandatory execution children; if any dies unexpectedly,
-	// immediately tear down the execution plane for myGen so the UI never believes exec is live.
-	go o.watchExecutionChildren(myGen, brokerClient, brokerMP, appMP, supMP)
+	if o.cfg.OnExecutionReady != nil {
+		o.cfg.OnExecutionReady(hb)
+	}
 
-	o.logger.Info("controlled execution plane ready",
+	go o.watchHostedExecution(myGen, hb, supMP)
+
+	appPID := 0
+	if o.cfg.InProcessApproval != nil {
+		appPID = os.Getpid()
+	}
+	epoch := hb.Epochs().Current()
+	o.logger.Info("controlled execution plane ready (in-process brokerhost)",
 		"session", sessionID,
-		"broker_pid", brokerMP.pid(),
-		"approval_pid", appMP.pid(),
 		"supervisor_pid", supMP.pid(),
 		"approval_tier", appliedTier,
-		"epoch", status.Epoch,
+		"inprocess_approval", o.cfg.InProcessApproval != nil,
+		"epoch", epoch,
 	)
 	return ExecutionStatus{
 		Mode:         "controlled_exec",
 		BrokerReady:  true,
-		ApprovalPID:  appMP.pid(),
+		ApprovalPID:  appPID,
 		ApprovalTier: appliedTier,
-		Epoch:        status.Epoch,
+		Epoch:        epoch,
 	}, nil
+}
+
+func validateFallbackApprovalBinary(approvalBin, launcherBin string) (string, error) {
+	approvalBin = strings.TrimSpace(approvalBin)
+	if approvalBin == "" {
+		return "", errors.New("empty approval binary path")
+	}
+	resolvedApproval, err := filepath.EvalSymlinks(approvalBin)
+	if err != nil {
+		return "", fmt.Errorf("resolve approval binary symlinks: %w", err)
+	}
+	resolvedApproval = filepath.Clean(resolvedApproval)
+	fi, err := os.Stat(resolvedApproval)
+	if err != nil {
+		return "", fmt.Errorf("stat approval binary: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", errors.New("approval binary is not a regular file")
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0 {
+		return "", errors.New("approval binary is not executable")
+	}
+	base := filepath.Base(resolvedApproval)
+	var validBase bool
+	if runtime.GOOS == "windows" {
+		validBase = strings.EqualFold(base, "dive-launcher.exe") || strings.EqualFold(base, "dive-approval.exe")
+	} else {
+		validBase = base == "dive-launcher" || base == "dive-approval"
+	}
+	if !validBase {
+		return "", fmt.Errorf("unexpected approval binary basename %q", base)
+	}
+	if trimmedLauncher := strings.TrimSpace(launcherBin); trimmedLauncher != "" {
+		resolvedLauncher, err := filepath.EvalSymlinks(trimmedLauncher)
+		if err != nil {
+			return "", fmt.Errorf("resolve launcher binary symlinks: %w", err)
+		}
+		if !sameLauncherDir(filepath.Dir(resolvedApproval), filepath.Dir(filepath.Clean(resolvedLauncher))) {
+			return "", errors.New("approval binary directory does not match launcher directory")
+		}
+	}
+	return resolvedApproval, nil
+}
+
+func (o *Orchestrator) dispatchFallbackApprovalChallenge(
+	ctx context.Context,
+	gen uint64,
+	hb *brokerhost.HostedBroker,
+	launcherBin string,
+	prompt broker.ApprovalPrompt,
+) {
+	o.fallbackApprovalMu.Lock()
+	defer o.fallbackApprovalMu.Unlock()
+
+	o.mu.Lock()
+	stale := o.closed || o.transitionGen != gen || hb.Broker().IsDraining()
+	appMP := o.fallbackApprovalProc
+	o.mu.Unlock()
+	if stale || ctx.Err() != nil {
+		return
+	}
+
+	srv := hb.Daemon()
+	if srv == nil || srv.Server() == nil {
+		hb.Broker().FailPendingChallenges("ipc server unavailable for fallback approval")
+		return
+	}
+
+	if appMP == nil || appMP.exited() || !srv.Server().ApprovalConnected() {
+		if appMP != nil && !appMP.exited() {
+			appMP.stopBounded(1 * time.Second)
+		}
+		approvalBin := strings.TrimSpace(o.cfg.ApprovalFallbackBin)
+		if approvalBin == "" {
+			approvalBin = launcherBin
+		}
+		resolvedApproval, err := validateFallbackApprovalBinary(approvalBin, launcherBin)
+		if err != nil {
+			o.logger.Warn("launcher: rejected untrusted fallback approval binary", "err", err)
+			hb.Broker().FailPendingChallenges("untrusted fallback approval binary")
+			return
+		}
+		approvalBin = resolvedApproval
+		appCmd := exec.Command(approvalBin, "--internal-approval", "-ticket-stdin")
+		if uiLang := o.configuredUILang(); uiLang != "" {
+			appCmd.Env = replaceOrAppendEnv(os.Environ(), "DIVE_LANG", uiLang)
+		}
+		appCmd.Stderr = platform.NewSafeStderrWriter(os.Stderr)
+		appStdin, err := appCmd.StdinPipe()
+		if err != nil {
+			hb.Broker().FailPendingChallenges("fallback approval stdin pipe failed")
+			return
+		}
+		newMP, err := startManaged(appCmd)
+		if err != nil {
+			_ = appStdin.Close()
+			o.logger.Warn("launcher: start fallback --internal-approval failed", "err", err)
+			hb.Broker().FailPendingChallenges("fallback approval UI start failed")
+			return
+		}
+		if err := o.guard.Attach(newMP.pid()); err != nil {
+			_ = appStdin.Close()
+			newMP.stopBounded(1 * time.Second)
+			hb.Broker().FailPendingChallenges("fallback approval guard attach failed")
+			return
+		}
+		provCtx, provCancel := context.WithTimeout(ctx, 5*time.Second)
+		appProv, err := hb.ProvisionPeer(provCtx, domain.RoleApproval, newMP.pid(), approvalBin)
+		provCancel()
+		if err != nil {
+			_ = appStdin.Close()
+			newMP.stopBounded(1 * time.Second)
+			hb.Broker().FailPendingChallenges("fallback approval peer provisioning failed")
+			return
+		}
+		_, wErr := io.WriteString(appStdin, appProv.TicketPath+"\n")
+		cErr := appStdin.Close()
+		if wErr != nil || cErr != nil {
+			newMP.stopBounded(1 * time.Second)
+			hb.Broker().FailPendingChallenges("fallback approval ticket delivery failed")
+			return
+		}
+		o.mu.Lock()
+		o.fallbackApprovalProc = newMP
+		o.mu.Unlock()
+		appMP = newMP
+
+		waitCtx, waitCancel := context.WithTimeout(ctx, execReadyTimeout)
+		defer waitCancel()
+		for !srv.Server().ApprovalConnected() {
+			select {
+			case <-appMP.done:
+				o.mu.Lock()
+				if o.fallbackApprovalProc == appMP {
+					o.fallbackApprovalProc = nil
+				}
+				o.mu.Unlock()
+				hb.Broker().FailPendingChallenges("fallback approval UI exited before connecting")
+				return
+			case <-waitCtx.Done():
+				appMP.stopBounded(1 * time.Second)
+				o.mu.Lock()
+				if o.fallbackApprovalProc == appMP {
+					o.fallbackApprovalProc = nil
+				}
+				o.mu.Unlock()
+				hb.Broker().FailPendingChallenges("fallback approval UI connection timed out")
+				return
+			case <-time.After(40 * time.Millisecond):
+			}
+		}
+	}
+
+	payload := ipc.ApprovalChallengePayload{
+		ChallengeID:          prompt.ChallengeID,
+		ChallengeNonce:       prompt.ChallengeNonce,
+		SessionID:            prompt.SessionID,
+		Epoch:                prompt.Epoch,
+		PrincipalID:          prompt.PrincipalID,
+		PrincipalRole:        prompt.PrincipalRole,
+		ActionID:             prompt.ActionID,
+		ActionDigest:         prompt.ActionDigest,
+		ActionKind:           prompt.ActionKind,
+		ActionTarget:         prompt.ActionTarget,
+		ProposerNote:         prompt.ProposerNote,
+		TargetWindowID:       prompt.TargetWindowID,
+		TargetAppID:          prompt.TargetAppID,
+		TargetTitle:          prompt.TargetTitle,
+		TargetX:              prompt.TargetX,
+		TargetY:              prompt.TargetY,
+		HasTarget:            prompt.HasTarget,
+		PolicyRevision:       prompt.PolicyRevision,
+		EffectiveRisk:        prompt.EffectiveRisk,
+		NeedsHand:            prompt.NeedsHand,
+		TypedEcho:            prompt.TypedEcho,
+		SensitiveRedacted:    prompt.SensitiveRedacted,
+		RequireScrollConfirm: prompt.RequireScrollConfirm,
+		Summary:              prompt.Summary,
+		Lang:                 prompt.Lang,
+		CurrentSafetyMode:    prompt.CurrentSafetyMode,
+		ExpiresAtUnix:        prompt.ExpiresAt.UTC().UnixMilli(),
+	}
+	if err := srv.Server().PushApprovalChallenge(payload); err != nil {
+		hb.Broker().FailPendingChallenges("approval push delivery failed")
+	}
 }
 
 func (o *Orchestrator) setModeIfGen(gen uint64, mode, errMsg, errCode string) {
@@ -1314,157 +1579,93 @@ func (o *Orchestrator) setModeIfGen(gen uint64, mode, errMsg, errCode string) {
 	o.mu.Unlock()
 }
 
-func (o *Orchestrator) reconcileBrokerTier(bc *ipc.Client) {
-	if bc == nil {
+func (o *Orchestrator) reconcileBrokerTier(hb *brokerhost.HostedBroker) {
+	if hb == nil || hb.Broker() == nil {
 		return
 	}
-	stCtx, stCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	var st ipc.BrokerStatusResponse
-	stErr := bc.Call(stCtx, ipc.MsgBrokerStatus, nil, &st)
-	stCancel()
-	if stErr != nil {
-		return
-	}
-	if actualTier, normErr := normalizeExecApprovalTier(st.ApprovalTier); normErr == nil {
+	if actualTier, normErr := normalizeExecApprovalTier(string(hb.Broker().ApprovalTier())); normErr == nil {
 		o.mu.Lock()
-		if o.brokerClient == bc {
+		if o.hostedBroker == hb {
 			o.approvalTier = actualTier
 		}
 		o.mu.Unlock()
 	}
 }
 
-func (o *Orchestrator) setLiveBrokerTier(ctx context.Context, bc *ipc.Client, tier string) (string, error) {
+func (o *Orchestrator) setLiveBrokerTier(_ context.Context, hb *brokerhost.HostedBroker, tier string) (string, error) {
 	o.mu.Lock()
 	reqUIPID := o.uiPID
 	o.mu.Unlock()
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	var resp ipc.SetApprovalTierResponse
-	callErr := bc.Call(callCtx, ipc.MsgSetApprovalTier, ipc.SetApprovalTierRequest{Tier: tier, UIPID: reqUIPID}, &resp)
-	cancel()
-	if callErr != nil {
-		o.reconcileBrokerTier(bc)
-		return "", fmt.Errorf("launcher: update broker approval tier: %w", callErr)
+	confirmedRaw, err := hb.SetApprovalTier(tier)
+	if err != nil {
+		o.reconcileBrokerTier(hb)
+		return "", fmt.Errorf("launcher: update broker approval tier: %w", err)
 	}
-	confirmedTier, normErr := normalizeExecApprovalTier(resp.Tier)
+	if reqUIPID > 0 {
+		hb.SetUIPID(reqUIPID)
+	}
+	confirmedTier, normErr := normalizeExecApprovalTier(confirmedRaw)
 	if normErr != nil {
-		o.reconcileBrokerTier(bc)
+		o.reconcileBrokerTier(hb)
 		return "", fmt.Errorf("launcher: broker returned invalid approval tier confirmation: %w", normErr)
 	}
 	o.mu.Lock()
-	if o.brokerClient == bc {
+	if o.hostedBroker == hb {
 		o.approvalTier = confirmedTier
 	}
 	o.mu.Unlock()
 	return confirmedTier, nil
 }
 
-func (o *Orchestrator) watchExecutionChildren(gen uint64, bc *ipc.Client, brokerMP, appMP, supMP *managedProc) {
-	var reason string
-	select {
-	case <-bc.Done():
-		reason = "broker IPC connection dropped unexpectedly"
-	case <-brokerMP.done:
-		reason = "dive-broker process exited unexpectedly"
-	case <-appMP.done:
-		reason = "dive-approval process exited unexpectedly"
-	case <-supMP.done:
-		reason = "dive-supervisor watchdog exited unexpectedly"
+func (o *Orchestrator) watchHostedExecution(gen uint64, _ *brokerhost.HostedBroker, supMP *managedProc) {
+	if supMP == nil {
+		return
 	}
-
+	<-supMP.done
+	exitErr := supMP.waitErr
 	o.mu.Lock()
 	stillCurrent := o.transitionGen == gen && o.mode == "controlled_exec" && !o.closed
 	o.mu.Unlock()
 	if !stillCurrent {
 		return
 	}
-	o.logger.Warn("critical controlled-execution child terminated; revoking execution plane fail-closed", "reason", reason)
+	const reason = "supervisor watchdog exited unexpectedly"
+	o.logger.Warn("critical controlled-execution watchdog terminated; revoking execution plane fail-closed", "reason", reason, "err", exitErr)
 	_ = o.disableExecutionIfGen(context.Background(), gen, reason)
 }
 
-func (o *Orchestrator) dialBrokerWithRetry(ctx context.Context, brokerMP *managedProc, brokerStderr *boundedStderrCapture, principalID string, secret []byte) (*ipc.Client, error) {
-	var lastErr error
+func (o *Orchestrator) waitForHostedExecutionReady(ctx context.Context, hb *brokerhost.HostedBroker, supMP *managedProc) error {
+	var supDone <-chan struct{}
+	if supMP != nil {
+		supDone = supMP.done
+	}
 	for {
-		c, err := ipc.Dial(ctx, o.brokerSocket, principalID, secret)
-		if err == nil {
-			// Verify mutual server authentication immediately via MsgBrokerStatus.
-			var st ipc.BrokerStatusResponse
-			if sErr := c.Call(ctx, ipc.MsgBrokerStatus, nil, &st); sErr == nil {
-				return c, nil
-			} else {
-				_ = c.Close()
-				lastErr = sErr
+		if supDone != nil {
+			select {
+			case <-supDone:
+				return fmt.Errorf("launcher: --internal-supervisor exited before ready: %v", supMP.waitErr)
+			default:
 			}
-		} else {
-			lastErr = err
+		}
+		approvalOK := o.cfg.InProcessApproval == nil || hb.VerifyApprovalReady()
+		monitorOK := !o.cfg.RequireHealthyTakeover || (hb.Broker().IsTakeoverMonitorHealthy() && hb.Watcher() != nil && hb.Watcher().Healthy())
+		supOK := supMP == nil || hb.Daemon() == nil || hb.Daemon().SupervisorConnected()
+		if !hb.Broker().IsDraining() && approvalOK && monitorOK && supOK {
+			return nil
 		}
 		select {
-		case exitErr := <-brokerMP.done:
-			if brokerStderr != nil {
-				if cause := classifyBrokerExitCause(brokerStderr.String()); cause != "" {
-					return nil, fmt.Errorf("launcher: dive-broker exited during startup (%s): %v", cause, exitErr)
-				}
-			}
-			return nil, fmt.Errorf("launcher: dive-broker exited during startup: %v (last dial err: %v)", exitErr, lastErr)
+		case <-supDone:
+			return fmt.Errorf("launcher: --internal-supervisor exited before ready: %v", supMP.waitErr)
 		case <-ctx.Done():
-			return nil, fmt.Errorf("launcher: timed out connecting to dive-broker: %w (last err: %v)", ctx.Err(), lastErr)
+			return fmt.Errorf("launcher: timed out waiting for execution readiness: %w (approval=%v monitor=%v supervisor=%v draining=%v)",
+				ctx.Err(), approvalOK, monitorOK, supOK, hb.Broker().IsDraining())
 		case <-time.After(40 * time.Millisecond):
 		}
 	}
 }
 
-func (o *Orchestrator) waitForExecutionReady(ctx context.Context, bc *ipc.Client, brokerMP, appMP, supMP *managedProc, brokerStderr *boundedStderrCapture) (ipc.BrokerStatusResponse, error) {
-	for {
-		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		var st ipc.BrokerStatusResponse
-		err := bc.Call(callCtx, ipc.MsgBrokerStatus, nil, &st)
-		cancel()
-		if err == nil && !st.Draining && st.ApprovalReady && st.SupervisorReady && (!o.cfg.RequireHealthyTakeover || st.MonitorHealthy) {
-			return st, nil
-		}
-		select {
-		case exitErr := <-brokerMP.done:
-			if brokerStderr != nil {
-				if cause := classifyBrokerExitCause(brokerStderr.String()); cause != "" {
-					return ipc.BrokerStatusResponse{}, fmt.Errorf("launcher: dive-broker exited before ready (%s): %v", cause, exitErr)
-				}
-			}
-			return ipc.BrokerStatusResponse{}, fmt.Errorf("launcher: dive-broker exited before ready: %v", exitErr)
-		case exitErr := <-appMP.done:
-			return ipc.BrokerStatusResponse{}, fmt.Errorf("launcher: dive-approval exited before ready: %v", exitErr)
-		case exitErr := <-supMP.done:
-			return ipc.BrokerStatusResponse{}, fmt.Errorf("launcher: dive-supervisor exited before ready: %v", exitErr)
-		case <-ctx.Done():
-			return ipc.BrokerStatusResponse{}, fmt.Errorf("launcher: timed out waiting for execution readiness: %w (approval=%v supervisor=%v monitor=%v draining=%v)",
-				ctx.Err(), st.ApprovalReady, st.SupervisorReady, st.MonitorHealthy, st.Draining)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-}
-
-func (o *Orchestrator) provisionBrokerPeer(ctx context.Context, role domain.PrincipalRole, pid int, binPath string) (ipc.ProvisionPeerResponse, error) {
-	o.mu.Lock()
-	bc := o.brokerClient
-	o.mu.Unlock()
-	if bc == nil {
-		return ipc.ProvisionPeerResponse{}, errors.New("launcher: broker is not active")
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	var resp ipc.ProvisionPeerResponse
-	if err := bc.Call(callCtx, ipc.MsgProvisionPeer, ipc.ProvisionPeerRequest{
-		Role:       role,
-		PID:        pid,
-		BinaryPath: binPath,
-	}, &resp); err != nil {
-		return ipc.ProvisionPeerResponse{}, err
-	}
-	return resp, nil
-}
-
 // DisableExecution performs serialized, ordered cross-platform shutdown of the controlled-execution plane:
-// proposers/MCP -> authenticated MsgBrokerShutdown (checking Cleaned=true!) -> wait broker clean exit
-// (with supervisor alive!) -> reap dive-approval -> wait dive-supervisor recovery -> clean tickets (Codex P1-07 & P1-13).
+// active tasks/MCP -> OnExecutionReady(nil) -> fallback approval UI -> HostedBroker close -> supervisor recovery.
 func (o *Orchestrator) DisableExecution(ctx context.Context, reason string) error {
 	o.opMu.Lock()
 	defer o.opMu.Unlock()
@@ -1488,16 +1689,13 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 	autoCancel := o.autoStartCancel
 	o.autoStartCancel = nil
 	o.autoStarting = false
-	bc := o.brokerClient
-	hbCancel := o.brokerHBCancel
-	brokerMP := o.brokerProc
-	appMP := o.approvalProc
+	fbCancel := o.fallbackApprovalCancel
+	o.fallbackApprovalCancel = nil
+	hb := o.hostedBroker
 	supMP := o.supervisorProc
 	activeJob := o.activeExecJob
-	var jobMP *managedProc
 	if activeJob != nil {
 		activeJob.markCancelled()
-		jobMP = activeJob.mp
 		if o.lastExecTask.jobID == activeJob.jobID {
 			o.lastExecTask.state = "cancelled"
 			o.lastExecTask.stage = ""
@@ -1512,13 +1710,11 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 	for mp := range o.mcpProcs {
 		mcps = append(mcps, mp)
 	}
-	o.brokerClient = nil
-	o.brokerHBCancel = nil
-	o.brokerProc = nil
-	o.approvalProc = nil
+	hadExec := hb != nil || supMP != nil || o.fallbackApprovalProc != nil
+	o.hostedBroker = nil
 	o.supervisorProc = nil
 	o.mcpProcs = make(map[*managedProc]struct{})
-	if bc != nil || brokerMP != nil || appMP != nil || supMP != nil {
+	if hadExec {
 		o.mode = "stopping"
 	} else if o.mode != "failed" {
 		o.mode = "tutor"
@@ -1528,14 +1724,19 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 	if autoCancel != nil {
 		autoCancel()
 	}
-	if hbCancel != nil {
-		hbCancel()
+	if fbCancel != nil {
+		fbCancel()
 	}
 
-	// 1. Stop any active runtime exec task and MCP sessions before draining broker.
-	if jobMP != nil {
-		jobMP.stopBounded(defaultChildStopGrace)
-	}
+	// Drain any in-flight fallback approval spawn and capture the live subprocess if any.
+	o.fallbackApprovalMu.Lock()
+	o.mu.Lock()
+	appMP := o.fallbackApprovalProc
+	o.fallbackApprovalProc = nil
+	o.mu.Unlock()
+	o.fallbackApprovalMu.Unlock()
+
+	// 1. Wait for any active in-process runtime task and stop tracked MCP procs.
 	if activeJob != nil {
 		timer := time.NewTimer(defaultChildStopGrace + 2*time.Second)
 		select {
@@ -1548,53 +1749,38 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 		mp.stopBounded(defaultChildStopGrace)
 	}
 
-	// 2. Ask broker to latch draining, release InputLedger, and confirm Cleaned=true via authenticated IPC.
+	// 2. Notify UI to clear in-process approval/broker callbacks before shutting down HostedBroker.
+	if hadExec && o.cfg.OnExecutionReady != nil {
+		o.cfg.OnExecutionReady(nil)
+	}
+
+	// 3. Stop any lazily spawned fallback approval UI process.
+	if appMP != nil {
+		appMP.stopBounded(defaultChildStopGrace)
+	}
+
+	// 4. Close HostedBroker cleanly (drains broker, releases InputLedger, stops watcher & IPC, closes SQLite).
 	var errs []error
-	brokerCleaned := (bc == nil && brokerMP == nil)
-	if bc != nil {
-		sdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		var resp ipc.BrokerShutdownResponse
-		if err := bc.Call(sdCtx, ipc.MsgBrokerShutdown, ipc.BrokerShutdownRequest{Reason: reason}, &resp); err != nil {
-			errs = append(errs, fmt.Errorf("broker shutdown IPC failed: %w", err))
-		} else if !resp.Cleaned || resp.CleanupErr != "" {
-			errs = append(errs, fmt.Errorf("broker ledger cleanup unconfirmed (cleaned=%v err=%q)", resp.Cleaned, resp.CleanupErr))
+	brokerCleaned := (hb == nil)
+	if hb != nil {
+		closeCtx, closeCancel := context.WithTimeout(ctx, gracefulExitTimeout)
+		if closeErr := hb.Close(closeCtx); closeErr != nil {
+			errs = append(errs, fmt.Errorf("brokerhost close failed: %w", closeErr))
 		} else {
 			brokerCleaned = true
 		}
-		cancel()
-		_ = bc.Close()
+		closeCancel()
 	}
 
-	// 3. Wait for broker to exit cleanly while dive-supervisor stays alive as crash safety net.
-	if brokerMP != nil {
-		exited, waitErr := brokerMP.waitTimeout(gracefulExitTimeout)
-		if !exited {
-			errs = append(errs, errors.New("dive-broker did not exit gracefully; forced stop"))
-			brokerCleaned = false
-			brokerMP.stopBounded(2 * time.Second)
-		} else if waitErr != nil {
-			errs = append(errs, fmt.Errorf("dive-broker exited with error: %w", waitErr))
-			brokerCleaned = false
-		}
-	}
-
-	// 4. Reap isolated approval UI (exits automatically on broker disconnect; bounded fallback).
-	if appMP != nil {
-		if exited, _ := appMP.waitTimeout(2 * time.Second); !exited {
-			appMP.stopBounded(1 * time.Second)
-		}
-	}
-
-	// 5. Wait generously for crash-recovery watchdog to complete ledger inspection/release cleanly (Codex P1-13).
+	// 5. Wait for crash-recovery watchdog to complete ledger inspection/release cleanly.
 	if supMP != nil {
 		exited, supErr := supMP.waitTimeout(supervisorExitTimeout)
 		if !exited {
-			errs = append(errs, errors.New("dive-supervisor did not confirm clean exit"))
+			errs = append(errs, errors.New("--internal-supervisor did not confirm clean exit"))
 			supMP.stopBounded(1 * time.Second)
 		} else if supErr != nil {
-			errs = append(errs, fmt.Errorf("dive-supervisor recovery failed: %w", supErr))
+			errs = append(errs, fmt.Errorf("--internal-supervisor recovery failed: %w", supErr))
 		} else if !brokerCleaned {
-			// Supervisor exited 0 cleanly AFTER broker exited -> crash recovery succeeded cleanly!
 			brokerCleaned = true
 			errs = nil
 		}
@@ -1605,7 +1791,6 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 
 	joined := errors.Join(errs...)
 	if joined != nil || !brokerCleaned {
-		// Fail closed: lock execution plane in "failed" state until user restarts cleanly (Codex P1-13).
 		msg := "cleanup unconfirmed"
 		if joined != nil {
 			msg = joined.Error()
@@ -1621,24 +1806,18 @@ func (o *Orchestrator) disableExecutionLocked(ctx context.Context, expectedGen u
 	return nil
 }
 
-// RunMCPStdio dynamically provisions a fresh RoleMCP session against a live SafetyBroker
-// ONLY when consentAck is explicitly true (Codex P0-01 — zero silent auto-consent!),
-// defaulting to the safe "standard" approval tier.
+// RunMCPStdio starts the in-process execution plane and serves MCP over stdio using the
+// default "standard" approval tier. The consentAck parameter is retained for signature
+// compatibility and ignored (zero-flag out-of-the-box MCP stdio per ADR-0007).
 func (o *Orchestrator) RunMCPStdio(ctx context.Context, consentAck bool) error {
 	return o.RunMCPStdioWithTier(ctx, consentAck, string(config.ApprovalPolicyStandard))
 }
 
-// RunMCPStdioWithTier dynamically provisions a fresh RoleMCP session against a live SafetyBroker
-// ONLY when consentAck is explicitly true and tier is a valid allowed approval tier.
-func (o *Orchestrator) RunMCPStdioWithTier(ctx context.Context, consentAck bool, tier string) error {
-	if !consentAck {
-		return errors.New("launcher: --mcp-stdio requires explicit --accept-execution-consent (fail-closed)")
-	}
+// RunMCPStdioWithTier starts the in-process execution plane with a validated approval tier
+// and serves the official MCP stdio transport over a provisioned RoleMCP IPC backend.
+// The consentAck parameter is retained for signature compatibility and ignored (ADR-0007).
+func (o *Orchestrator) RunMCPStdioWithTier(ctx context.Context, _ bool, tier string) error {
 	normTier, err := normalizeExecApprovalTier(tier)
-	if err != nil {
-		return err
-	}
-	bins, err := DiscoverSiblingBinaries(o.bins.Dir)
 	if err != nil {
 		return err
 	}
@@ -1647,49 +1826,43 @@ func (o *Orchestrator) RunMCPStdioWithTier(ctx context.Context, consentAck bool,
 	}
 	defer func() { _ = o.DisableExecution(context.Background(), "mcp stdio session ended") }()
 
-	ptrPath := filepath.Join(o.runtimeDir, fmt.Sprintf("mcp-%d.ptr", o.ticketSeq.Add(1)))
-	cmd := exec.Command(bins.MCP, "-ticket-pointer", ptrPath)
-	cmd.Env = replaceOrAppendEnv(os.Environ(), config.LocalLLMTokenFileEnv, o.localLLM.TokenFilePath())
-	configureBackgroundCmd(cmd)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = platform.NewSafeStderrWriter(os.Stderr)
-	mp, err := startManaged(cmd)
-	if err != nil {
-		return fmt.Errorf("launcher: start dive-mcp: %w", err)
-	}
-	if err := o.guard.Attach(mp.pid()); err != nil {
-		mp.stopBounded(2 * time.Second)
-		return fmt.Errorf("launcher: attach dive-mcp to process guard failed: %w", err)
+	hb := o.HostedBroker()
+	if hb == nil {
+		return errors.New("launcher: in-process broker host unavailable")
 	}
 
-	o.mu.Lock()
-	o.mcpProcs[mp] = struct{}{}
-	o.mu.Unlock()
-	defer func() {
-		o.mu.Lock()
-		delete(o.mcpProcs, mp)
-		o.mu.Unlock()
-	}()
-
-	prov, err := o.provisionBrokerPeer(ctx, domain.RoleMCP, mp.pid(), bins.MCP)
+	launcherBin := o.launcherExePath()
+	if resolved, rErr := filepath.EvalSymlinks(launcherBin); rErr == nil && resolved != "" {
+		launcherBin = filepath.Clean(resolved)
+	}
+	prov, err := hb.ProvisionPeer(ctx, domain.RoleMCP, os.Getpid(), launcherBin)
 	if err != nil {
-		mp.stopBounded(2 * time.Second)
 		return fmt.Errorf("launcher: provision RoleMCP peer: %w", err)
 	}
-	if err := ipc.WriteTicketPointerExclusive(ptrPath, prov.TicketPath); err != nil {
-		_ = os.Remove(prov.TicketPath)
-		mp.stopBounded(2 * time.Second)
-		return fmt.Errorf("launcher: write MCP ticket pointer: %w", err)
+	ticket, secret, err := ipc.ConsumeTicketFile(prov.TicketPath)
+	if err != nil {
+		return fmt.Errorf("launcher: consume RoleMCP ticket: %w", err)
+	}
+	defer clear(secret)
+	if ticket.Role != domain.RoleMCP {
+		return fmt.Errorf("launcher: unexpected ticket role %q for MCP stdio", ticket.Role)
 	}
 
-	select {
-	case <-ctx.Done():
-		mp.stopBounded(2 * time.Second)
-		return nil
-	case waitErr := <-mp.done:
-		return waitErr
+	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
+	client, err := ipc.Dial(dialCtx, ticket.SocketPath, ticket.PrincipalID, secret)
+	dialCancel()
+	if err != nil {
+		return fmt.Errorf("launcher: dial in-process broker for MCP stdio: %w", err)
 	}
+
+	backend, err := mcpserver.NewIPCBackend(ctx, client, defaultControlHeartbeat)
+	if err != nil {
+		_ = client.Close()
+		return fmt.Errorf("launcher: init MCP IPC backend: %w", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	return mcphost.RunStdioWithBackend(ctx, backend)
 }
 
 // handleControlIPC serves dive-launcher's local AF_UNIX control socket strictly for verified RoleUI.
@@ -1722,8 +1895,10 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 			if mode == "tutor" && o.autoStarting {
 				mode = "starting"
 			}
-			appPID := o.approvalProc.pid()
-			ready := o.brokerClient != nil && mode == "controlled_exec"
+			appPID := o.approvalPIDLocked()
+			hb := o.hostedBroker
+			hbActive := hb != nil && hb.Broker() != nil && !hb.Broker().IsDraining()
+			ready := hbActive && mode == "controlled_exec"
 			tier := o.approvalTier
 			if (mode == "starting" || o.autoStarting) && o.pendingTier != "" {
 				tier = o.pendingTier
@@ -1740,11 +1915,15 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 				lockedWinID    string
 				lockedAppLabel string
 			)
-			if mode == "controlled_exec" && ready {
-				winLockEnabled, lockedWinID, lockedAppLabel = o.brokerWindowLockStatus(ctx)
+			if mode == "controlled_exec" && ready && hbActive {
+				wl := hb.Broker().WindowLock()
+				winLockEnabled, lockedWinID, lockedAppLabel = wl.Enabled, wl.WindowID, wl.AppLabel
 			}
-			if req.WantBrokerTicket && mode == "controlled_exec" && ready {
-				uiProv, err := o.provisionBrokerPeer(ctx, domain.RoleUI, vp.Peer.PID, vp.Peer.BinaryPath)
+			if req.WantBrokerTicket && mode == "controlled_exec" {
+				if !hbActive {
+					return nil, errors.New("launcher: execution plane is stopping or draining")
+				}
+				uiProv, err := hb.ProvisionPeer(ctx, domain.RoleUI, vp.Peer.PID, vp.Peer.BinaryPath)
 				if err != nil {
 					return nil, fmt.Errorf("launcher: provision RoleUI broker read ticket: %w", err)
 				}
@@ -1786,10 +1965,14 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 			if err != nil {
 				return nil, err
 			}
+			hb := o.HostedBroker()
+			if hb == nil || hb.Broker() == nil || hb.Broker().IsDraining() {
+				_ = o.DisableExecution(context.Background(), "broker host missing or draining after enable")
+				return nil, errors.New("launcher: execution plane is stopping or draining")
+			}
 			// Provision a strictly read-only RoleUI broker ticket for the caller's exact verified OS peer!
-			uiProv, err := o.provisionBrokerPeer(ctx, domain.RoleUI, vp.Peer.PID, vp.Peer.BinaryPath)
+			uiProv, err := hb.ProvisionPeer(ctx, domain.RoleUI, vp.Peer.PID, vp.Peer.BinaryPath)
 			if err != nil {
-				// Codex P1-24: Roll back execution plane if RoleUI read ticket provisioning fails!
 				_ = o.DisableExecution(context.Background(), "RoleUI broker ticket provisioning failed")
 				return nil, fmt.Errorf("launcher: provision RoleUI broker read ticket: %w", err)
 			}
@@ -1815,12 +1998,12 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 			o.mu.Lock()
 			mode := o.mode
 			autoStarting := o.autoStarting
-			appPID := o.approvalProc.pid()
-			bc := o.brokerClient
-			ready := bc != nil && mode == "controlled_exec"
+			appPID := o.approvalPIDLocked()
+			hb := o.hostedBroker
+			ready := hb != nil && mode == "controlled_exec"
 			if ready {
 				o.mu.Unlock()
-				confirmedTier, swErr := o.setLiveBrokerTier(ctx, bc, tier)
+				confirmedTier, swErr := o.setLiveBrokerTier(ctx, hb, tier)
 				if swErr != nil {
 					return nil, swErr
 				}
@@ -1860,10 +2043,10 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 			}
 			o.mu.Lock()
 			mode := o.mode
-			appPID := o.approvalProc.pid()
-			bc := o.brokerClient
+			appPID := o.approvalPIDLocked()
+			hb := o.hostedBroker
 			tier := o.approvalTier
-			ready := bc != nil && mode == "controlled_exec"
+			ready := hb != nil && mode == "controlled_exec"
 			o.mu.Unlock()
 			if !ready {
 				return nil, errors.New("launcher: controlled execution broker is not active")
@@ -1871,10 +2054,7 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 			if tier == "" {
 				tier = string(config.ApprovalPolicyStandard)
 			}
-			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			var lockResp ipc.SetWindowLockResponse
-			callErr := bc.Call(callCtx, ipc.MsgSetWindowLock, ipc.SetWindowLockRequest{Enabled: req.WindowLockEnabled}, &lockResp)
-			cancel()
+			lockResp, callErr := hb.Broker().SetWindowLock(ctx, req.WindowLockEnabled)
 			if callErr != nil {
 				return nil, fmt.Errorf("launcher: update broker window lock: %w", callErr)
 			}
@@ -1931,8 +2111,8 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 			}
 			o.mu.Lock()
 			mode := o.mode
-			appPID := o.approvalProc.pid()
-			ready := o.brokerClient != nil && mode == "controlled_exec"
+			appPID := o.approvalPIDLocked()
+			ready := o.hostedBroker != nil && mode == "controlled_exec"
 			o.mu.Unlock()
 			detail := "clean (0 checkpoints pruned)"
 			if removed > 0 {
@@ -1957,17 +2137,16 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 
 		case "emergency_stop":
 			o.mu.Lock()
-			bc := o.brokerClient
+			hb := o.hostedBroker
 			mode := o.mode
-			appPID := o.approvalProc.pid()
+			appPID := o.approvalPIDLocked()
 			activeJob := o.activeExecJob
 			o.mu.Unlock()
-			// Codex P0: Send MsgEmergencyStop to dive-broker FIRST immediately without holding task/exec wait locks;
-			// concurrently signal/kill any active dive-runtime task so revocation is never delayed by reaping.
+			// Revoke the in-process SafetyBroker immediately without waiting for task cancellation.
 			if activeJob != nil {
 				go o.cancelExecJobProcess(activeJob, "emergency stop")
 			}
-			if bc == nil {
+			if hb == nil {
 				return ipc.UserIntentResponse{
 					Mode:        mode,
 					ApprovalPID: appPID,
@@ -1975,24 +2154,19 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 					Detail:      "no active broker",
 				}, nil
 			}
-			stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			var stopResp ipc.EmergencyStopResponse
-			err := bc.Call(stopCtx, ipc.MsgEmergencyStop, ipc.EmergencyStopPayload{
-				Reason: domain.RevokeEscTerminate,
-				Detail: "UI emergency stop relayed by dive-launcher",
-			}, &stopResp)
-			cancel()
-			if err != nil {
-				return nil, fmt.Errorf("launcher: emergency stop unconfirmed: %w", err)
+			if hb.Broker() == nil || hb.Broker().IsDraining() {
+				return nil, errors.New("launcher: execution plane is stopping or draining")
 			}
-			if stopResp.CleanupErr != "" {
-				return nil, fmt.Errorf("launcher: emergency stop ledger cleanup failed: %s", stopResp.CleanupErr)
+			hb.Broker().ClearWindowLock()
+			timing := hb.Broker().HandleTakeover(domain.RevokeEscTerminate, "UI emergency stop relayed by dive-launcher")
+			if timing.CleanupErr != nil {
+				return nil, fmt.Errorf("launcher: emergency stop ledger cleanup failed: %w", timing.CleanupErr)
 			}
 			return ipc.UserIntentResponse{
 				Mode:        mode,
 				ApprovalPID: appPID,
 				BrokerReady: true,
-				Detail:      fmt.Sprintf("revoked epoch %d -> %d", stopResp.OldEpoch, stopResp.NewEpoch),
+				Detail:      fmt.Sprintf("revoked epoch %d -> %d", timing.OldEpoch, timing.NewEpoch),
 			}, nil
 
 		case "run_exec_task":
@@ -2076,10 +2250,10 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 		case "undo_last_action":
 			o.mu.Lock()
 			mode := o.mode
-			appPID := o.approvalProc.pid()
-			bc := o.brokerClient
+			appPID := o.approvalPIDLocked()
+			hb := o.hostedBroker
 			tier := o.approvalTier
-			ready := bc != nil && mode == "controlled_exec"
+			ready := hb != nil && mode == "controlled_exec"
 			o.mu.Unlock()
 			if !ready {
 				return ipc.UserIntentResponse{
@@ -2093,13 +2267,7 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 					},
 				}, nil
 			}
-			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			var undoResp ipc.UndoActionResponse
-			callErr := bc.Call(callCtx, ipc.MsgUndoLastAction, map[string]any{}, &undoResp)
-			cancel()
-			if callErr != nil {
-				return nil, fmt.Errorf("launcher: undo last action failed: %w", callErr)
-			}
+			undoResp := hb.Broker().UndoLastAction(ctx)
 			return ipc.UserIntentResponse{
 				Mode:         mode,
 				ApprovalPID:  appPID,
@@ -2215,22 +2383,6 @@ func (o *Orchestrator) Close(ctx context.Context) error {
 		_ = os.RemoveAll(o.runtimeDir)
 	}
 	return errors.Join(errExec, errLocal, errSTT, errSrv, errGuard)
-}
-
-func (o *Orchestrator) brokerWindowLockStatus(ctx context.Context) (bool, string, string) {
-	o.mu.Lock()
-	bc := o.brokerClient
-	o.mu.Unlock()
-	if bc == nil {
-		return false, "", ""
-	}
-	stCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-	defer cancel()
-	var st ipc.BrokerStatusResponse
-	if err := bc.Call(stCtx, ipc.MsgBrokerStatus, nil, &st); err != nil {
-		return false, "", ""
-	}
-	return st.WindowLockEnabled, st.LockedWindowID, st.LockedAppLabel
 }
 
 func (o *Orchestrator) currentMode() string {
@@ -2935,23 +3087,23 @@ func (o *Orchestrator) listDurableUnfinishedTaskIDs(ctx context.Context) (map[st
 		return out, nil
 	}
 	o.mu.Lock()
-	bc := o.brokerClient
+	hb := o.hostedBroker
 	o.mu.Unlock()
-	if bc == nil {
+	if hb == nil || hb.Store() == nil {
 		return nil, errors.New("launcher: broker unavailable; cannot verify durable unfinished tasks before pruning checkpoints")
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	var resp ipc.TaskListResponse
-	if err := bc.Call(callCtx, ipc.MsgTaskList, ipc.TaskListRequest{Limit: maxPruneTaskListLimit}, &resp); err != nil {
+	tasks, err := hb.Store().ListTasks(callCtx, "", maxPruneTaskListLimit)
+	if err != nil {
 		return nil, fmt.Errorf("launcher: query durable unfinished tasks: %w", err)
 	}
-	if len(resp.Tasks) >= maxPruneTaskListLimit {
+	if len(tasks) >= maxPruneTaskListLimit {
 		return nil, fmt.Errorf("launcher: durable task list reached limit (%d); refusing to prune checkpoints", maxPruneTaskListLimit)
 	}
 	out := make(map[string]struct{})
-	for _, t := range resp.Tasks {
-		switch strings.ToLower(strings.TrimSpace(t.Status)) {
+	for _, t := range tasks {
+		switch strings.ToLower(strings.TrimSpace(string(t.Status))) {
 		case "active", "paused", "queued":
 			if isSafeExecTaskID(t.ID) {
 				out[t.ID] = struct{}{}
@@ -3055,14 +3207,36 @@ func (o *Orchestrator) pruneCompletedCheckpoints(ctx context.Context) (int, erro
 	return removed, firstErr
 }
 
+func (o *Orchestrator) cancelActiveExecJobOnHardTakeover(reason domain.RevocationReason, detail string) {
+	summary := "Task cancelled by human takeover"
+	if reason == domain.RevokeEscPause || reason == domain.RevokeEscTerminate {
+		summary = "Task cancelled by Esc"
+	}
+	o.mu.Lock()
+	job := o.activeExecJob
+	if job != nil {
+		job.markCancelled()
+		if o.lastExecTask.jobID == job.jobID &&
+			(o.lastExecTask.state == "running" || o.lastExecTask.state == "awaiting_approval") {
+			o.lastExecTask.state = "cancelled"
+			o.lastExecTask.stage = ""
+			o.lastExecTask.canResume = false
+			o.lastExecTask.resumableTaskID = ""
+			o.lastExecTask.summary = summary
+			o.lastExecTask.detail = sanitizeLauncherText(detail, 240)
+			o.lastExecTask.updatedAtUnixMs = time.Now().UTC().UnixMilli()
+		}
+	}
+	o.mu.Unlock()
+}
+
 func (o *Orchestrator) cancelExecJobProcess(job *activeExecJob, reason string) {
 	o.cancelExecJobProcessWithGrace(job, reason, defaultChildStopGrace)
 }
 
-func (o *Orchestrator) cancelExecJobProcessWithGrace(job *activeExecJob, reason string, grace time.Duration) {
+func (o *Orchestrator) cancelExecJobProcessWithGrace(job *activeExecJob, reason string, _ time.Duration) {
 	o.mu.Lock()
 	job.markCancelled()
-	mp := job.mp
 	if o.lastExecTask.jobID == job.jobID &&
 		(o.lastExecTask.state == "running" || o.lastExecTask.state == "awaiting_approval") {
 		o.lastExecTask.state = "cancelled"
@@ -3074,9 +3248,6 @@ func (o *Orchestrator) cancelExecJobProcessWithGrace(job *activeExecJob, reason 
 		o.lastExecTask.updatedAtUnixMs = time.Now().UTC().UnixMilli()
 	}
 	o.mu.Unlock()
-	if mp != nil {
-		mp.stopBounded(grace)
-	}
 }
 
 func (o *Orchestrator) handleRunExecTask(vp ipc.VerifiedPrincipal, req ipc.UserIntentRequest) (ipc.UserIntentResponse, error) {
@@ -3127,7 +3298,7 @@ func (o *Orchestrator) handleRunExecTask(vp ipc.VerifiedPrincipal, req ipc.UserI
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, errors.New("launcher: orchestrator closed")
 	}
-	if o.mode != "controlled_exec" || o.brokerClient == nil {
+	if o.mode != "controlled_exec" || o.hostedBroker == nil {
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, errors.New("launcher: controlled_exec mode must be active before running execution tasks")
 	}
@@ -3135,15 +3306,17 @@ func (o *Orchestrator) handleRunExecTask(vp ipc.VerifiedPrincipal, req ipc.UserI
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, errors.New("launcher: another execution task is already running")
 	}
+	jobCtx, jobCancel := context.WithCancel(context.Background())
 	job := &activeExecJob{
 		jobID:    jobID,
 		ownerID:  vp.PrincipalID,
 		gen:      o.transitionGen,
+		cancelFn: jobCancel,
 		cancelCh: make(chan struct{}),
 		done:     make(chan struct{}),
 	}
 	uiPID := o.uiPID
-	appPID := o.approvalProc.pid()
+	appPID := o.approvalPIDLocked()
 	o.activeExecJob = job
 	o.lastExecTask = execTaskSnapshot{
 		taskID:          taskID,
@@ -3159,7 +3332,7 @@ func (o *Orchestrator) handleRunExecTask(vp ipc.VerifiedPrincipal, req ipc.UserI
 	snap := o.lastExecTask.toPayload()
 	o.mu.Unlock()
 
-	go o.runExecTaskAsync(job, execTaskLaunchParams{
+	go o.runExecTaskAsync(jobCtx, job, execTaskLaunchParams{
 		taskID:     taskID,
 		prompt:     prompt,
 		shareMode:  shareMode,
@@ -3201,7 +3374,7 @@ func (o *Orchestrator) handleResumeExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, errors.New("launcher: orchestrator closed")
 	}
-	if o.mode != "controlled_exec" || o.brokerClient == nil {
+	if o.mode != "controlled_exec" || o.hostedBroker == nil {
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, errors.New("launcher: controlled_exec mode must be active before resuming execution tasks")
 	}
@@ -3256,7 +3429,7 @@ func (o *Orchestrator) handleResumeExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, errors.New("launcher: orchestrator closed")
 	}
-	if o.mode != "controlled_exec" || o.brokerClient == nil {
+	if o.mode != "controlled_exec" || o.hostedBroker == nil {
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, errors.New("launcher: controlled_exec mode must be active before resuming execution tasks")
 	}
@@ -3268,16 +3441,18 @@ func (o *Orchestrator) handleResumeExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 		o.mu.Unlock()
 		return ipc.UserIntentResponse{}, ipc.ErrForbiddenRole
 	}
+	jobCtx, jobCancel := context.WithCancel(context.Background())
 	job := &activeExecJob{
 		jobID:              jobID,
 		ownerID:            vp.PrincipalID,
 		sourceResumeTaskID: resumeTaskID,
 		gen:                o.transitionGen,
+		cancelFn:           jobCancel,
 		cancelCh:           make(chan struct{}),
 		done:               make(chan struct{}),
 	}
 	uiPID := o.uiPID
-	appPID := o.approvalProc.pid()
+	appPID := o.approvalPIDLocked()
 	o.activeExecJob = job
 	o.lastExecTask = execTaskSnapshot{
 		taskID:          runTaskID,
@@ -3293,7 +3468,7 @@ func (o *Orchestrator) handleResumeExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 	snap := o.lastExecTask.toPayload()
 	o.mu.Unlock()
 
-	go o.runExecTaskAsync(job, execTaskLaunchParams{
+	go o.runExecTaskAsync(jobCtx, job, execTaskLaunchParams{
 		taskID:               runTaskID,
 		sourceResumeTaskID:   resumeTaskID,
 		baseStepSeq:          meta.BaseStepSeq,
@@ -3319,8 +3494,8 @@ func (o *Orchestrator) handleExecTaskStatus(vp ipc.VerifiedPrincipal, req ipc.Us
 	reqJobID := strings.TrimSpace(req.JobID)
 	o.mu.Lock()
 	mode := o.mode
-	appPID := o.approvalProc.pid()
-	ready := o.brokerClient != nil && mode == "controlled_exec"
+	appPID := o.approvalPIDLocked()
+	ready := o.hostedBroker != nil && mode == "controlled_exec"
 	last := o.lastExecTask
 	o.mu.Unlock()
 
@@ -3353,8 +3528,8 @@ func (o *Orchestrator) handleCancelExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 	reqJobID := strings.TrimSpace(req.JobID)
 	o.mu.Lock()
 	mode := o.mode
-	appPID := o.approvalProc.pid()
-	ready := o.brokerClient != nil && mode == "controlled_exec"
+	appPID := o.approvalPIDLocked()
+	ready := o.hostedBroker != nil && mode == "controlled_exec"
 	active := o.activeExecJob
 	last := o.lastExecTask
 	if active == nil {
@@ -3392,7 +3567,6 @@ func (o *Orchestrator) handleCancelExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 		return ipc.UserIntentResponse{}, errors.New("launcher: execution task job ID mismatch")
 	}
 	active.markCancelled()
-	mp := active.mp
 	if o.lastExecTask.jobID == active.jobID {
 		o.lastExecTask.state = "cancelled"
 		o.lastExecTask.stage = ""
@@ -3403,10 +3577,6 @@ func (o *Orchestrator) handleCancelExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 	}
 	o.mu.Unlock()
 
-	// Cancel ONLY the launcher-spawned dive-runtime process; never revoke unrelated MCP leases.
-	if mp != nil {
-		mp.stopBounded(defaultChildStopGrace)
-	}
 	timer := time.NewTimer(defaultChildStopGrace + 2*time.Second)
 	select {
 	case <-active.done:
@@ -3417,8 +3587,8 @@ func (o *Orchestrator) handleCancelExecTask(vp ipc.VerifiedPrincipal, req ipc.Us
 	o.mu.Lock()
 	resSnap := o.lastExecTask
 	mode = o.mode
-	appPID = o.approvalProc.pid()
-	ready = o.brokerClient != nil && mode == "controlled_exec"
+	appPID = o.approvalPIDLocked()
+	ready = o.hostedBroker != nil && mode == "controlled_exec"
 	o.mu.Unlock()
 	return ipc.UserIntentResponse{
 		Mode:        mode,
@@ -3486,7 +3656,147 @@ func (o *Orchestrator) finalizeExecJobState(
 	o.mu.Unlock()
 }
 
+type inProcessActionProposer struct {
+	broker    *broker.SafetyBroker
+	principal ipc.VerifiedPrincipal
+}
+
+var _ ports.ActionProposer = (*inProcessActionProposer)(nil)
+
+func (p *inProcessActionProposer) Propose(ctx context.Context, prop domain.ActionProposal) (domain.ActionResult, error) {
+	return p.broker.ProposeVerified(ctx, p.principal, prop)
+}
+
+type inProcessStepPersistence struct {
+	store    *store.Store
+	broker   *broker.SafetyBroker
+	claimGen int64
+	ownerID  string
+}
+
+var _ classic.StepPersistence = (*inProcessStepPersistence)(nil)
+
+func (s *inProcessStepPersistence) RecordPendingStep(ctx context.Context, intent classic.PendingStepIntent) error {
+	_, err := s.store.RecordPendingStepFenced(ctx, s.claimGen, s.ownerID, store.TaskStep{
+		TaskID:     intent.TaskID,
+		Seq:        intent.Seq,
+		ActionID:   intent.ActionID,
+		Epoch:      intent.Epoch,
+		ActionKind: intent.ActionKind,
+		Summary:    intent.Summary,
+	})
+	return err
+}
+
+func (s *inProcessStepPersistence) FinalizeStep(ctx context.Context, taskID, actionID string, outcome domain.Outcome, verified bool, latencyMS float64) error {
+	authOutcome := outcome
+	authVerified := verified
+	if brokerOut, exists := s.broker.ActionStatusForPrincipal(s.ownerID, actionID); exists {
+		authOutcome = brokerOut
+		if brokerOut != domain.OutcomeVerified && brokerOut != domain.OutcomeSubmitted {
+			authVerified = false
+		}
+	} else if outcome == domain.OutcomeVerified || outcome == domain.OutcomeSubmitted || verified {
+		return errors.New("launcher: cannot finalize unexecuted action as submitted or verified")
+	}
+	if err := s.store.FinalizeStepForTask(ctx, taskID, s.claimGen, actionID, authOutcome, authVerified, latencyMS, ""); err != nil {
+		return err
+	}
+	if !authVerified {
+		s.broker.InvalidateJournalAction(actionID)
+	}
+	return nil
+}
+
+func parseExecShareMode(raw string) domain.ShareMode {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "pinned_display":
+		return domain.SharePinnedDisplay
+	case "explicit_displays":
+		return domain.ShareExplicitDisplays
+	default:
+		return domain.ShareFollowActive
+	}
+}
+
+func dedupPositivePIDs(pids ...int) []int {
+	out := make([]int, 0, len(pids))
+	seen := make(map[int]struct{}, len(pids))
+	for _, pid := range pids {
+		if pid <= 0 {
+			continue
+		}
+		if _, exists := seen[pid]; exists {
+			continue
+		}
+		seen[pid] = struct{}{}
+		out = append(out, pid)
+	}
+	return out
+}
+
+func waitInProcessApprovalResult(
+	ctx context.Context,
+	sb *broker.SafetyBroker,
+	principal ipc.VerifiedPrincipal,
+	actionID string,
+	expectedEpoch uint64,
+	approvalWait time.Duration,
+) (domain.ActionResult, error) {
+	if approvalWait <= 0 {
+		approvalWait = 60 * time.Second
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, approvalWait)
+	defer waitCancel()
+
+	pollOnce := func() (domain.ActionResult, bool, error) {
+		resp, err := sb.QueryActionResult(principal, actionID)
+		if err != nil {
+			return domain.ActionResult{ActionID: actionID, Epoch: expectedEpoch, Outcome: domain.OutcomeUnknown, Reason: err.Error()}, true, err
+		}
+		if resp.Epoch != 0 && resp.Epoch != expectedEpoch {
+			err := fmt.Errorf("classic wait approval: execution epoch changed (%d -> %d)", expectedEpoch, resp.Epoch)
+			return domain.ActionResult{ActionID: actionID, Epoch: resp.Epoch, Outcome: domain.OutcomeUnknown, Reason: err.Error()}, true, err
+		}
+		switch resp.State {
+		case "finished":
+			return domain.ActionResult{
+				ActionID: actionID,
+				Epoch:    resp.Epoch,
+				Outcome:  resp.Outcome,
+				Reason:   resp.Reason,
+			}, true, nil
+		case "pending", "dispatching":
+			return domain.ActionResult{}, false, nil
+		case "unknown":
+			err := errors.New("classic wait approval: broker reported unknown action state")
+			return domain.ActionResult{ActionID: actionID, Epoch: resp.Epoch, Outcome: domain.OutcomeUnknown, Reason: err.Error()}, true, err
+		default:
+			err := fmt.Errorf("classic wait approval: unrecognized action state %q", resp.State)
+			return domain.ActionResult{ActionID: actionID, Epoch: resp.Epoch, Outcome: domain.OutcomeUnknown, Reason: err.Error()}, true, err
+		}
+	}
+
+	if res, done, err := pollOnce(); done {
+		return res, err
+	}
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			err := fmt.Errorf("classic wait approval: %w", waitCtx.Err())
+			return domain.ActionResult{ActionID: actionID, Epoch: expectedEpoch, Outcome: domain.OutcomeUnknown, Reason: err.Error()}, err
+		case <-tick.C:
+			if res, done, err := pollOnce(); done {
+				return res, err
+			}
+		}
+	}
+}
+
 func (o *Orchestrator) runExecTaskAsync(
+	jobCtx context.Context,
 	job *activeExecJob,
 	params execTaskLaunchParams,
 ) {
@@ -3497,10 +3807,9 @@ func (o *Orchestrator) runExecTaskAsync(
 	maxSteps := params.maxSteps
 	uiPID := params.uiPID
 	appPID := params.appPID
-	var unconsumedTicket string
 	defer func() {
-		if unconsumedTicket != "" {
-			_ = os.Remove(unconsumedTicket)
+		if job.cancelFn != nil {
+			job.cancelFn()
 		}
 		o.mu.Lock()
 		if o.activeExecJob == job {
@@ -3517,7 +3826,7 @@ func (o *Orchestrator) runExecTaskAsync(
 	isStaleOrCancelled := func() bool {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		return job.cancelFlag.Load() || o.closed || o.mode != "controlled_exec" || o.transitionGen != job.gen
+		return job.cancelFlag.Load() || jobCtx.Err() != nil || o.closed || o.mode != "controlled_exec" || o.transitionGen != job.gen
 	}
 
 	if isStaleOrCancelled() {
@@ -3525,432 +3834,364 @@ func (o *Orchestrator) runExecTaskAsync(
 		return
 	}
 
-	bins, err := DiscoverSiblingBinaries(o.bins.Dir)
-	if err != nil {
-		finishJob("failed", "Sibling binary verification failed", err.Error(), false, "", true)
+	o.mu.Lock()
+	hb := o.hostedBroker
+	customConfigPath := strings.TrimSpace(o.configPath)
+	sessionID := o.activeSession
+	o.mu.Unlock()
+	if hb == nil || hb.Broker() == nil {
+		finishJob("failed", "Broker is not active", "", false, "", true)
 		return
 	}
 
-	o.mu.Lock()
-	customConfigPath := strings.TrimSpace(o.configPath)
-	o.mu.Unlock()
+	// Reset broker session web taint on every fresh human-initiated task, preserving windowLock.
+	hb.Broker().ResetHumanSessionTaint()
+	userIntentPrompt := params.prompt
+	if strings.TrimSpace(params.followupPrompt) != "" {
+		userIntentPrompt = strings.TrimSpace(params.prompt + "\n" + params.followupPrompt)
+	}
+	hb.Broker().SetTaskUserIntent(userIntentPrompt)
+	defer hb.Broker().SetTaskUserIntent("")
+
+	if isStaleOrCancelled() {
+		finishJob("cancelled", "Task cancelled", "", false, "", false)
+		return
+	}
+
+	epoch := hb.Broker().CurrentEpoch()
+	if isStaleOrCancelled() {
+		finishJob("cancelled", "Task cancelled", "", false, "", false)
+		return
+	}
+
+	principal := ipc.VerifiedPrincipal{
+		PrincipalID: "inprocess-runtime-" + taskID,
+		Role:        domain.RoleRuntime,
+		Peer:        ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: o.launcherExePath()},
+		InstanceGen: o.runtimeInstSeq.Add(1),
+	}
+	if err := hb.Broker().AcquireWriteLeaseForPrincipal(principal); err != nil {
+		finishJob("failed", "Failed to acquire write lease", err.Error(), false, "", true)
+		return
+	}
+	defer hb.Broker().OnPrincipalInstanceDisconnect(principal.PrincipalID, principal.InstanceGen)
+
+	var stepStore classic.StepPersistence
+	var claimGen int64
+	if hb.Store() != nil {
+		storePrompt := params.prompt
+		if strings.TrimSpace(storePrompt) == "" {
+			storePrompt = params.followupPrompt
+		}
+		if _, err := hb.Store().CreateTask(jobCtx, taskID, taskID, storePrompt, principal.PrincipalID); err != nil {
+			if hb.Broker().CurrentEpoch() != epoch {
+				finishJob("cancelled", "Task cancelled by Esc", "", false, "", false)
+				return
+			}
+			if isStaleOrCancelled() {
+				finishJob("cancelled", "Task cancelled", "", false, "", false)
+				return
+			}
+			finishJob("failed", "Failed to create durable task", err.Error(), false, "", true)
+			return
+		}
+		claim, err := hb.Store().ClaimTask(jobCtx, taskID, principal.PrincipalID)
+		if err != nil {
+			if hb.Broker().CurrentEpoch() != epoch {
+				finishJob("cancelled", "Task cancelled by Esc", "", false, "", false)
+				return
+			}
+			if isStaleOrCancelled() {
+				finishJob("cancelled", "Task cancelled", "", false, "", false)
+				return
+			}
+			finishJob("failed", "Failed to claim durable task", err.Error(), false, "", true)
+			return
+		}
+		claimGen = claim.ClaimGen
+		stepStore = &inProcessStepPersistence{
+			store:    hb.Store(),
+			broker:   hb.Broker(),
+			claimGen: claim.ClaimGen,
+			ownerID:  principal.PrincipalID,
+		}
+	}
+
+	if o.afterTaskSetupHook != nil {
+		o.afterTaskSetupHook()
+	}
+
+	checkAbortBeforeRun := func() bool {
+		if hb.Broker().CurrentEpoch() != epoch {
+			if hb.Store() != nil && claimGen > 0 {
+				_ = hb.Store().UpdateTaskStatus(context.Background(), taskID, claimGen, store.TaskCancelled, "Task cancelled by Esc", "")
+			}
+			finishJob("cancelled", "Task cancelled by Esc", "", false, "", false)
+			return true
+		}
+		if isStaleOrCancelled() {
+			if hb.Store() != nil && claimGen > 0 {
+				_ = hb.Store().UpdateTaskStatus(context.Background(), taskID, claimGen, store.TaskCancelled, "Task cancelled", "")
+			}
+			finishJob("cancelled", "Task cancelled", "", false, "", false)
+			return true
+		}
+		return false
+	}
+	if checkAbortBeforeRun() {
+		return
+	}
 
 	convMode, reflectMode, maxPrefixImgs := o.configuredPlannerRuntimeArgs()
-	args := buildExecTaskArgs(
-		params,
-		customConfigPath,
-		strings.TrimSpace(o.configuredUILang()),
-		convMode,
-		reflectMode,
-		maxPrefixImgs,
-		formatExcludePIDsArg(os.Getpid(), uiPID, appPID),
-	)
 
-	// Reset broker session web taint on every fresh human-initiated task (UI / voice bar),
-	// preserving windowLock and never exposing taint reset to RoleMCP.
-	if isStaleOrCancelled() {
-		finishJob("cancelled", "Task cancelled", "", false, "", false)
-		return
+	var userPtr *domain.Point
+	if params.hasPointer {
+		pt := domain.Point{X: params.pointerX, Y: params.pointerY}
+		userPtr = &pt
 	}
-	o.mu.Lock()
-	bc := o.brokerClient
-	o.mu.Unlock()
-	if bc != nil {
-		resetCtx, resetCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if rErr := bc.Call(resetCtx, ipc.MsgResetSessionTaint, map[string]any{}, nil); rErr != nil {
-			o.logger.Warn("launcher: reset broker session taint before human task failed", "task_id", taskID, "err", rErr)
-		}
-		resetCancel()
-	}
-	if isStaleOrCancelled() {
-		finishJob("cancelled", "Task cancelled", "", false, "", false)
-		return
-	}
+	var cpMu sync.Mutex
+	var savedCheckpoint json.RawMessage
+	var preHoverInFlight atomic.Bool
+	costBefore := telemetry.DefaultSessionCostTracker().Snapshot()
 
-	cmd := exec.Command(bins.Runtime, args...)
-	cmd.Env = replaceOrAppendEnv(os.Environ(), config.LocalLLMTokenFileEnv, o.localLLM.TokenFilePath())
-	configureBackgroundCmd(cmd)
-
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		finishJob("failed", "Failed to create runtime stdin pipe", err.Error(), false, "", true)
-		return
-	}
-	stdoutPR, stdoutPW, err := os.Pipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		finishJob("failed", "Failed to create runtime stdout pipe", err.Error(), false, "", true)
-		return
-	}
-	stderrPR, stderrPW, err := os.Pipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPR.Close()
-		_ = stdoutPW.Close()
-		finishJob("failed", "Failed to create runtime stderr pipe", err.Error(), false, "", true)
-		return
-	}
-	cmd.Stdout = stdoutPW
-	cmd.Stderr = stderrPW
-
-	if isStaleOrCancelled() {
-		_ = stdinPipe.Close()
-		_ = stdoutPR.Close()
-		_ = stdoutPW.Close()
-		_ = stderrPR.Close()
-		_ = stderrPW.Close()
-		finishJob("cancelled", "Task cancelled", "", false, "", false)
-		return
-	}
-
-	mp, err := startManaged(cmd)
-	_ = stdoutPW.Close()
-	_ = stderrPW.Close()
-	if err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPR.Close()
-		_ = stderrPR.Close()
-		finishJob("failed", "Failed to start dive-runtime", err.Error(), false, "", true)
-		return
-	}
-	defer func() {
-		_ = stdoutPR.Close()
-		_ = stderrPR.Close()
-	}()
-
-	o.mu.Lock()
-	job.mp = mp
-	stale := job.cancelFlag.Load() || o.closed || o.mode != "controlled_exec" || o.transitionGen != job.gen
-	o.mu.Unlock()
-	if stale {
-		_ = stdinPipe.Close()
-		mp.stopBounded(2 * time.Second)
-		finishJob("cancelled", "Task cancelled", "", false, "", false)
-		return
-	}
-
-	if err := o.guard.Attach(mp.pid()); err != nil {
-		_ = stdinPipe.Close()
-		mp.stopBounded(2 * time.Second)
-		finishJob("failed", "Failed to attach dive-runtime to process guard", err.Error(), false, "", true)
-		return
-	}
-
-	provCtx, provCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	prov, err := o.provisionBrokerPeer(provCtx, domain.RoleRuntime, mp.pid(), bins.Runtime)
-	provCancel()
-	if err != nil {
-		_ = stdinPipe.Close()
-		mp.stopBounded(2 * time.Second)
-		finishJob("failed", "Failed to provision runtime ticket", err.Error(), false, "", true)
-		return
-	}
-	unconsumedTicket = prov.TicketPath
-
-	// Recheck generation/cancellation strictly BEFORE writing stdin bootstrap JSON.
-	if isStaleOrCancelled() {
-		_ = stdinPipe.Close()
-		mp.stopBounded(2 * time.Second)
-		finishJob("cancelled", "Task cancelled", "", false, "", false)
-		return
-	}
-
-	var rawBoot []byte
-	if params.resumeCheckpointPath != "" {
-		bootPayload := struct {
-			TicketPath     string `json:"ticket_path"`
-			Prompt         string `json:"prompt"`
-			FollowupPrompt string `json:"followup_prompt,omitempty"`
-			MaxSteps       int    `json:"max_steps,omitempty"`
-		}{
-			TicketPath:     prov.TicketPath,
-			Prompt:         params.prompt,
-			FollowupPrompt: params.followupPrompt,
-			MaxSteps:       maxSteps,
-		}
-		rawBoot, err = json.Marshal(bootPayload)
-		bootPayload.Prompt = ""
-		bootPayload.FollowupPrompt = ""
-	} else {
-		bootPayload := struct {
-			TicketPath string                   `json:"ticket_path"`
-			Prompt     string                   `json:"prompt"`
-			HasPointer bool                     `json:"has_pointer,omitempty"`
-			PointerX   *float64                 `json:"pointer_x,omitempty"`
-			PointerY   *float64                 `json:"pointer_y,omitempty"`
-			RedInk     *domain.RedInkAnnotation `json:"red_ink,omitempty"`
-		}{
-			TicketPath: prov.TicketPath,
-			Prompt:     params.prompt,
-		}
-		if params.hasPointer {
-			px := params.pointerX
-			py := params.pointerY
-			bootPayload.HasPointer = true
-			bootPayload.PointerX = &px
-			bootPayload.PointerY = &py
-		}
-		if params.redInk != nil {
-			cp := params.redInk.Clone()
-			bootPayload.RedInk = &cp
-		}
-		rawBoot, err = json.Marshal(bootPayload)
-		bootPayload.Prompt = ""
-		bootPayload.RedInk = nil
-	}
-	if err != nil {
-		_ = stdinPipe.Close()
-		mp.stopBounded(2 * time.Second)
-		finishJob("failed", "Failed to encode runtime bootstrap", err.Error(), false, "", true)
-		return
-	}
-	rawBoot = append(rawBoot, '\n')
-	if len(rawBoot) > maxRuntimeStdinBootstrapBytes {
-		clear(rawBoot)
-		_ = stdinPipe.Close()
-		mp.stopBounded(2 * time.Second)
-		finishJob("failed", "Runtime bootstrap payload exceeds size limit", "", false, "", true)
-		return
-	}
-	_, wErr := stdinPipe.Write(rawBoot)
-	clear(rawBoot)
-	cErr := stdinPipe.Close()
-	// os/exec's Wait() closes StdinPipe automatically if a fast child exits right after
-	// reading the bootstrap payload; ignore os.ErrClosed when Write succeeded.
-	if wErr != nil || (cErr != nil && !errors.Is(cErr, os.ErrClosed)) {
-		mp.stopBounded(2 * time.Second)
-		finishJob("failed", "Failed to send runtime bootstrap", errors.Join(wErr, cErr).Error(), false, "", wErr != nil)
-		return
-	}
-
-	// Drain stderr (DIVE_PROGRESS: JSON lines) and bounded stdout (RunResult JSON) concurrently.
-	// Using os.Pipe() with parent write ends closed prevents cmd.Wait() from truncating output.
-	var drainWG sync.WaitGroup
-	var drainMu sync.Mutex
-	var stdoutBytes []byte
-	var stdoutTruncated bool
-	var stderrTail string
-
-	drainWG.Add(2)
-	go func() {
-		defer drainWG.Done()
-		b, _ := io.ReadAll(io.LimitReader(stdoutPR, maxRuntimeStdoutBytes))
-		truncated := false
-		if len(b) == maxRuntimeStdoutBytes {
-			n, _ := io.Copy(io.Discard, stdoutPR)
-			truncated = n > 0
-		}
-		drainMu.Lock()
-		stdoutBytes = b
-		stdoutTruncated = truncated
-		drainMu.Unlock()
-	}()
-	go func() {
-		defer drainWG.Done()
-		scanner := bufio.NewScanner(stderrPR)
-		scanner.Buffer(make([]byte, 0, 8*1024), 64*1024)
-		var lastLines []string
-		const prefix = "DIVE_PROGRESS:"
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, prefix) {
-				var p struct {
-					Stage            string `json:"stage"`
-					Step             int    `json:"step"`
-					Detail           string `json:"detail"`
-					CostNanoUSD      int64  `json:"cost_nano_usd"`
-					CostTokens       int64  `json:"cost_tokens"`
-					CostPricedReqs   int64  `json:"cost_priced_reqs"`
-					CostUnpricedReqs int64  `json:"cost_unpriced_reqs"`
-				}
-				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, prefix)), &p); err == nil {
-					nextState := ""
-					nextStage := ""
-					switch p.Stage {
-					case "awaiting_approval":
-						nextState = "awaiting_approval"
-						nextStage = "awaiting_approval"
-					case "planning", "executing", "verifying":
-						nextState = "running"
-						nextStage = p.Stage
-					}
-					hasCost := p.CostNanoUSD > 0 || p.CostTokens > 0 || p.CostPricedReqs > 0 || p.CostUnpricedReqs > 0
-					if nextState != "" || hasCost {
-						o.mu.Lock()
-						if !job.cancelFlag.Load() && o.lastExecTask.jobID == job.jobID &&
-							(o.lastExecTask.state == "running" || o.lastExecTask.state == "awaiting_approval") {
-							if nextState != "" {
-								o.lastExecTask.state = nextState
-							}
-							if nextStage != "" {
-								o.lastExecTask.stage = nextStage
-							}
-							displayStep := p.Step
-							if params.baseStepSeq > 0 && p.Step > params.baseStepSeq {
-								displayStep = p.Step - params.baseStepSeq
-							}
-							if displayStep > o.lastExecTask.stepCount {
-								o.lastExecTask.stepCount = displayStep
-							}
-							if d := sanitizeLauncherText(p.Detail, 240); d != "" {
-								o.lastExecTask.detail = d
-							}
-							if p.CostNanoUSD > o.lastExecTask.costNanoUSD {
-								o.lastExecTask.costNanoUSD = p.CostNanoUSD
-							}
-							if p.CostTokens > o.lastExecTask.costTokens {
-								o.lastExecTask.costTokens = p.CostTokens
-							}
-							if p.CostPricedReqs > o.lastExecTask.costPricedReqs {
-								o.lastExecTask.costPricedReqs = p.CostPricedReqs
-							}
-							if p.CostUnpricedReqs > o.lastExecTask.costUnpricedReqs {
-								o.lastExecTask.costUnpricedReqs = p.CostUnpricedReqs
-							}
-							o.lastExecTask.updatedAtUnixMs = time.Now().UTC().UnixMilli()
-						}
-						o.mu.Unlock()
-					}
-				}
-				continue
+	req := runtimehost.TaskRequest{
+		Proposer: &inProcessActionProposer{broker: hb.Broker(), principal: principal},
+		Steps:    stepStore,
+		WaitApproval: func(wctx context.Context, actionID string, expectedEpoch uint64) (domain.ActionResult, error) {
+			return waitInProcessApprovalResult(wctx, hb.Broker(), principal, actionID, expectedEpoch, 60*time.Second)
+		},
+		EpochCheck: func(expectedEpoch uint64) bool {
+			if hb.Broker().IsDraining() {
+				return false
 			}
-			sanitized := sanitizeLauncherText(line, 240)
-			if sanitized != "" {
-				lastLines = append(lastLines, sanitized)
-				if len(lastLines) > 4 {
-					lastLines = lastLines[len(lastLines)-4:]
-				}
+			if hb.Watcher() != nil && !hb.Watcher().Healthy() {
+				return false
 			}
-		}
-		tail := strings.Join(lastLines, " | ")
-		drainMu.Lock()
-		stderrTail = tail
-		drainMu.Unlock()
-	}()
-
-	waitErr := <-mp.done
-	drainDone := make(chan struct{})
-	go func() {
-		drainWG.Wait()
-		close(drainDone)
-	}()
-	// Bound post-exit pipe draining so an orphaned grandchild inheriting stdout/stderr
-	// can never wedge activeExecJob cleanup.
-	drainTimer := time.NewTimer(1 * time.Second)
-	select {
-	case <-drainDone:
-	case <-drainTimer.C:
+			return hb.Broker().CurrentEpoch() == expectedEpoch
+		},
+		QuietRemainingFn: hb.Broker().QuietRemaining,
+		OnProgress: func(stage string, step int, detail string) {
+			nextState := ""
+			nextStage := ""
+			switch stage {
+			case "awaiting_approval":
+				nextState = "awaiting_approval"
+				nextStage = "awaiting_approval"
+			case "planning", "executing", "verifying", "yielding":
+				nextState = "running"
+				nextStage = stage
+			}
+			costNow := telemetry.DefaultSessionCostTracker().Snapshot()
+			costNano := costNow.TotalNanoUSD - costBefore.TotalNanoUSD
+			if costNano < 0 {
+				costNano = 0
+			}
+			costTokens := costNow.TotalTokens() - costBefore.TotalTokens()
+			if costTokens < 0 {
+				costTokens = 0
+			}
+			costPriced := costNow.PricedRequests - costBefore.PricedRequests
+			if costPriced < 0 {
+				costPriced = 0
+			}
+			costUnpriced := costNow.UnpricedRequests - costBefore.UnpricedRequests
+			if costUnpriced < 0 {
+				costUnpriced = 0
+			}
+			hasCost := costNano > 0 || costTokens > 0 || costPriced > 0 || costUnpriced > 0
+			if nextState == "" && !hasCost {
+				return
+			}
+			o.mu.Lock()
+			if !job.cancelFlag.Load() && o.lastExecTask.jobID == job.jobID &&
+				(o.lastExecTask.state == "running" || o.lastExecTask.state == "awaiting_approval") {
+				if nextState != "" {
+					o.lastExecTask.state = nextState
+				}
+				if nextStage != "" {
+					o.lastExecTask.stage = nextStage
+				}
+				displayStep := step
+				if params.baseStepSeq > 0 && step > params.baseStepSeq {
+					displayStep = step - params.baseStepSeq
+				}
+				if displayStep > o.lastExecTask.stepCount {
+					o.lastExecTask.stepCount = displayStep
+				}
+				if d := sanitizeLauncherText(detail, 240); d != "" {
+					o.lastExecTask.detail = d
+				}
+				if costNano > o.lastExecTask.costNanoUSD {
+					o.lastExecTask.costNanoUSD = costNano
+				}
+				if costTokens > o.lastExecTask.costTokens {
+					o.lastExecTask.costTokens = costTokens
+				}
+				if costPriced > o.lastExecTask.costPricedReqs {
+					o.lastExecTask.costPricedReqs = costPriced
+				}
+				if costUnpriced > o.lastExecTask.costUnpricedReqs {
+					o.lastExecTask.costUnpricedReqs = costUnpriced
+				}
+				o.lastExecTask.updatedAtUnixMs = time.Now().UTC().UnixMilli()
+			}
+			o.mu.Unlock()
+		},
+		OnStreamPreHover: func(kind string, x, y float64, elemID int) {
+			if epoch == 0 || (x == 0 && y == 0 && elemID > 0) {
+				return
+			}
+			if !preHoverInFlight.CompareAndSwap(false, true) {
+				return
+			}
+			go func() {
+				defer preHoverInFlight.Store(false)
+				if jobCtx.Err() != nil {
+					return
+				}
+				_, _ = hb.Broker().SetActionPreHover(epoch, ipc.ActionPreHoverRequest{
+					Epoch:      epoch,
+					ActionKind: kind,
+					TargetX:    x,
+					TargetY:    y,
+				})
+			}()
+		},
+		SaveCheckpointFn: func(raw json.RawMessage) error {
+			cpMu.Lock()
+			savedCheckpoint = slices.Clone(raw)
+			cpMu.Unlock()
+			return nil
+		},
+		BridgeManager:        o.getCLIBridgeManager(),
+		ConfigPath:           customConfigPath,
+		Lang:                 strings.TrimSpace(o.configuredUILang()),
+		Prompt:               params.prompt,
+		FollowupPrompt:       params.followupPrompt,
+		ResumeCheckpointPath: params.resumeCheckpointPath,
+		TaskID:               taskID,
+		SessionID:            sessionID,
+		PrincipalID:          principal.PrincipalID,
+		PrincipalRole:        principal.Role,
+		ShareMode:            parseExecShareMode(shareMode),
+		AuthorizedDisplayIDs: slices.Clone(displayIDs),
+		Epoch:                epoch,
+		MaxSteps:             maxSteps,
+		ApprovalWait:         60 * time.Second,
+		ConversationMode:     convMode,
+		ReflectMode:          reflectMode,
+		MaxPrefixImages:      maxPrefixImgs,
+		ExcludePIDs:          dedupPositivePIDs(os.Getpid(), uiPID, appPID),
+		UserPointer:          userPtr,
+		RedInk:               params.redInk,
+		Logger:               o.logger,
 	}
-	drainTimer.Stop()
 
-	drainMu.Lock()
-	finalStdout := stdoutBytes
-	finalStdoutTruncated := stdoutTruncated
-	finalStderrTail := stderrTail
-	drainMu.Unlock()
+	if checkAbortBeforeRun() {
+		return
+	}
+
+	rtResult, runErr := runtimehost.RunClassicTask(jobCtx, req)
+
+	if hb.Store() != nil && claimGen > 0 {
+		finalStoreStatus := store.TaskPaused
+		if job.cancelFlag.Load() {
+			finalStoreStatus = store.TaskCancelled
+		} else if rtResult.Status == classic.RunCompleted {
+			finalStoreStatus = store.TaskCompleted
+		} else if rtResult.Status == classic.RunFailed {
+			finalStoreStatus = store.TaskFailed
+		}
+		_ = hb.Store().UpdateTaskStatus(context.Background(), taskID, claimGen, finalStoreStatus, rtResult.Summary, rtResult.Detail)
+	}
 
 	if job.cancelFlag.Load() {
-		finishJob("cancelled", "Task cancelled", "", false, "", false)
+		summary := "Task cancelled"
+		if hb.Broker().CurrentEpoch() != epoch {
+			summary = "Task cancelled by Esc"
+		}
+		finishJob("cancelled", summary, "", false, "", false)
 		return
 	}
 
-	if finalStdoutTruncated {
-		detail := "runtime stdout exceeded 256 KiB limit"
-		if finalStderrTail != "" {
-			detail = detail + " | " + finalStderrTail
-		}
-		finishJob("failed", "Runtime output truncated", detail, false, "", false)
+	if runErr != nil && rtResult.TaskID == "" && rtResult.Status == "" {
+		finishJob("failed", "Runtime task exited with error", runErr.Error(), false, "", false)
 		return
 	}
 
-	var rtResult struct {
-		TaskID           string          `json:"TaskID"`
-		Status           string          `json:"Status"`
-		StepsRun         int             `json:"StepsRun"`
-		Summary          string          `json:"Summary"`
-		ClarifyQuestion  string          `json:"ClarifyQuestion"`
-		Detail           string          `json:"Detail"`
-		Checkpoint       json.RawMessage `json:"Checkpoint"`
-		CostNanoUSD      int64           `json:"cost_nano_usd"`
-		CostTokens       int64           `json:"cost_tokens"`
-		CostPricedReqs   int64           `json:"cost_priced_reqs"`
-		CostUnpricedReqs int64           `json:"cost_unpriced_reqs"`
-	}
-	if len(finalStdout) > 0 && json.Unmarshal(finalStdout, &rtResult) == nil && rtResult.Status != "" {
-		o.mu.Lock()
-		if o.lastExecTask.jobID == job.jobID {
-			if rtResult.StepsRun > o.lastExecTask.stepCount {
-				o.lastExecTask.stepCount = rtResult.StepsRun
-			}
-			if rtResult.ClarifyQuestion != "" {
-				o.lastExecTask.clarifyQuestion = sanitizeLauncherText(rtResult.ClarifyQuestion, 240)
-			}
-			if rtResult.CostNanoUSD > o.lastExecTask.costNanoUSD {
-				o.lastExecTask.costNanoUSD = rtResult.CostNanoUSD
-			}
-			if rtResult.CostTokens > o.lastExecTask.costTokens {
-				o.lastExecTask.costTokens = rtResult.CostTokens
-			}
-			if rtResult.CostPricedReqs > o.lastExecTask.costPricedReqs {
-				o.lastExecTask.costPricedReqs = rtResult.CostPricedReqs
-			}
-			if rtResult.CostUnpricedReqs > o.lastExecTask.costUnpricedReqs {
-				o.lastExecTask.costUnpricedReqs = rtResult.CostUnpricedReqs
-			}
+	o.mu.Lock()
+	if o.lastExecTask.jobID == job.jobID {
+		if rtResult.StepsRun > o.lastExecTask.stepCount {
+			o.lastExecTask.stepCount = rtResult.StepsRun
 		}
-		o.mu.Unlock()
-
-		state := "paused"
-		switch rtResult.Status {
-		case "completed":
-			state = "completed"
-		case "failed":
-			state = "failed"
-		}
-		canResume := false
-		resumableTaskID := ""
-		if state == "paused" && !job.cancelFlag.Load() && len(bytes.TrimSpace(rtResult.Checkpoint)) > 0 {
-			cpMeta := execCheckpointMeta{
-				OwnerPrincipalID: job.ownerID,
-				ShareMode:        shareMode,
-				DisplayIDs:       displayIDs,
-			}
-			if err := o.writeExecCheckpointAtomic(taskID, rtResult.Checkpoint, cpMeta); err != nil {
-				o.logger.Warn("launcher: paused checkpoint rejected fail-closed", "task_id", taskID, "err", err)
-			} else {
-				canResume = true
-				resumableTaskID = taskID
-			}
-		}
-		summary := rtResult.Summary
-		detail := rtResult.Detail
 		if rtResult.ClarifyQuestion != "" {
-			if summary == "" {
-				summary = rtResult.ClarifyQuestion
-			}
-			if detail == "" || detail == "planner requested user clarification before acting" {
-				detail = rtResult.ClarifyQuestion
-			}
+			o.lastExecTask.clarifyQuestion = sanitizeLauncherText(rtResult.ClarifyQuestion, 240)
 		}
-		if summary == "" {
-			summary = "Task " + state
+		if rtResult.CostNanoUSD > o.lastExecTask.costNanoUSD {
+			o.lastExecTask.costNanoUSD = rtResult.CostNanoUSD
 		}
-		if detail == "" && finalStderrTail != "" && state == "failed" {
-			detail = finalStderrTail
+		if rtResult.CostTokens > o.lastExecTask.costTokens {
+			o.lastExecTask.costTokens = rtResult.CostTokens
 		}
-		finishJob(state, summary, detail, canResume, resumableTaskID, false)
-		return
+		if rtResult.CostPricedReqs > o.lastExecTask.costPricedReqs {
+			o.lastExecTask.costPricedReqs = rtResult.CostPricedReqs
+		}
+		if rtResult.CostUnpricedReqs > o.lastExecTask.costUnpricedReqs {
+			o.lastExecTask.costUnpricedReqs = rtResult.CostUnpricedReqs
+		}
+	}
+	o.mu.Unlock()
+
+	state := "paused"
+	switch rtResult.Status {
+	case classic.RunCompleted:
+		state = "completed"
+	case classic.RunFailed:
+		state = "failed"
 	}
 
-	if waitErr != nil {
-		detail := finalStderrTail
-		if detail == "" {
-			detail = waitErr.Error()
+	cpMu.Lock()
+	rawCP := savedCheckpoint
+	cpMu.Unlock()
+	if len(bytes.TrimSpace(rawCP)) == 0 && rtResult.Checkpoint.TaskID != "" {
+		if encoded, mErr := json.Marshal(rtResult.Checkpoint); mErr == nil {
+			rawCP = encoded
 		}
-		finishJob("failed", "Runtime task exited with error", detail, false, "", false)
-		return
 	}
-	finishJob("paused", "Task ended", finalStderrTail, false, "", false)
+
+	canResume := false
+	resumableTaskID := ""
+	if state == "paused" && !job.cancelFlag.Load() && len(bytes.TrimSpace(rawCP)) > 0 {
+		cpMeta := execCheckpointMeta{
+			OwnerPrincipalID: job.ownerID,
+			ShareMode:        shareMode,
+			DisplayIDs:       displayIDs,
+		}
+		if err := o.writeExecCheckpointAtomic(taskID, rawCP, cpMeta); err != nil {
+			o.logger.Warn("launcher: paused checkpoint rejected fail-closed", "task_id", taskID, "err", err)
+		} else {
+			canResume = true
+			resumableTaskID = taskID
+		}
+	}
+
+	summary := rtResult.Summary
+	detail := rtResult.Detail
+	if rtResult.ClarifyQuestion != "" {
+		if summary == "" {
+			summary = rtResult.ClarifyQuestion
+		}
+		if detail == "" || detail == "planner requested user clarification before acting" {
+			detail = rtResult.ClarifyQuestion
+		}
+	}
+	if summary == "" {
+		summary = "Task " + state
+	}
+	if detail == "" && runErr != nil && state == "failed" {
+		detail = runErr.Error()
+	}
+	finishJob(state, summary, detail, canResume, resumableTaskID, false)
 }
 
 func resolveAppRevealPath(exePath string) string {

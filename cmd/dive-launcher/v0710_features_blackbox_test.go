@@ -33,8 +33,8 @@ import (
 //     antigravity, agy, codex, opencode, and all hosts, verifying valid JSON/TOML, `divemakeup`
 //     entries, and zero leaked secrets.
 //  2. MCPSubprocessObserveFirstSingleUseAndWindowLockBlackBox runs a live `broker.NewDaemon` backed
-//     by SQLite over an OS socket and spawns two real `dive-mcp` subprocesses over stdio JSON-RPC
-//     to verify 9 tools including `divemakeup_observe`, fail-closed unverified action rejection,
+//     by SQLite over an OS socket and spawns two real `mcphost.RunCLI` subprocesses over stdio JSON-RPC
+//     to verify 10 tools including `divemakeup_observe`, fail-closed forged/redacted observation rejection,
 //     sensitive-window title/image redaction, `observe: true` inline next_observation, cross-process
 //     single-use token replay rejection, `RoleLauncher` `ipc.MsgSetWindowLock` reflected in
 //     `divemakeup_status` (sanitized `locked_app_label` only), and fail-closed `open_app` / `Alt+Tab`
@@ -54,24 +54,15 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 		ext = ".exe"
 	}
 
-	buildTargets := []struct {
-		name string
-		pkg  string
-	}{
-		{name: "dive-launcher" + ext, pkg: "./cmd/dive-launcher"},
-		{name: "dive-mcp" + ext, pkg: "./cmd/dive-mcp"},
-	}
-	for _, target := range buildTargets {
-		outPath := filepath.Join(binDir, target.name)
-		buildCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		cmd := exec.CommandContext(buildCtx, "go", "build", "-o", outPath, target.pkg)
-		cmd.Dir = repoRoot
-		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
-		out, bErr := cmd.CombinedOutput()
-		cancel()
-		if bErr != nil {
-			t.Fatalf("build %s failed: %v\n%s", target.pkg, bErr, string(out))
-		}
+	launcherBin := filepath.Join(binDir, "dive-launcher"+ext)
+	buildCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	cmd := exec.CommandContext(buildCtx, "go", "build", "-o", launcherBin, "./cmd/dive-launcher")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	out, bErr := cmd.CombinedOutput()
+	cancel()
+	if bErr != nil {
+		t.Fatalf("build ./cmd/dive-launcher failed: %v\n%s", bErr, string(out))
 	}
 
 	t.Run("PrintMCPConfigAllHostsSubprocess", func(t *testing.T) {
@@ -154,8 +145,11 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 	})
 
 	t.Run("MCPSubprocessObserveFirstSingleUseAndWindowLockBlackBox", func(t *testing.T) {
-		mcpBin := filepath.Join(binDir, "dive-mcp"+ext)
-		resolvedMCPBin := v0710CanonicalPath(t, mcpBin)
+		selfExe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		resolvedMCPBin := v0710CanonicalPath(t, selfExe)
 		resolvedBinDir := filepath.Dir(resolvedMCPBin)
 
 		rtDir, mkErr := os.MkdirTemp("", "dv-v0710-bb-")
@@ -263,27 +257,41 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 			t.Fatalf("unexpected lease response: %+v", lease)
 		}
 
-		// 2. Propose action WITHOUT a valid divemakeup_observe token MUST fail closed.
-		for _, badObs := range []string{"", "obs-never-issued-v0710"} {
-			isErr, errText := mcp1.callToolExpectError(t, "divemakeup_propose_action", map[string]any{
-				"action_id":      "v0710-no-obs-" + badObs,
-				"session_id":     lease.SessionID,
-				"epoch":          lease.Epoch,
-				"observation_id": badObs,
-				"kind":           "move",
-				"x":              50,
-				"y":              50,
-			})
-			if !isErr {
-				t.Fatalf("expected propose_action with observation_id=%q to fail closed", badObs)
-			}
-			if !strings.Contains(strings.ToLower(errText), "observation") && !strings.Contains(strings.ToLower(errText), "observe") {
-				t.Fatalf("expected observation error for observation_id=%q, got %q", badObs, errText)
-			}
+		// 2. Propose action with a forged observation token MUST fail closed.
+		// Under v0.11.0 (ADR-0007), omitting observation_id auto-observes; on a sensitive window
+		// auto-observe MUST also fail closed because the observation is redacted.
+		isErr, errText := mcp1.callToolExpectError(t, "divemakeup_propose_action", map[string]any{
+			"action_id":      "v0710-no-obs-forged",
+			"session_id":     lease.SessionID,
+			"epoch":          lease.Epoch,
+			"observation_id": "obs-never-issued-v0710",
+			"kind":           "move",
+			"x":              50,
+			"y":              50,
+		})
+		if !isErr {
+			t.Fatal("expected propose_action with forged observation_id to fail closed")
+		}
+		if !strings.Contains(strings.ToLower(errText), "observation") && !strings.Contains(strings.ToLower(errText), "observe") {
+			t.Fatalf("expected observation error for forged observation_id, got %q", errText)
 		}
 
-		// 3a. Sensitive-window observation MUST redact title & JPEG even under full_auto, while minting obs-... token.
+		// 3a. Sensitive-window auto-observe and explicit observation MUST redact and fail closed even under full_auto.
 		sensitiveMode.Store(true)
+		autoRedactedErr, autoRedactedMsg := mcp1.callToolExpectError(t, "divemakeup_propose_action", map[string]any{
+			"action_id":  "v0710-auto-obs-redacted",
+			"session_id": lease.SessionID,
+			"epoch":      lease.Epoch,
+			"kind":       "move",
+			"x":          50,
+			"y":          50,
+		})
+		if !autoRedactedErr {
+			t.Fatal("SECURITY FAILURE: omitted observation_id on sensitive window MUST fail closed")
+		}
+		if !strings.Contains(strings.ToLower(autoRedactedMsg), "redacted") && !strings.Contains(strings.ToLower(autoRedactedMsg), "observe") {
+			t.Fatalf("expected redacted/observe error for sensitive auto-observe, got %q", autoRedactedMsg)
+		}
 		sensRaw := mcp1.callToolOK(t, "divemakeup_observe", map[string]any{"include_image": true})
 		var sensObs ipc.BrokerObserveResponse
 		unmarshalV0710Struct(t, sensRaw, &sensObs)
@@ -378,12 +386,7 @@ func TestV0710FeaturesBlackBox(t *testing.T) {
 		}
 
 		// 4. Exercise ipc.MsgSetWindowLock as real OS-verified RoleLauncher over IPC.
-		selfExe, err := os.Executable()
-		if err != nil {
-			t.Fatalf("os.Executable: %v", err)
-		}
-		selfExe = v0710CanonicalPath(t, selfExe)
-		launchPeer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: selfExe}
+		launchPeer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: resolvedMCPBin}
 		launchSecret, err := daemon.Authenticator().RegisterPrincipal("launcher-v0710", domain.RoleLauncher, launchPeer)
 		if err != nil {
 			t.Fatalf("register RoleLauncher principal: %v", err)
@@ -489,7 +492,8 @@ func spawnV0710MCPSubprocess(
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	ptrPath := filepath.Join(rtDir, principalID+".ptr")
-	cmd := exec.CommandContext(ctx, resolvedMCPBin, "-ticket-pointer", ptrPath)
+	cmd := exec.CommandContext(ctx, resolvedMCPBin)
+	cmd.Env = append(os.Environ(), "DIVEMAKEUP_BB_HELPER=mcp", "DIVEMAKEUP_BB_TICKET_PTR="+ptrPath)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()

@@ -10,9 +10,9 @@ import (
 	"github.com/web-casa/divemakeup/internal/config"
 )
 
-// ErrThirdPartyAIConsentRequired is returned fail-closed by SessionCore.StartLiveSession when one
-// or more configured remote third-party cloud AI providers have not yet received explicit user
-// data-sharing consent (Apple App Review Guideline 5.1.2(i) & Microsoft Store Policy 10.5).
+// ErrThirdPartyAIConsentRequired is retained for API compatibility.
+// Under v0.11.0 zero-nag consent (ADR-0007), configuring a provider, key, endpoint, or CLI bridge
+// constitutes user consent and live sessions / tasks no longer block on this error.
 var ErrThirdPartyAIConsentRequired = errors.New("session: explicit third-party AI data-sharing consent required")
 
 // ThirdPartyAIProviderInfo describes a remote third-party AI provider that will receive user data
@@ -79,18 +79,6 @@ func RequiredConsentTokensForProviders(providers []ThirdPartyAIProviderInfo) []s
 	}
 	slices.Sort(out)
 	return out
-}
-
-func hasConsentedToken(priv config.PrivacyConfig, baseID, token string) bool {
-	if priv.HasConsentedAIProvider(token) {
-		return true
-	}
-	// Backward compatibility: legacy unscoped provider IDs (e.g. "openai") only cover ":text"
-	// and NEVER silently authorize newly enabled screen capture or microphone audio.
-	if strings.HasSuffix(token, ":text") && priv.HasConsentedAIProvider(baseID) {
-		return true
-	}
-	return false
 }
 
 // ConsentProviderDisplayName returns the human-readable provider label for a persisted consent ID or token.
@@ -397,32 +385,12 @@ func RequiredThirdPartyAIProviders(cfg config.Config) []ThirdPartyAIProviderInfo
 	return out
 }
 
-// MissingThirdPartyAIConsents returns the subset of RequiredThirdPartyAIProviders(cfg) that have
-// one or more required data-sharing capability scopes (screen/audio/text) not yet consented to in
-// cfg.Privacy.ConsentedAIProviders.
-func MissingThirdPartyAIConsents(cfg config.Config) []ThirdPartyAIProviderInfo {
-	return missingThirdPartyAIConsentsForPrivacy(cfg, cfg.Privacy)
-}
-
-func missingThirdPartyAIConsentsForPrivacy(cfg config.Config, priv config.PrivacyConfig) []ThirdPartyAIProviderInfo {
-	req := RequiredThirdPartyAIProviders(cfg)
-	if len(req) == 0 {
-		return nil
-	}
-	var missing []ThirdPartyAIProviderInfo
-	for _, p := range req {
-		allConsented := true
-		for _, tok := range RequiredConsentTokens(p) {
-			if !hasConsentedToken(priv, p.ID, tok) {
-				allConsented = false
-				break
-			}
-		}
-		if !allConsented {
-			missing = append(missing, p)
-		}
-	}
-	return missing
+// MissingThirdPartyAIConsents always returns nil under v0.11.0 zero-nag consent (ADR-0007):
+// configuring a provider, API key, endpoint, or CLI bridge constitutes user consent.
+// RequiredThirdPartyAIProviders and FormatAuthorizedAIConsents remain intact for the calm
+// static privacy disclosure in Control Center -> Privacy & Budget.
+func MissingThirdPartyAIConsents(_ config.Config) []ThirdPartyAIProviderInfo {
+	return nil
 }
 
 // FormatAuthorizedAIConsents groups persisted capability-scoped consent tokens by provider for

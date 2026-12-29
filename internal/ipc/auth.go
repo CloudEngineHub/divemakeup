@@ -51,6 +51,7 @@ const (
 	MsgApprovalSubscribe    = "approval.subscribe"
 	MsgApprovalWindowBounds = "approval.window_bounds"
 	MsgApprovalPointerEdge  = "approval.pointer_edge"
+	MsgApprovalFocus        = "approval.focus"
 	MsgLeaseAcquire         = "lease.acquire"
 	MsgLeaseRelease         = "lease.release"
 	MsgEmergencyStop        = "emergency.stop"
@@ -551,7 +552,7 @@ func VerifyEnvelopeWithSecret(secret []byte, env Envelope, now time.Time, maxSke
 
 func roleAllowsMessage(role domain.PrincipalRole, msgType string) bool {
 	switch msgType {
-	case MsgApprovalDecision, MsgApprovalSubscribe, MsgApprovalWindowBounds, MsgApprovalPointerEdge:
+	case MsgApprovalDecision, MsgApprovalSubscribe, MsgApprovalWindowBounds, MsgApprovalPointerEdge, MsgApprovalFocus:
 		// ONLY the isolated minimal approval process may subscribe to challenges, report its window bounds/pointer edges, or submit approval decisions.
 		return role == domain.RoleApproval
 	case MsgProvisionPeer, MsgBrokerShutdown, MsgSetApprovalTier, MsgSetWindowLock, MsgResetSessionTaint, MsgUndoLastAction:

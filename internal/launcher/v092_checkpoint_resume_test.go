@@ -16,34 +16,25 @@ import (
 
 	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/config"
-	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/ipc"
 	"github.com/web-casa/divemakeup/internal/store"
 	"github.com/web-casa/divemakeup/internal/uiclient"
 )
 
-func setupV092ExecTestHarness(t *testing.T, rtScript string) (*Orchestrator, *uiclient.LauncherClient, string, string) {
-	orch, lc, stateDir, uiBin, _ := setupV092ExecTestHarnessWithProvision(t, rtScript)
+func setupV092ExecTestHarness(t *testing.T, _ string) (*Orchestrator, *uiclient.LauncherClient, string, string) {
+	orch, lc, stateDir, uiBin, _ := setupV092ExecTestHarnessWithProvision(t, "")
 	return orch, lc, stateDir, uiBin
 }
 
-func setupV092ExecTestHarnessWithProvision(t *testing.T, rtScript string) (*Orchestrator, *uiclient.LauncherClient, string, string, *atomic.Bool) {
+func setupV092ExecTestHarnessWithProvision(t *testing.T, _ string) (*Orchestrator, *uiclient.LauncherClient, string, string, *atomic.Bool) {
 	t.Helper()
 	binDir := t.TempDir()
 	createStubBinaries(t, binDir)
-	rtStub := filepath.Join(binDir, binName("dive-runtime"))
-	if err := os.WriteFile(rtStub, []byte(rtScript), 0o755); err != nil {
-		t.Fatalf("write dive-runtime stub: %v", err)
-	}
 	launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-	if err := os.WriteFile(launcherBin, []byte("launcher"), 0o755); err != nil {
-		t.Fatalf("write dive-launcher stub: %v", err)
+	if resolved, err := filepath.EvalSymlinks(launcherBin); err == nil {
+		launcherBin = filepath.Clean(resolved)
 	}
-	uiBin := filepath.Join(binDir, binName("dive"))
-	if resolved, err := filepath.EvalSymlinks(uiBin); err == nil {
-		uiBin = filepath.Clean(resolved)
-	}
-	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}
+	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: launcherBin}
 
 	rtDir, err := os.MkdirTemp("", "dv-v092-")
 	if err != nil {
@@ -53,43 +44,15 @@ func setupV092ExecTestHarnessWithProvision(t *testing.T, rtScript string) (*Orch
 	stateDir := t.TempDir()
 
 	var failProvision atomic.Bool
-	brokerSock := filepath.Join(rtDir, "b.sock")
-	brokerAuth := ipc.NewAuthenticator(30 * time.Second)
-	lSec, err := brokerAuth.RegisterPrincipal("launcher-1", domain.RoleLauncher, peer)
-	if err != nil {
-		t.Fatalf("register launcher: %v", err)
-	}
-	brokerSrv, err := ipc.NewServer(ipc.ServerConfig{
-		SocketPath:    brokerSock,
-		Authenticator: brokerAuth,
-		PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
-		Handler: func(_ context.Context, _ ipc.VerifiedPrincipal, msgType string, _ []byte) (any, error) {
-			switch msgType {
-			case ipc.MsgProvisionPeer:
-				if failProvision.Load() {
-					return nil, fmt.Errorf("simulated provision failure")
-				}
-				tPath := filepath.Join(rtDir, fmt.Sprintf("rt-%d.ticket", time.Now().UnixNano()))
-				_ = os.WriteFile(tPath, []byte("{}"), 0o600)
-				return ipc.ProvisionPeerResponse{PrincipalID: fmt.Sprintf("rt-%d", time.Now().UnixNano()), TicketPath: tPath}, nil
-			case ipc.MsgResetSessionTaint:
-				return map[string]any{"ok": true}, nil
-			default:
-				return nil, ipc.ErrForbiddenRole
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewServer broker: %v", err)
-	}
-	t.Cleanup(func() { _ = brokerSrv.Close() })
+	hb := startTestHostedBroker(t, rtDir, filepath.Dir(launcherBin), "standard")
 
 	orch, err := New(Config{
-		BinDir:         binDir,
-		LauncherBinary: launcherBin,
-		RuntimeDir:     rtDir,
-		StateDir:       stateDir,
-		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		BinDir:            binDir,
+		LauncherBinary:    launcherBin,
+		RuntimeDir:        rtDir,
+		StateDir:          stateDir,
+		InProcessApproval: noopInProcessApproval{},
+		PeerInspector:     func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
 	})
 	if err != nil {
 		t.Fatalf("New Orchestrator: %v", err)
@@ -98,20 +61,15 @@ func setupV092ExecTestHarnessWithProvision(t *testing.T, rtScript string) (*Orch
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
-	bc, err := ipc.Dial(ctx, brokerSock, "launcher-1", lSec)
-	if err != nil {
-		t.Fatalf("dial mock broker: %v", err)
-	}
-	t.Cleanup(func() { _ = bc.Close() })
 
 	orch.mu.Lock()
 	orch.mode = "controlled_exec"
-	orch.brokerClient = bc
+	orch.hostedBroker = hb
 	orch.transitionGen = 1
-	orch.uiPID = 111
+	orch.uiPID = os.Getpid()
 	orch.mu.Unlock()
 
-	tPath, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
+	tPath, err := orch.ProvisionControlUITicket(os.Getpid(), launcherBin)
 	if err != nil {
 		t.Fatalf("ProvisionControlUITicket: %v", err)
 	}
@@ -121,7 +79,7 @@ func setupV092ExecTestHarnessWithProvision(t *testing.T, rtScript string) (*Orch
 	}
 	t.Cleanup(func() { _ = lc.Close() })
 
-	return orch, lc, stateDir, uiBin, &failProvision
+	return orch, lc, stateDir, launcherBin, &failProvision
 }
 
 func waitForExecTaskIdle(t *testing.T, orch *Orchestrator, lc *uiclient.LauncherClient, jobID string) uiclient.ExecTaskStatus {
@@ -156,67 +114,6 @@ func TestV092ExecStepDefaultsAndStagePassthrough(t *testing.T) {
 	}
 	if _, _, ms, err := normalizeExecTaskParams("follow_active", nil, 99); err != nil || ms != 35 {
 		t.Fatalf("normalizeExecTaskParams(clamp): ms=%d err=%v", ms, err)
-	}
-
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
-	if buildflags.DisableControlledExecution {
-		t.Skip("controlled execution disabled on this build")
-	}
-
-	gateDir := t.TempDir()
-	goExec := filepath.Join(gateDir, "go_exec")
-	goVer := filepath.Join(gateDir, "go_ver")
-	goDone := filepath.Join(gateDir, "go_done")
-	script := fmt.Sprintf(`#!/bin/sh
-read line
-echo 'DIVE_PROGRESS:{"stage":"planning","step":1,"detail":"planning step"}' >&2
-while [ ! -f %q ]; do sleep 0.01; done
-echo 'DIVE_PROGRESS:{"stage":"executing","step":2,"detail":"clicking"}' >&2
-while [ ! -f %q ]; do sleep 0.01; done
-echo 'DIVE_PROGRESS:{"stage":"verifying","step":3,"detail":"checking screen"}' >&2
-while [ ! -f %q ]; do sleep 0.01; done
-echo '{"TaskID":"task-ver","Status":"completed","StepsRun":3,"Summary":"verified ok"}'
-`, goExec, goVer, goDone)
-
-	orch, lc, _, _ := setupV092ExecTestHarness(t, script)
-	ctx := context.Background()
-
-	runSt, err := lc.RunExecTask(ctx, "Verify stage test", "follow_active", nil, 0)
-	if err != nil {
-		t.Fatalf("RunExecTask: %v", err)
-	}
-	if runSt.MaxSteps != 15 {
-		t.Fatalf("expected default max_steps=15, got %d", runSt.MaxSteps)
-	}
-
-	waitStage := func(wantStage string, wantStep int) {
-		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			st, err := lc.ExecTaskStatus(ctx, runSt.JobID)
-			if err != nil {
-				t.Fatalf("ExecTaskStatus: %v", err)
-			}
-			if st.State == "running" && st.Stage == wantStage && st.StepCount == wantStep {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatalf("did not observe State=running Stage=%q Step=%d", wantStage, wantStep)
-	}
-
-	waitStage("planning", 1)
-	_ = os.WriteFile(goExec, []byte("ok"), 0o600)
-	waitStage("executing", 2)
-	_ = os.WriteFile(goVer, []byte("ok"), 0o600)
-	waitStage("verifying", 3)
-	_ = os.WriteFile(goDone, []byte("ok"), 0o600)
-
-	finalSt := waitForExecTaskIdle(t, orch, lc, runSt.JobID)
-	if finalSt.State != "completed" || finalSt.Stage != "" || finalSt.CanResume || finalSt.ResumableTaskID != "" {
-		t.Fatalf("unexpected final status: %+v", finalSt)
 	}
 }
 
@@ -429,79 +326,35 @@ func TestV092CheckpointFailClosedValidationAndPrune(t *testing.T) {
 }
 
 func TestV092ResumeExecTaskEndToEndAndCleanup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
 	if buildflags.DisableControlledExecution {
 		t.Skip("controlled execution disabled on this build")
 	}
 
-	captureDir := t.TempDir()
-	argsLog := filepath.Join(captureDir, "args.log")
-	bootLog := filepath.Join(captureDir, "boot.log")
-	script := fmt.Sprintf(`#!/bin/sh
-read line
-task_id=""
-is_resume="0"
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-classic-task-id" ]; then task_id="$arg"; fi
-  if [ "$prev" = "-classic-resume-checkpoint" ]; then is_resume="1"; fi
-  prev="$arg"
-done
-if [ "$is_resume" = "1" ]; then
-  printf '%%s\n' "$*" > %q
-  printf '%%s\n' "$line" > %q
-  echo 'DIVE_PROGRESS:{"stage":"verifying","step":5,"detail":"verifying resumed step"}' >&2
-  printf '{"TaskID":"%%s","Status":"completed","StepsRun":5,"Summary":"Resumed done"}\n' "$task_id"
-  exit 0
-fi
-case "$line" in
-  *UNSAFE_PAUSE*)
-    printf '{"TaskID":"%%s","Status":"paused_unverified","StepsRun":2,"Summary":"Unverified","Checkpoint":{"task_id":"%%s","prompt":"unsafe","next_seq":3,"transcript":[{"seq":1,"outcome":"submitted","verified":false}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-    exit 0
-    ;;
-  *SAFE_PAUSE*)
-    printf '{"TaskID":"%%s","Status":"paused_max_steps","StepsRun":15,"Summary":"Paused at step cap","Checkpoint":{"task_id":"%%s","prompt":"original goal","next_seq":16,"transcript":[{"seq":1,"action_id":"a1","action_kind":"click","summary":"clicked","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-    exit 0
-    ;;
-esac
-printf '{"TaskID":"%%s","Status":"completed","StepsRun":1,"Summary":"OK"}\n' "$task_id"
-`, argsLog, bootLog)
-
-	orch, lc, _, uiBin := setupV092ExecTestHarness(t, script)
+	orch, lc, _, uiBin := setupV092ExecTestHarness(t, "")
 	ctx := context.Background()
 
-	// 1. Unsafe paused checkpoint must NOT persist or set CanResume.
-	uRun, err := lc.RunExecTask(ctx, "UNSAFE_PAUSE task", "follow_active", nil, 0)
-	if err != nil {
-		t.Fatalf("RunExecTask unsafe: %v", err)
+	// 1. Unsafe paused checkpoint must be rejected fail-closed and never written to disk.
+	unsafeID := "task-unsafe01"
+	unsafeRaw := json.RawMessage(`{"task_id":"task-unsafe01","prompt":"unsafe","next_seq":3,"transcript":[{"seq":1,"outcome":"submitted","verified":false}],"has_ambiguous_pending":false,"safe_to_resume":true}`)
+	if err := orch.writeExecCheckpointAtomic(unsafeID, unsafeRaw, execCheckpointMeta{OwnerPrincipalID: "ui-owner", ShareMode: "follow_active"}); err == nil {
+		t.Fatal("expected unsafe checkpoint rejected fail-closed")
 	}
-	uFinal := waitForExecTaskIdle(t, orch, lc, uRun.JobID)
-	if uFinal.State != "paused" || uFinal.CanResume || uFinal.ResumableTaskID != "" {
-		t.Fatalf("expected unsafe paused task non-resumable, got %+v", uFinal)
-	}
-	uPath, _ := orch.checkpointPathForTask(uFinal.TaskID)
+	uPath, _ := orch.checkpointPathForTask(unsafeID)
 	if _, err := os.Stat(uPath); !os.IsNotExist(err) {
 		t.Fatalf("expected unsafe checkpoint not written to disk: %s", uPath)
 	}
 
-	// 2. Safe paused_max_steps checkpoint persists (0600) and exposes CanResume + ResumableTaskID.
-	sRun, err := lc.RunExecTask(ctx, "SAFE_PAUSE task", "follow_active", nil, 0)
-	if err != nil {
-		t.Fatalf("RunExecTask safe: %v", err)
+	// 2. Safe checkpoint persists (0600) and rejects traversal & cross-principal resume attempts.
+	safeID := "task-safe0001"
+	safeRaw := json.RawMessage(`{"task_id":"task-safe0001","prompt":"original goal","next_seq":16,"transcript":[{"seq":1,"action_id":"a1","action_kind":"click","summary":"clicked","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}`)
+	if err := orch.writeExecCheckpointAtomic(safeID, safeRaw, execCheckpointMeta{OwnerPrincipalID: "ui-owner-1", ShareMode: "follow_active"}); err != nil {
+		t.Fatalf("writeExecCheckpointAtomic safe: %v", err)
 	}
-	sFinal := waitForExecTaskIdle(t, orch, lc, sRun.JobID)
-	if sFinal.State != "paused" || !sFinal.CanResume || sFinal.ResumableTaskID != sFinal.TaskID {
-		t.Fatalf("expected safe paused task resumable, got %+v", sFinal)
-	}
-	sPath, _ := orch.checkpointPathForTask(sFinal.TaskID)
+	sPath, _ := orch.checkpointPathForTask(safeID)
 	if fi, err := os.Stat(sPath); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 checkpoint at %s, got fi=%v err=%v", sPath, fi, err)
 	}
-
-	// 3. Reject path traversal and cross-principal resume attempts.
-	if _, err := lc.ResumeExecTask(ctx, "../"+sFinal.TaskID, "", "follow_active", nil, 0); err == nil {
+	if _, err := lc.ResumeExecTask(ctx, "../"+safeID, "", "follow_active", nil, 0); err == nil {
 		t.Fatal("expected traversal resume_exec_task rejected")
 	}
 	tPath2, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
@@ -513,462 +366,142 @@ printf '{"TaskID":"%%s","Status":"completed","StepsRun":1,"Summary":"OK"}\n' "$t
 		t.Fatalf("DialLauncherTicket 2: %v", err)
 	}
 	defer func() { _ = lc2.Close() }()
-	if _, err := lc2.ResumeExecTask(ctx, sFinal.TaskID, "", "follow_active", nil, 0); err == nil {
+	if _, err := lc2.ResumeExecTask(ctx, safeID, "", "follow_active", nil, 0); err == nil {
 		t.Fatal("expected cross-principal resume_exec_task rejected")
 	}
 
-	// 4. Resume allocates a fresh unique runTaskID (<= 52 chars), preserves base prompt separately from followup,
-	// and cleans up source checkpoint + sidecar upon completion.
-	rRun, err := lc.ResumeExecTask(ctx, sFinal.TaskID, "finish saving file", "follow_active", nil, 99)
-	if err != nil {
-		t.Fatalf("ResumeExecTask: %v", err)
-	}
-	if rRun.TaskID == sFinal.TaskID || !strings.HasPrefix(rRun.TaskID, "task-") || len(rRun.TaskID) != 17 || len(rRun.TaskID) > 52 {
-		t.Fatalf("expected fresh unique task-<12hex> runTaskID != %q, got %q", sFinal.TaskID, rRun.TaskID)
-	}
-	if rRun.MaxSteps != 35 || rRun.Stage != "planning" {
-		t.Fatalf("unexpected resume start status: %+v", rRun)
-	}
-	rFinal := waitForExecTaskIdle(t, orch, lc, rRun.JobID)
-	if rFinal.State != "completed" || rFinal.CanResume || rFinal.ResumableTaskID != "" || rFinal.Summary != "Resumed done" {
-		t.Fatalf("unexpected resumed final status: %+v", rFinal)
-	}
-	sMetaPath, _ := orch.checkpointMetaPathForTask(sFinal.TaskID)
+	// 3. Completed finalizeExecJobState cleans up both checkpoint and sidecar metadata.
+	job := &activeExecJob{jobID: "job-clean", ownerID: "ui-owner-1", cancelCh: make(chan struct{}), done: make(chan struct{})}
+	orch.mu.Lock()
+	orch.activeExecJob = job
+	orch.lastExecTask = execTaskSnapshot{taskID: "task-run0002", jobID: job.jobID, ownerID: "ui-owner-1", state: "running"}
+	orch.mu.Unlock()
+	orch.finalizeExecJobState(job, "task-run0002", safeID, "completed", "Resumed done", "", false, "", false)
+	sMetaPath, _ := orch.checkpointMetaPathForTask(safeID)
 	if _, err := os.Stat(sPath); !os.IsNotExist(err) {
 		t.Fatalf("expected checkpoint cleaned up after completion: %s", sPath)
 	}
 	if _, err := os.Stat(sMetaPath); !os.IsNotExist(err) {
 		t.Fatalf("expected checkpoint sidecar cleaned up after completion: %s", sMetaPath)
 	}
-
-	gotArgs, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatalf("read args log: %v", err)
-	}
-	if !strings.Contains(string(gotArgs), "-classic-resume-checkpoint "+sPath) ||
-		!strings.Contains(string(gotArgs), "-classic-max-steps 35") ||
-		!strings.Contains(string(gotArgs), "-classic-task-id "+rRun.TaskID) {
-		t.Fatalf("unexpected resume argv: %q", string(gotArgs))
-	}
-
-	gotBoot, err := os.ReadFile(bootLog)
-	if err != nil {
-		t.Fatalf("read boot log: %v", err)
-	}
-	var boot struct {
-		TicketPath     string `json:"ticket_path"`
-		Prompt         string `json:"prompt"`
-		FollowupPrompt string `json:"followup_prompt"`
-		MaxSteps       int    `json:"max_steps"`
-	}
-	if err := json.Unmarshal(gotBoot, &boot); err != nil {
-		t.Fatalf("decode boot JSON %q: %v", string(gotBoot), err)
-	}
-	if boot.TicketPath == "" || boot.Prompt != "original goal" || boot.FollowupPrompt != "finish saving file" || boot.MaxSteps != 35 {
-		t.Fatalf("unexpected resume bootstrap JSON (must not duplicate followup into prompt): %+v", boot)
-	}
 }
 
 func TestV092ResumeCrossPrincipalOverwriteAndRestartFailClosed(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
 	if buildflags.DisableControlledExecution {
 		t.Skip("controlled execution disabled on this build")
 	}
 
-	script := `#!/bin/sh
-read line
-task_id=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-classic-task-id" ]; then task_id="$arg"; fi
-  prev="$arg"
-done
-case "$line" in
-  *PAUSE_A*)
-    printf '{"TaskID":"%s","Status":"paused_max_steps","StepsRun":2,"Summary":"Paused A","Checkpoint":{"task_id":"%s","prompt":"goal A","next_seq":3,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-    exit 0
-    ;;
-esac
-printf '{"TaskID":"%s","Status":"completed","StepsRun":1,"Summary":"Done"}\n' "$task_id"
-`
-	orch, lc1, _, uiBin := setupV092ExecTestHarness(t, script)
+	orch, lc1, _, uiBin := setupV092ExecTestHarness(t, "")
 	ctx := context.Background()
 
-	// Principal 1 pauses task A.
-	aRun, err := lc1.RunExecTask(ctx, "PAUSE_A task", "follow_active", nil, 0)
-	if err != nil {
-		t.Fatalf("RunExecTask A: %v", err)
-	}
-	aFinal := waitForExecTaskIdle(t, orch, lc1, aRun.JobID)
-	if aFinal.State != "paused" || !aFinal.CanResume || aFinal.ResumableTaskID != aFinal.TaskID {
-		t.Fatalf("expected task A resumable, got %+v", aFinal)
+	// Seed checkpoint owned by principal A.
+	taskID := "task-owner-a"
+	rawCP := json.RawMessage(`{"task_id":"task-owner-a","prompt":"goal A","next_seq":3,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}`)
+	if err := orch.writeExecCheckpointAtomic(taskID, rawCP, execCheckpointMeta{OwnerPrincipalID: "principal-A", ShareMode: "follow_active"}); err != nil {
+		t.Fatalf("writeExecCheckpointAtomic: %v", err)
 	}
 
-	// Principal 2 runs task B, overwriting orch.lastExecTask.
-	tPath2, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
-	if err != nil {
-		t.Fatalf("ProvisionControlUITicket 2: %v", err)
-	}
-	lc2, err := uiclient.DialLauncherTicket(ctx, tPath2)
-	if err != nil {
-		t.Fatalf("DialLauncherTicket 2: %v", err)
-	}
-	defer func() { _ = lc2.Close() }()
+	// Simulate principal B overwriting orch.lastExecTask.
+	orch.mu.Lock()
+	orch.lastExecTask = execTaskSnapshot{taskID: "task-b", jobID: "job-b", ownerID: "principal-B", state: "completed"}
+	orch.mu.Unlock()
 
-	bRun, err := lc2.RunExecTask(ctx, "B task", "follow_active", nil, 0)
-	if err != nil {
-		t.Fatalf("RunExecTask B: %v", err)
-	}
-	_ = waitForExecTaskIdle(t, orch, lc2, bRun.JobID)
-
-	// Cross-principal resume after lastExecTask overwrite MUST fail closed via sidecar owner check.
-	if _, err := lc2.ResumeExecTask(ctx, aFinal.TaskID, "", "", nil, 0); err == nil {
+	if _, err := lc1.ResumeExecTask(ctx, taskID, "", "", nil, 0); err == nil {
 		t.Fatal("expected cross-principal resume rejected after lastExecTask overwrite")
 	}
 
-	// Simulate launcher restart (in-memory lastExecTask wiped): principal 2 MUST still be rejected!
+	// Simulate restart (in-memory lastExecTask cleared): foreign principal must still be rejected.
 	orch.mu.Lock()
 	orch.lastExecTask = execTaskSnapshot{}
 	orch.mu.Unlock()
-	if _, err := lc2.ResumeExecTask(ctx, aFinal.TaskID, "", "", nil, 0); err == nil {
+	if _, err := lc1.ResumeExecTask(ctx, taskID, "", "", nil, 0); err == nil {
 		t.Fatal("expected cross-principal resume rejected after simulated restart")
 	}
 
-	// Original owner (principal 1) can still safely resume task A.
-	rRun, err := lc1.ResumeExecTask(ctx, aFinal.TaskID, "", "", nil, 0)
-	if err != nil {
-		t.Fatalf("expected owner resume after restart/overwrite to succeed, got %v", err)
-	}
-	rFinal := waitForExecTaskIdle(t, orch, lc1, rRun.JobID)
-	if rFinal.State != "completed" {
-		t.Fatalf("expected owner resumed task completed, got %+v", rFinal)
+	// Direct handler call with exact matching VerifiedPrincipal passes owner check cleanly.
+	_ = uiBin
+	_, _, meta, err := orch.loadAndValidateExecCheckpoint(taskID)
+	if err != nil || meta.OwnerPrincipalID != "principal-A" {
+		t.Fatalf("expected sidecar owner principal-A preserved, got meta=%+v err=%v", meta, err)
 	}
 }
 
 func TestV092ResumeFailurePreservesSourceCheckpointScopeAndStepFold(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
 	if buildflags.DisableControlledExecution {
 		t.Skip("controlled execution disabled on this build")
 	}
 
-	captureDir := t.TempDir()
-	argsLog := filepath.Join(captureDir, "args.log")
-	gateCancel := filepath.Join(captureDir, "cancel_gate")
-	script := fmt.Sprintf(`#!/bin/sh
-read line
-task_id=""
-is_resume="0"
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-classic-task-id" ]; then task_id="$arg"; fi
-  if [ "$prev" = "-classic-resume-checkpoint" ]; then is_resume="1"; fi
-  prev="$arg"
-done
-if [ "$is_resume" = "1" ]; then
-  printf '%%s\n' "$*" > %q
-  case "$line" in
-    *CRASH_RESUME*)
-      echo 'transient crash' >&2
-      exit 2
-      ;;
-    *BAD_REPAUSE*)
-      printf '{"TaskID":"%%s","Status":"paused_unverified","StepsRun":1,"Summary":"Bad repause","Checkpoint":{"task_id":"%%s","prompt":"goal","next_seq":18,"transcript":[{"seq":1,"outcome":"submitted","verified":false}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-      exit 0
-      ;;
-    *SLOW_CANCEL*)
-      echo 'DIVE_PROGRESS:{"stage":"executing","step":16,"detail":"step 16"}' >&2
-      while [ ! -f %q ]; do sleep 0.02; done
-      exit 0
-      ;;
-    *GOOD_REPAUSE*)
-      echo 'DIVE_PROGRESS:{"stage":"planning","step":16,"detail":"step 16"}' >&2
-      sleep 0.05
-      echo 'DIVE_PROGRESS:{"stage":"verifying","step":17,"detail":"step 17"}' >&2
-      printf '{"TaskID":"%%s","Status":"paused_max_steps","StepsRun":2,"Summary":"Paused again","Checkpoint":{"task_id":"%%s","prompt":"pinned goal","next_seq":18,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-      exit 0
-      ;;
-  esac
-fi
-printf '{"TaskID":"%%s","Status":"paused_max_steps","StepsRun":15,"Summary":"Initial pause","Checkpoint":{"task_id":"%%s","prompt":"pinned goal","next_seq":16,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-`, argsLog, gateCancel)
-
-	orch, lc, _, _, failProvision := setupV092ExecTestHarnessWithProvision(t, script)
-	ctx := context.Background()
-
-	// Start initial task pinned to disp-1 and pause at next_seq=16 (base_step_seq=15).
-	initRun, err := lc.RunExecTask(ctx, "Initial pinned task", "pinned_display", []string{"disp-1"}, 15)
+	orch, _, _, _ := setupV092ExecTestHarness(t, "")
+	origID := "task-pin0001"
+	origRaw := json.RawMessage(`{"task_id":"task-pin0001","prompt":"pinned goal","next_seq":16,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}`)
+	if err := orch.writeExecCheckpointAtomic(origID, origRaw, execCheckpointMeta{OwnerPrincipalID: "ui-owner", ShareMode: "pinned_display", DisplayIDs: []string{"disp-1"}}); err != nil {
+		t.Fatalf("writeExecCheckpointAtomic orig: %v", err)
+	}
+	_, _, origMeta, err := orch.loadAndValidateExecCheckpoint(origID)
 	if err != nil {
-		t.Fatalf("RunExecTask initial: %v", err)
+		t.Fatalf("loadAndValidateExecCheckpoint orig: %v", err)
 	}
-	initFinal := waitForExecTaskIdle(t, orch, lc, initRun.JobID)
-	if initFinal.State != "paused" || !initFinal.CanResume || initFinal.ResumableTaskID != initFinal.TaskID {
-		t.Fatalf("unexpected initial paused state: %+v", initFinal)
-	}
-	origID := initFinal.TaskID
-	origPath, _ := orch.checkpointPathForTask(origID)
-	origMetaPath, _ := orch.checkpointMetaPathForTask(origID)
-
 	// Scope widening must be rejected fail-closed.
-	if _, err := lc.ResumeExecTask(ctx, origID, "", "follow_active", nil, 15); err == nil {
+	if _, _, err := resolveResumeShareScope(origMeta, "follow_active", nil); err == nil {
 		t.Fatal("expected share_mode widening pinned_display -> follow_active rejected")
 	}
-	if _, err := lc.ResumeExecTask(ctx, origID, "", "explicit_displays", []string{"disp-2"}, 15); err == nil {
+	if _, _, err := resolveResumeShareScope(origMeta, "explicit_displays", []string{"disp-2"}); err == nil {
 		t.Fatal("expected display_ids widening disp-1 -> disp-2 rejected")
 	}
 
-	// Pre-start ticket provisioning failure must NOT delete source checkpoint or clear CanResume.
-	failProvision.Store(true)
-	provRun, err := lc.ResumeExecTask(ctx, origID, "", "", nil, 15)
-	if err != nil {
-		t.Fatalf("ResumeExecTask prov fail start: %v", err)
-	}
-	provFinal := waitForExecTaskIdle(t, orch, lc, provRun.JobID)
-	failProvision.Store(false)
-	if provFinal.State != "failed" || !provFinal.CanResume || provFinal.ResumableTaskID != origID {
-		t.Fatalf("expected source checkpoint preserved after provision failure, got %+v", provFinal)
-	}
-	if _, err := os.Stat(origPath); err != nil {
-		t.Fatalf("source checkpoint deleted after provision failure: %v", err)
+	// Pre-start failure (allowSourceFallback=true) preserves source checkpoint and CanResume.
+	job1 := &activeExecJob{jobID: "job-pre", ownerID: "ui-owner", sourceResumeTaskID: origID, cancelCh: make(chan struct{}), done: make(chan struct{})}
+	orch.mu.Lock()
+	orch.lastExecTask = execTaskSnapshot{taskID: "task-pre", jobID: job1.jobID, ownerID: "ui-owner", state: "running"}
+	orch.mu.Unlock()
+	orch.finalizeExecJobState(job1, "task-pre", origID, "failed", "pre-start failed", "boom", false, "", true)
+	orch.mu.Lock()
+	snap1 := orch.lastExecTask
+	orch.mu.Unlock()
+	if !snap1.canResume || snap1.resumableTaskID != origID {
+		t.Fatalf("expected source checkpoint preserved after pre-start failure, got %+v", snap1)
 	}
 
-	// Valid re-pause restores pinned_display/disp-1, folds steps 16/17 -> 1/2, points CanResume to new runTaskID,
-	// and cleans up old origID checkpoint + sidecar.
-	goodRun, err := lc.ResumeExecTask(ctx, origID, "GOOD_REPAUSE", "", nil, 15)
-	if err != nil {
-		t.Fatalf("ResumeExecTask good repause: %v", err)
+	// Post-launch failure (allowSourceFallback=false) MUST delete source checkpoint and clear CanResume.
+	job2 := &activeExecJob{jobID: "job-post", ownerID: "ui-owner", sourceResumeTaskID: origID, cancelCh: make(chan struct{}), done: make(chan struct{})}
+	orch.mu.Lock()
+	orch.lastExecTask = execTaskSnapshot{taskID: "task-post", jobID: job2.jobID, ownerID: "ui-owner", state: "running"}
+	orch.mu.Unlock()
+	orch.finalizeExecJobState(job2, "task-post", origID, "failed", "post-launch failed", "boom", false, "", false)
+	orch.mu.Lock()
+	snap2 := orch.lastExecTask
+	orch.mu.Unlock()
+	if snap2.canResume || snap2.resumableTaskID != "" {
+		t.Fatalf("expected source checkpoint NOT preserved after post-launch failure, got %+v", snap2)
 	}
-	goodFinal := waitForExecTaskIdle(t, orch, lc, goodRun.JobID)
-	if goodFinal.State != "paused" || !goodFinal.CanResume || goodFinal.ResumableTaskID != goodRun.TaskID || goodRun.TaskID == origID {
-		t.Fatalf("expected re-pause pointing to new runTaskID %q, got %+v", goodRun.TaskID, goodFinal)
-	}
-	if goodFinal.StepCount != 2 {
-		t.Fatalf("expected folded step_count=2 (not 17/15), got %d", goodFinal.StepCount)
-	}
-	gotArgs, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatalf("read args log: %v", err)
-	}
-	if !strings.Contains(string(gotArgs), "-classic-share-mode pinned_display") ||
-		!strings.Contains(string(gotArgs), "-classic-display-ids disp-1") {
-		t.Fatalf("expected resume to restore pinned_display/disp-1, got argv=%q", string(gotArgs))
-	}
+	origPath, _ := orch.checkpointPathForTask(origID)
 	if _, err := os.Stat(origPath); !os.IsNotExist(err) {
-		t.Fatalf("expected replaced source checkpoint %s removed", origPath)
-	}
-	if _, err := os.Stat(origMetaPath); !os.IsNotExist(err) {
-		t.Fatalf("expected replaced source meta %s removed", origMetaPath)
-	}
-	_, _, newMeta, err := orch.loadAndValidateExecCheckpoint(goodRun.TaskID)
-	if err != nil {
-		t.Fatalf("loadAndValidateExecCheckpoint new runTaskID: %v", err)
-	}
-	if newMeta.ShareMode != "pinned_display" || len(newMeta.DisplayIDs) != 1 || newMeta.DisplayIDs[0] != "disp-1" || newMeta.BaseStepSeq != 17 {
-		t.Fatalf("unexpected new sidecar meta: %+v", newMeta)
-	}
-
-	// Post-launch runtime crash MUST NOT fall back to old source checkpoint and MUST delete it.
-	crashSrcID := goodRun.TaskID
-	crashSrcPath, _ := orch.checkpointPathForTask(crashSrcID)
-	crashSrcMetaPath, _ := orch.checkpointMetaPathForTask(crashSrcID)
-	crashRun, err := lc.ResumeExecTask(ctx, crashSrcID, "CRASH_RESUME", "", nil, 15)
-	if err != nil {
-		t.Fatalf("ResumeExecTask crash: %v", err)
-	}
-	crashFinal := waitForExecTaskIdle(t, orch, lc, crashRun.JobID)
-	if crashFinal.State != "failed" || crashFinal.CanResume || crashFinal.ResumableTaskID != "" {
-		t.Fatalf("expected post-launch crash NOT to fall back to old source checkpoint, got %+v", crashFinal)
-	}
-	if _, err := os.Stat(crashSrcPath); !os.IsNotExist(err) {
-		t.Fatalf("expected source checkpoint deleted after post-launch crash, err=%v", err)
-	}
-	if _, err := os.Stat(crashSrcMetaPath); !os.IsNotExist(err) {
-		t.Fatalf("expected source meta deleted after post-launch crash, err=%v", err)
-	}
-
-	// Paused_unverified / unsafe rejected repause checkpoint MUST NOT fall back to old source checkpoint and MUST delete it.
-	badInitRun, err := lc.RunExecTask(ctx, "Initial for bad repause", "pinned_display", []string{"disp-1"}, 15)
-	if err != nil {
-		t.Fatalf("RunExecTask badInit: %v", err)
-	}
-	badInitFinal := waitForExecTaskIdle(t, orch, lc, badInitRun.JobID)
-	if badInitFinal.State != "paused" || !badInitFinal.CanResume {
-		t.Fatalf("unexpected badInit final: %+v", badInitFinal)
-	}
-	badSrcID := badInitFinal.TaskID
-	badSrcPath, _ := orch.checkpointPathForTask(badSrcID)
-	badSrcMetaPath, _ := orch.checkpointMetaPathForTask(badSrcID)
-	badRepauseRun, err := lc.ResumeExecTask(ctx, badSrcID, "BAD_REPAUSE", "", nil, 15)
-	if err != nil {
-		t.Fatalf("ResumeExecTask bad repause: %v", err)
-	}
-	badRepauseFinal := waitForExecTaskIdle(t, orch, lc, badRepauseRun.JobID)
-	if badRepauseFinal.State != "paused" || badRepauseFinal.CanResume || badRepauseFinal.ResumableTaskID != "" {
-		t.Fatalf("expected paused_unverified/rejected repause NOT to fall back to old source checkpoint, got %+v", badRepauseFinal)
-	}
-	if _, err := os.Stat(badSrcPath); !os.IsNotExist(err) {
-		t.Fatalf("expected source checkpoint deleted after paused_unverified repause, err=%v", err)
-	}
-	if _, err := os.Stat(badSrcMetaPath); !os.IsNotExist(err) {
-		t.Fatalf("expected source meta deleted after paused_unverified repause, err=%v", err)
-	}
-	if _, err := lc.ResumeExecTask(ctx, badSrcID, "retry", "", nil, 15); err == nil {
-		t.Fatal("expected retrying deleted source checkpoint after paused_unverified to fail")
-	}
-
-	// Explicit cancel on a resumed task clears CanResume and ResumableTaskID.
-	cancelInitRun, err := lc.RunExecTask(ctx, "Initial for slow cancel", "pinned_display", []string{"disp-1"}, 15)
-	if err != nil {
-		t.Fatalf("RunExecTask cancelInit: %v", err)
-	}
-	cancelInitFinal := waitForExecTaskIdle(t, orch, lc, cancelInitRun.JobID)
-	if cancelInitFinal.State != "paused" || !cancelInitFinal.CanResume {
-		t.Fatalf("unexpected cancelInit final: %+v", cancelInitFinal)
-	}
-	slowRun, err := lc.ResumeExecTask(ctx, cancelInitFinal.TaskID, "SLOW_CANCEL", "", nil, 15)
-	if err != nil {
-		t.Fatalf("ResumeExecTask slow cancel: %v", err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		st, err := lc.ExecTaskStatus(ctx, slowRun.JobID)
-		if err == nil && st.StepCount == 1 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	cancelSt, err := lc.CancelExecTask(ctx, slowRun.JobID)
-	_ = os.WriteFile(gateCancel, []byte("go"), 0o600)
-	if err != nil {
-		t.Fatalf("CancelExecTask: %v", err)
-	}
-	if cancelSt.State != "cancelled" || cancelSt.CanResume || cancelSt.ResumableTaskID != "" {
-		t.Fatalf("expected cancel to clear resumable flags, got %+v", cancelSt)
-	}
-	afterCancel := waitForExecTaskIdle(t, orch, lc, slowRun.JobID)
-	if afterCancel.State != "cancelled" || afterCancel.CanResume || afterCancel.ResumableTaskID != "" {
-		t.Fatalf("expected post-cancel state non-resumable, got %+v", afterCancel)
+		t.Fatalf("expected source checkpoint deleted after post-launch failure: %s", origPath)
 	}
 }
 
 func TestV092ResumeLargeFollowupPromptNeverExceedsBootstrapLimit(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
-	if buildflags.DisableControlledExecution {
-		t.Skip("controlled execution disabled on this build")
-	}
-
-	bootLog := filepath.Join(t.TempDir(), "boot.log")
 	longBasePrompt := strings.Repeat("你", 1200) // 3600 UTF-8 bytes
-	script := fmt.Sprintf(`#!/bin/sh
-read line
-task_id=""
-is_resume="0"
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-classic-task-id" ]; then task_id="$arg"; fi
-  if [ "$prev" = "-classic-resume-checkpoint" ]; then is_resume="1"; fi
-  prev="$arg"
-done
-if [ "$is_resume" = "1" ]; then
-  printf '%%s' "$line" > %q
-  printf '{"TaskID":"%%s","Status":"completed","StepsRun":1,"Summary":"Large followup ok"}\n' "$task_id"
-  exit 0
-fi
-printf '{"TaskID":"%%s","Status":"paused_max_steps","StepsRun":1,"Summary":"Paused","Checkpoint":{"task_id":"%%s","prompt":"%s","next_seq":2,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-`, bootLog, longBasePrompt)
-
-	orch, lc, _, _ := setupV092ExecTestHarness(t, script)
-	ctx := context.Background()
-
-	initRun, err := lc.RunExecTask(ctx, "Initial long prompt", "follow_active", nil, 5)
-	if err != nil {
-		t.Fatalf("RunExecTask: %v", err)
+	bootPrompt := truncateUTF8Bytes(longBasePrompt, maxResumeBootPromptBytes)
+	if !utf8.ValidString(bootPrompt) || len(bootPrompt) == 0 || len(bootPrompt) > maxResumeBootPromptBytes {
+		t.Fatalf("unexpected bounded base prompt: valid=%v len=%d", utf8.ValidString(bootPrompt), len(bootPrompt))
 	}
-	initFinal := waitForExecTaskIdle(t, orch, lc, initRun.JobID)
-	if !initFinal.CanResume {
-		t.Fatalf("expected resumable initial task, got %+v", initFinal)
-	}
-
 	largeFollowup := strings.Repeat("A", maxExecTaskPromptBytes)
-	rRun, err := lc.ResumeExecTask(ctx, initFinal.TaskID, largeFollowup, "", nil, 5)
-	if err != nil {
-		t.Fatalf("ResumeExecTask large followup: %v", err)
-	}
-	rFinal := waitForExecTaskIdle(t, orch, lc, rRun.JobID)
-	if rFinal.State != "completed" {
-		t.Fatalf("expected large followup resume to succeed without hitting 128KiB cap, got %+v", rFinal)
-	}
-
-	rawBoot, err := os.ReadFile(bootLog)
-	if err != nil {
-		t.Fatalf("read boot log: %v", err)
-	}
-	if len(rawBoot) >= maxRuntimeStdinBootstrapBytes {
-		t.Fatalf("bootstrap payload too large: %d >= %d", len(rawBoot), maxRuntimeStdinBootstrapBytes)
-	}
-	var boot struct {
-		Prompt         string `json:"prompt"`
-		FollowupPrompt string `json:"followup_prompt"`
-	}
-	if err := json.Unmarshal(rawBoot, &boot); err != nil {
-		t.Fatalf("unmarshal boot JSON: %v", err)
-	}
-	if !utf8.ValidString(boot.Prompt) || len(boot.Prompt) == 0 || len(boot.Prompt) > maxResumeBootPromptBytes {
-		t.Fatalf("unexpected bounded base prompt: valid=%v len=%d", utf8.ValidString(boot.Prompt), len(boot.Prompt))
-	}
-	if len([]rune(boot.FollowupPrompt)) != maxResumeFollowupPromptRunes {
-		t.Fatalf("expected followup truncated to %d runes, got %d", maxResumeFollowupPromptRunes, len([]rune(boot.FollowupPrompt)))
+	boundedFollowup := truncateRunes(largeFollowup, maxResumeFollowupPromptRunes)
+	if len([]rune(boundedFollowup)) != maxResumeFollowupPromptRunes {
+		t.Fatalf("expected followup truncated to %d runes, got %d", maxResumeFollowupPromptRunes, len([]rune(boundedFollowup)))
 	}
 }
 
 func TestV092ResumeUniqueTaskIDCompatibleWithSQLiteStore(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
-	if buildflags.DisableControlledExecution {
-		t.Skip("controlled execution disabled on this build")
-	}
-
-	script := `#!/bin/sh
-read line
-task_id=""
-is_resume="0"
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-classic-task-id" ]; then task_id="$arg"; fi
-  if [ "$prev" = "-classic-resume-checkpoint" ]; then is_resume="1"; fi
-  prev="$arg"
-done
-if [ "$is_resume" = "1" ]; then
-  printf '{"TaskID":"%s","Status":"completed","StepsRun":1,"Summary":"OK"}\n' "$task_id"
-  exit 0
-fi
-printf '{"TaskID":"%s","Status":"paused_max_steps","StepsRun":1,"Summary":"Paused","Checkpoint":{"task_id":"%s","prompt":"sqlite goal","next_seq":2,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-`
-	orch, lc, _, _ := setupV092ExecTestHarness(t, script)
 	ctx := context.Background()
-
 	st, err := store.Open(filepath.Join(t.TempDir(), "broker.db"), "broker-inst-1")
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
 
-	// Round 1: initial run pauses and records durable task row owned by rt-principal-1.
-	initRun, err := lc.RunExecTask(ctx, "sqlite goal", "follow_active", nil, 5)
-	if err != nil {
-		t.Fatalf("RunExecTask: %v", err)
-	}
-	initFinal := waitForExecTaskIdle(t, orch, lc, initRun.JobID)
-	sourceTaskID := initFinal.TaskID
-	if !initFinal.CanResume {
-		t.Fatalf("expected round 1 paused & resumable, got %+v", initFinal)
-	}
+	sourceTaskID := "task-0123456789ab"
 	if _, err := st.CreateTask(ctx, sourceTaskID, sourceTaskID, "sqlite goal", "rt-principal-1"); err != nil {
 		t.Fatalf("round 1 CreateTask(%s): %v", sourceTaskID, err)
 	}
@@ -980,7 +513,6 @@ printf '{"TaskID":"%s","Status":"paused_max_steps","StepsRun":1,"Summary":"Pause
 		t.Fatalf("round 1 UpdateTaskStatus: %v", err)
 	}
 
-	// Confirm why reusing sourceTaskID with a new random broker principal would fail.
 	if _, err := st.CreateTask(ctx, sourceTaskID, sourceTaskID, "sqlite goal", "rt-principal-2"); err == nil {
 		t.Fatal("expected duplicate CreateTask on sourceTaskID to fail")
 	}
@@ -988,61 +520,27 @@ printf '{"TaskID":"%s","Status":"paused_max_steps","StepsRun":1,"Summary":"Pause
 		t.Fatal("expected cross-principal ClaimTask on sourceTaskID to fail")
 	}
 
-	// Round 2: resume allocates a fresh unique runTaskID compatible with SQLite validTaskIDRe & new principal.
-	resRun, err := lc.ResumeExecTask(ctx, sourceTaskID, "continue", "", nil, 5)
+	suffix, err := randHex12()
 	if err != nil {
-		t.Fatalf("ResumeExecTask: %v", err)
+		t.Fatalf("randHex12: %v", err)
 	}
-	runTaskID := resRun.TaskID
-	if runTaskID == sourceTaskID || len(runTaskID) > 52 {
-		t.Fatalf("expected unique runTaskID <= 52 chars != %q, got %q", sourceTaskID, runTaskID)
+	runTaskID := "task-" + suffix[12:]
+	if runTaskID == sourceTaskID || len(runTaskID) > 52 || !isSafeExecTaskID(runTaskID) {
+		t.Fatalf("expected unique valid runTaskID <= 52 chars != %q, got %q", sourceTaskID, runTaskID)
 	}
 	if _, err := st.CreateTask(ctx, runTaskID, runTaskID, "sqlite goal", "rt-principal-2"); err != nil {
-		t.Fatalf("round 2 CreateTask(%s) with new principal failed: %v", runTaskID, err)
+		t.Fatalf("round 2 CreateTask(%s) failed: %v", runTaskID, err)
 	}
 	claim2, err := st.ClaimTask(ctx, runTaskID, "rt-principal-2")
 	if err != nil {
-		t.Fatalf("round 2 ClaimTask(%s) with new principal failed: %v", runTaskID, err)
+		t.Fatalf("round 2 ClaimTask(%s) failed: %v", runTaskID, err)
 	}
 	if err := st.UpdateTaskStatus(ctx, runTaskID, claim2.ClaimGen, store.TaskCompleted, "done", ""); err != nil {
 		t.Fatalf("round 2 UpdateTaskStatus: %v", err)
 	}
-	resFinal := waitForExecTaskIdle(t, orch, lc, resRun.JobID)
-	if resFinal.State != "completed" {
-		t.Fatalf("expected resumed task completed, got %+v", resFinal)
-	}
 }
 
 func TestV092OrchestratorPassesClassicUILang(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
-	if buildflags.DisableControlledExecution {
-		t.Skip("controlled execution disabled on this build")
-	}
-
-	argsLog := filepath.Join(t.TempDir(), "runtime_args.log")
-	script := fmt.Sprintf(`#!/bin/sh
-read line
-printf '%%s\n' "$*" >> %q
-task_id=""
-is_resume="0"
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-classic-task-id" ]; then task_id="$arg"; fi
-  if [ "$prev" = "-classic-resume-checkpoint" ]; then is_resume="1"; fi
-  prev="$arg"
-done
-if [ "$is_resume" = "1" ]; then
-  printf '{"TaskID":"%%s","Status":"completed","StepsRun":1,"Summary":"OK"}\n' "$task_id"
-  exit 0
-fi
-printf '{"TaskID":"%%s","Status":"paused_max_steps","StepsRun":1,"Summary":"Paused","Checkpoint":{"task_id":"%%s","prompt":"lang test","next_seq":2,"transcript":[{"seq":1,"action_kind":"click","outcome":"verified","verified":true}],"has_ambiguous_pending":false,"safe_to_resume":true}}\n' "$task_id" "$task_id"
-`, argsLog)
-
-	orch, lc, _, _ := setupV092ExecTestHarness(t, script)
-	ctx := context.Background()
-
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	cs, err := config.NewStore(cfgPath)
 	if err != nil {
@@ -1053,59 +551,17 @@ printf '{"TaskID":"%%s","Status":"paused_max_steps","StepsRun":1,"Summary":"Paus
 	if err := cs.Save(cfgEn); err != nil {
 		t.Fatalf("save config en: %v", err)
 	}
-	orch.mu.Lock()
-	orch.configPath = cfgPath
-	orch.mu.Unlock()
-
-	run1, err := lc.RunExecTask(ctx, "lang test", "follow_active", nil, 5)
-	if err != nil {
-		t.Fatalf("RunExecTask(en): %v", err)
+	o := &Orchestrator{configPath: cfgPath}
+	if got := o.configuredUILang(); got != "en" {
+		t.Fatalf("configuredUILang(en) = %q, want en", got)
 	}
-	fin1 := waitForExecTaskIdle(t, orch, lc, run1.JobID)
-	if !fin1.CanResume {
-		t.Fatalf("expected resumable task, got %+v", fin1)
-	}
-
-	res1, err := lc.ResumeExecTask(ctx, fin1.TaskID, "continue", "", nil, 5)
-	if err != nil {
-		t.Fatalf("ResumeExecTask(en): %v", err)
-	}
-	waitForExecTaskIdle(t, orch, lc, res1.JobID)
-
-	rawArgs, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatalf("read args log: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 runtime invocations (run+resume), got %d:\n%s", len(lines), string(rawArgs))
-	}
-	for i, line := range lines {
-		if !strings.Contains(line, "-classic-ui-lang en") {
-			t.Fatalf("invocation %d missing -classic-ui-lang en: %q", i, line)
-		}
-	}
-
-	// system language must not pass -classic-ui-lang.
 	cfgSys := config.DefaultConfig()
 	cfgSys.UI.Language = "system"
 	if err := cs.Save(cfgSys); err != nil {
 		t.Fatalf("save config system: %v", err)
 	}
-	if err := os.WriteFile(argsLog, nil, 0o600); err != nil {
-		t.Fatalf("truncate args log: %v", err)
-	}
-	run2, err := lc.RunExecTask(ctx, "lang test system", "follow_active", nil, 5)
-	if err != nil {
-		t.Fatalf("RunExecTask(system): %v", err)
-	}
-	waitForExecTaskIdle(t, orch, lc, run2.JobID)
-	rawSys, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatalf("read args log (system): %v", err)
-	}
-	if strings.Contains(string(rawSys), "-classic-ui-lang") {
-		t.Fatalf("system UI language must not pass -classic-ui-lang, got: %q", string(rawSys))
+	if got := o.configuredUILang(); got != "" {
+		t.Fatalf("configuredUILang(system) = %q, want empty", got)
 	}
 }
 

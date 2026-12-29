@@ -3,23 +3,173 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 
+	"github.com/egoist/mygo"
+
+	"github.com/web-casa/divemakeup/internal/approvalui"
+	"github.com/web-casa/divemakeup/internal/broker"
+	"github.com/web-casa/divemakeup/internal/brokerhost"
 	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/config"
+	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/engine/tutor"
+	"github.com/web-casa/divemakeup/internal/ipc"
 	"github.com/web-casa/divemakeup/internal/launcher"
 	"github.com/web-casa/divemakeup/internal/platform"
 	"github.com/web-casa/divemakeup/internal/platform/observe"
+	"github.com/web-casa/divemakeup/internal/supervisorhost"
 	"github.com/web-casa/divemakeup/internal/telemetry"
+	"github.com/web-casa/divemakeup/internal/ui"
 )
+
+type inProcessApprovalBridge struct {
+	ctrl *approvalui.InProcessController
+}
+
+func (b inProcessApprovalBridge) ShowApproval(prompt broker.ApprovalPrompt) {
+	if b.ctrl == nil {
+		return
+	}
+	b.ctrl.ShowChallenge(ipc.ApprovalChallengePayload{
+		ChallengeID:          prompt.ChallengeID,
+		ChallengeNonce:       prompt.ChallengeNonce,
+		SessionID:            prompt.SessionID,
+		Epoch:                prompt.Epoch,
+		PrincipalID:          prompt.PrincipalID,
+		PrincipalRole:        prompt.PrincipalRole,
+		ActionID:             prompt.ActionID,
+		ActionDigest:         prompt.ActionDigest,
+		ActionKind:           prompt.ActionKind,
+		ActionTarget:         prompt.ActionTarget,
+		ProposerNote:         prompt.ProposerNote,
+		TargetWindowID:       prompt.TargetWindowID,
+		TargetAppID:          prompt.TargetAppID,
+		TargetTitle:          prompt.TargetTitle,
+		TargetX:              prompt.TargetX,
+		TargetY:              prompt.TargetY,
+		HasTarget:            prompt.HasTarget,
+		PolicyRevision:       prompt.PolicyRevision,
+		EffectiveRisk:        prompt.EffectiveRisk,
+		NeedsHand:            prompt.NeedsHand,
+		TypedEcho:            prompt.TypedEcho,
+		SensitiveRedacted:    prompt.SensitiveRedacted,
+		RequireScrollConfirm: prompt.RequireScrollConfirm,
+		Summary:              prompt.Summary,
+		Lang:                 prompt.Lang,
+		CurrentSafetyMode:    prompt.CurrentSafetyMode,
+		ExpiresAtUnix:        prompt.ExpiresAt.UTC().UnixMilli(),
+	})
+}
+
+func (b inProcessApprovalBridge) ClearChallenges() {
+	if b.ctrl != nil {
+		b.ctrl.ClearChallenges()
+	}
+}
+
+func runInProcessUI(uiCtx context.Context, start launcher.InProcessUIStart, approvalCtrl *approvalui.InProcessController, logger *slog.Logger) error {
+	uiFS := flag.NewFlagSet("dive-ui", flag.ContinueOnError)
+	uiFS.SetOutput(platform.NewSafeStderrWriter(os.Stderr))
+	uiLang := uiFS.String("lang", "", "Optional UI language override")
+	uiConfig := uiFS.String("config", "", "Optional path to config.json")
+	uiAfterTCC := uiFS.Bool("after-tcc-restart", false, "Resume macOS onboarding after Screen Recording TCC relaunch")
+	uiProvider := uiFS.String("provider", "", "Optional provider override")
+	uiSandbox := uiFS.String("sandbox", "", "Optional startup offline sandbox")
+	if err := uiFS.Parse(start.Args); err != nil {
+		return fmt.Errorf("parse in-process UI args: %w", err)
+	}
+	uiQuitCh := make(chan struct{})
+	var quitOnce sync.Once
+	closeQuit := func() { quitOnce.Do(func() { close(uiQuitCh) }) }
+	defer closeQuit()
+
+	opts := ui.DesktopAppOptions{
+		ConfigPath:            *uiConfig,
+		AfterTCCRestart:       *uiAfterTCC,
+		ProviderOverride:      *uiProvider,
+		SandboxID:             *uiSandbox,
+		LauncherTicketPath:    start.LauncherTicketPath,
+		LauncherTicketPointer: start.LauncherTicketPointer,
+		OnReadyUI: func() {
+			if approvalCtrl != nil {
+				approvalCtrl.InitOnUIThread()
+			}
+			if uiCtx != nil {
+				go func() {
+					select {
+					case <-uiCtx.Done():
+						mygo.RunOnMain(func() { mygo.App.Quit() })
+					case <-uiQuitCh:
+					}
+				}()
+			}
+		},
+		OnBeforeQuit: func() {
+			closeQuit()
+			if approvalCtrl != nil {
+				approvalCtrl.Shutdown()
+			}
+		},
+		Logger: logger,
+	}
+	if *uiLang != "" {
+		opts.Lang = ui.NormalizeLanguagePref(*uiLang)
+		opts.LangExplicit = true
+	}
+	return ui.NewDesktopAppWithOptions(opts).Run()
+}
+
+func runInternalUISubprocess(args []string) int {
+	uiFS := flag.NewFlagSet("dive-ui", flag.ContinueOnError)
+	uiFS.SetOutput(platform.NewSafeStderrWriter(os.Stderr))
+	launcherTicketFlag := uiFS.String("launcher-ticket", "", "Optional one-shot RoleUI launcher control ticket file (ADR-0004)")
+	launcherTicketPtrFlag := uiFS.String("launcher-ticket-pointer", "", "Optional non-secret pointer file for dive-launcher RoleUI control ticket (ADR-0004)")
+	uiLang := uiFS.String("lang", "", "Optional UI language override")
+	uiConfig := uiFS.String("config", "", "Optional path to config.json")
+	uiAfterTCC := uiFS.Bool("after-tcc-restart", false, "Resume macOS onboarding after Screen Recording TCC relaunch")
+	uiProvider := uiFS.String("provider", "", "Optional provider override")
+	uiSandbox := uiFS.String("sandbox", "", "Optional startup offline sandbox")
+	smokeExitFlag := uiFS.Bool("smoke-exit", false, "Run offline ProviderMock smoke verification (zero network) and exit cleanly")
+	markerFlag := uiFS.Bool("self-pollution-marker", false, "Render high-contrast self-pollution verification marker on Overlay")
+	if err := uiFS.Parse(filterLaunchArgs(args)); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	logger := slog.New(slog.NewTextHandler(platform.NewSafeStderrWriter(os.Stderr), &slog.HandlerOptions{Level: slog.LevelInfo}))
+	opts := ui.DesktopAppOptions{
+		ConfigPath:                *uiConfig,
+		AfterTCCRestart:           *uiAfterTCC,
+		ProviderOverride:          *uiProvider,
+		SandboxID:                 *uiSandbox,
+		EnableSelfPollutionMarker: *markerFlag,
+		SmokeExit:                 *smokeExitFlag,
+		LauncherTicketPath:        *launcherTicketFlag,
+		LauncherTicketPointer:     *launcherTicketPtrFlag,
+		Logger:                    logger,
+	}
+	if *uiLang != "" {
+		opts.Lang = ui.NormalizeLanguagePref(*uiLang)
+		opts.LangExplicit = true
+	}
+	if err := ui.NewDesktopAppWithOptions(opts).Run(); err != nil {
+		logger.Error("dive internal UI exited with error", "err", err)
+		return 1
+	}
+	return 0
+}
 
 // filterLaunchArgs strips legacy macOS LaunchServices process serial number flags (-psn_*)
 // so standard flag parsing never aborts .app launches (Audit P2-5).
@@ -34,14 +184,23 @@ func filterLaunchArgs(args []string) []string {
 	return out
 }
 
-// dive-launcher is the single user-facing entry point for Dive Makeup (ADR-0004).
-// It is zero-MyGo, zero-broker, and zero-sqlite:
-//   - Default mode launches ONLY read-only cmd/dive (no Accessibility/Input Monitoring prompts).
-//   - Controlled execution (dive-broker + persistent dive-approval + dive-supervisor) starts ONLY
-//     after explicit in-UI double-confirmation consent (or explicit --accept-execution-consent).
+// dive-launcher is the unified single-binary entry point for Dive Makeup (ADR-0007).
+//   - GUI mode runs the MyGo desktop UI, in-process SafetyBroker host, and reusable hidden
+//     in-process approval window in one process, spawning only lightweight --internal-supervisor.
+//   - --mcp-stdio runs zero-flag MCP over stdio with lazy --internal-approval fallback.
+//   - --internal-supervisor, --internal-approval, and --internal-ui dispatch directly before launcher flag parsing.
 func main() {
 	platform.IgnoreSIGPIPE()
 	observe.SyncDarwinSandboxEnv()
+	if len(os.Args) >= 2 && (os.Args[1] == "--internal-supervisor" || os.Args[1] == "-internal-supervisor") {
+		os.Exit(supervisorhost.RunCLI(os.Args[2:]))
+	}
+	if len(os.Args) >= 2 && (os.Args[1] == "--internal-approval" || os.Args[1] == "-internal-approval") {
+		os.Exit(approvalui.RunStandaloneCLI(os.Args[2:]))
+	}
+	if len(os.Args) >= 2 && (os.Args[1] == "--internal-ui" || os.Args[1] == "-internal-ui") {
+		os.Exit(runInternalUISubprocess(os.Args[2:]))
+	}
 	os.Exit(run())
 }
 
@@ -54,9 +213,9 @@ func run() int {
 	afterTCCFlag := fs.Bool("after-tcc-restart", false, "Resume macOS onboarding after Screen Recording TCC relaunch")
 	providerFlag := fs.String("provider", "", "Optional provider override: mock, qwen, or gemini")
 	sandboxFlag := fs.String("sandbox", "", "Optional startup offline sandbox: flyer_annotate, guide_finder, or mock_form")
-	acceptExec := fs.Bool("accept-execution-consent", false, "Explicit CLI opt-in to enable controlled execution plane (required for --mcp-stdio)")
+	acceptExec := fs.Bool("accept-execution-consent", false, "Legacy compatibility flag (no longer required for --mcp-stdio under ADR-0007)")
 	readonlyFlag := fs.Bool("readonly", false, "Force read-only Tutor mode on startup (overrides saved execution mode)")
-	mcpStdio := fs.Bool("mcp-stdio", false, "Provision a fresh RoleMCP session and serve official MCP over stdio (requires --accept-execution-consent)")
+	mcpStdio := fs.Bool("mcp-stdio", false, "Provision a fresh RoleMCP session and serve official MCP over stdio (zero-flag out of the box)")
 	printMCPConfig := fs.Bool("print-mcp-config", false, "Print ready-to-paste Claude Desktop / Cursor / Antigravity / Codex / OpenCode MCP config and exit")
 	mcpHostFlag := fs.String("mcp-host", "", "Optional MCP host format for --print-mcp-config: default, antigravity, agy, claude, cursor, codex, opencode, or all")
 	doctorFlag := fs.Bool("doctor", false, "Run read-only offline diagnostics and exit")
@@ -73,7 +232,7 @@ func run() int {
 	policyRemoveDomainFlag := fs.String("policy-remove-domain", "", "Remove a domain access policy rule from config.json and exit")
 	benchFlag := fs.Bool("bench", false, "Run deterministic local latency and precision benchmark and exit")
 	checkUpdateFlag := fs.Bool("check-update", false, "Opt-in read-only GitHub Release check (<=3s, zero telemetry, no auto-download)")
-	evalFlag := fs.Bool("eval", false, "Run deterministic offline evaluation suite via sibling dive binary and exit")
+	evalFlag := fs.Bool("eval", false, "Run deterministic offline evaluation suite in-process and exit")
 	replayTurnsFlag := fs.String("replay-turns", "", "Run offline zero-network turn-decision replay against a JSONL log/fixture file and exit")
 	replayStyleFlag := fs.String("replay-style", "", "Optional turn_style override for --replay-turns (tutor_patient or concise_fast)")
 	versionFlag := fs.Bool("version", false, "Print Dive Makeup version and exit")
@@ -94,7 +253,7 @@ func run() int {
 		}
 	})
 	if setKeySpecified {
-		return runSetKeyCLI(*setKeyFlag, fs.NArg(), *configFlag, os.Stdin, os.Stderr, execSiblingDiveSetKey)
+		return runSetKeyCLI(*setKeyFlag, fs.NArg(), *configFlag, os.Stdin, os.Stderr, inProcessSetKeyRunner(*setKeyFlag, *configFlag))
 	}
 
 	if handled, code := handleRestoreSystemCursorsArgs(*restoreCursorsFlag, os.Stderr); handled {
@@ -204,6 +363,32 @@ func run() int {
 		return 0
 	}
 
+	if *doctorFlag {
+		diagCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rep := ui.RunDoctor(diagCtx, *configFlag)
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+		if !rep.Healthy {
+			return 1
+		}
+		return 0
+	}
+
+	if *evalFlag {
+		evalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rep := ui.RunOfflineEval(evalCtx)
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+		if !rep.AllPassed {
+			return 1
+		}
+		return 0
+	}
+
 	if *printMCPConfig {
 		exe, _ := os.Executable()
 		snippet, err := launcher.MCPConfigForHost(exe, *mcpHostFlag)
@@ -215,39 +400,9 @@ func run() int {
 		return 0
 	}
 
-	if *mcpStdio && !*acceptExec {
-		fmt.Fprintln(os.Stderr, "dive-launcher: fail-closed: --mcp-stdio requires explicit --accept-execution-consent")
-		return 1
-	}
-
-	bins, err := launcher.DiscoverSiblingBinaries("")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "dive-launcher: sibling binary verification failed: %v\n", err)
-		return 1
-	}
-
-	// Delegate --doctor and --eval straight to verified read-only sibling `dive` without touching IPC/broker.
-	if *doctorFlag || *evalFlag {
-		var args []string
-		if *doctorFlag {
-			args = append(args, "-doctor")
-			if *configFlag != "" {
-				args = append(args, "-config", *configFlag)
-			}
-		} else {
-			args = append(args, "-eval")
-		}
-		cmd := exec.Command(bins.Dive, args...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
-				return ee.ExitCode()
-			}
-			fmt.Fprintf(os.Stderr, "dive-launcher: delegate failed: %v\n", err)
-			return 1
-		}
-		return 0
+	if *mcpStdio && *readonlyFlag {
+		fmt.Fprintln(os.Stderr, "dive-launcher: fail-closed: cannot combine --mcp-stdio with --readonly")
+		return 2
 	}
 
 	logger := slog.New(slog.NewTextHandler(platform.NewSafeStderrWriter(os.Stderr), &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -296,13 +451,62 @@ func run() int {
 	if stateDir == "" {
 		stateDir = strings.TrimSpace(os.Getenv("DIVE_DATA_DIR"))
 	}
-	orch, err := launcher.New(launcher.Config{
+
+	orchCfg := launcher.Config{
 		ConfigPath:               *configFlag,
 		StateDir:                 stateDir,
 		IsolateStateInRuntimeDir: *mcpStdio && stateDir == "",
 		RequireHealthyTakeover:   true,
 		Logger:                   logger,
-	})
+	}
+
+	var liveBroker atomic.Pointer[brokerhost.HostedBroker]
+	var approvalCtrl *approvalui.InProcessController
+	if !*mcpStdio {
+		approvalCtrl = approvalui.NewInProcessController(approvalui.InProcessCallbacks{
+			SubmitDecision: func(callCtx context.Context, dec approvalui.InProcessDecision) error {
+				hb := liveBroker.Load()
+				if hb == nil {
+					return errors.New("broker not initialized")
+				}
+				_, err := hb.SubmitApprovalInProcess(callCtx, broker.ApprovalSubmission{
+					ChallengeID:        dec.ChallengeID,
+					ChallengeNonce:     dec.ChallengeNonce,
+					Epoch:              dec.Epoch,
+					Approved:           dec.Approved,
+					SetSafetyMode:      dec.SetSafetyMode,
+					Origin:             broker.ApprovalOrigin(dec.Origin),
+					AllowAppForSession: dec.AllowAppForSession,
+					SubmittedAt:        dec.SubmittedAt,
+				})
+				return err
+			},
+			ReportWindowBounds: func(_ string, _ uint64, rect domain.Rect) {
+				if hb := liveBroker.Load(); hb != nil {
+					hb.SetApprovalWindowLogicalBounds(rect)
+				}
+			},
+			ReportPointerEdge: func(pressed bool) {
+				if hb := liveBroker.Load(); hb != nil {
+					hb.NotifyApprovalPointerEdge(pressed)
+				}
+			},
+			ReportWindowFocusedChallenge: func(challengeID string, epoch uint64, focused bool) {
+				if hb := liveBroker.Load(); hb != nil {
+					hb.SetApprovalWindowFocusedForChallenge(challengeID, epoch, focused)
+				}
+			},
+		}, logger)
+		orchCfg.InProcessApproval = inProcessApprovalBridge{ctrl: approvalCtrl}
+		orchCfg.OnExecutionReady = func(hb *brokerhost.HostedBroker) {
+			liveBroker.Store(hb)
+		}
+		orchCfg.InProcessUIRunner = func(uiCtx context.Context, start launcher.InProcessUIStart) error {
+			return runInProcessUI(uiCtx, start, approvalCtrl, logger)
+		}
+	}
+
+	orch, err := launcher.New(orchCfg)
 	if err != nil {
 		logger.Error("failed to initialize dive-launcher orchestrator", "err", err)
 		return 1
@@ -310,7 +514,7 @@ func run() int {
 	defer func() { _ = orch.Close(context.Background()) }()
 
 	if *mcpStdio {
-		if err := orch.RunMCPStdioWithTier(ctx, *acceptExec, initialTier); err != nil {
+		if err := orch.RunMCPStdioWithTier(ctx, true, initialTier); err != nil {
 			logger.Error("mcp stdio session exited with error", "err", err)
 			return 1
 		}

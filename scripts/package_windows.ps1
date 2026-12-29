@@ -66,7 +66,7 @@ $ImportedCertThumbprint = $null
 try {
     Write-Host "=== Packaging Dive Makeup $Version ($BundleMode, MSIX=$MsixVersion) for windows/$Arch (CGO_ENABLED=0) ==="
 
-    if (-not (Test-Path "packaging/assets/StoreLogo.png") -or -not (Test-Path "packaging/assets/AppIcon.ico") -or -not (Test-Path "cmd/dive/rsrc_windows_$Arch.syso") -or -not (Test-Path "cmd/dive-launcher/rsrc_windows_$Arch.syso") -or -not (Test-Path "cmd/dive-approval/rsrc_windows_$Arch.syso")) {
+    if (-not (Test-Path "packaging/assets/StoreLogo.png") -or -not (Test-Path "packaging/assets/AppIcon.ico") -or -not (Test-Path "cmd/dive-launcher/rsrc_windows_$Arch.syso")) {
         & $GoBin run ./scripts/gen_icons.go
         if ($LASTEXITCODE -ne 0) { throw "gen_icons failed" }
     }
@@ -137,9 +137,8 @@ try {
     $env:GOARCH = $Arch
 
     $GuiLdFlags = "-s -w -H=windowsgui -X github.com/web-casa/divemakeup/internal/launcher.Version=$Version -X github.com/web-casa/divemakeup/internal/ui.AppVersion=$Version"
-    $CliLdFlags = "-s -w -X github.com/web-casa/divemakeup/internal/launcher.Version=$Version -X github.com/web-casa/divemakeup/internal/ui.AppVersion=$Version"
 
-    $AllBins = @("dive", "dive-approval", "dive-launcher", "dive-broker", "dive-supervisor", "dive-runtime", "dive-mcp")
+    $AllBins = @("dive-launcher")
     if (-not [string]::IsNullOrWhiteSpace($SignedBinDir)) {
         if (-not (Test-Path $SignedBinDir)) {
             throw "-SignedBinDir path '$SignedBinDir' does not exist"
@@ -153,16 +152,9 @@ try {
             Copy-Item $srcExe (Join-Path $StageDir "$bin.exe") -Force
         }
     } else {
-        foreach ($bin in @("dive", "dive-approval", "dive-launcher")) {
-            Write-Host "  -> building ./cmd/$bin (windows/$Arch, windowsgui)"
-            & $GoBin build -trimpath -ldflags="$GuiLdFlags" -o (Join-Path $StageDir "$bin.exe") "./cmd/$bin"
-            if ($LASTEXITCODE -ne 0) { throw "build $bin failed" }
-        }
-        foreach ($bin in @("dive-broker", "dive-supervisor", "dive-runtime", "dive-mcp")) {
-            Write-Host "  -> building ./cmd/$bin (windows/$Arch)"
-            & $GoBin build -trimpath -ldflags="$CliLdFlags" -o (Join-Path $StageDir "$bin.exe") "./cmd/$bin"
-            if ($LASTEXITCODE -ne 0) { throw "build $bin failed" }
-        }
+        Write-Host "  -> building ./cmd/dive-launcher (windows/$Arch, windowsgui)"
+        & $GoBin build -trimpath -ldflags="$GuiLdFlags" -o (Join-Path $StageDir "dive-launcher.exe") "./cmd/dive-launcher"
+        if ($LASTEXITCODE -ne 0) { throw "build dive-launcher failed" }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($UnsignedBinOutDir)) {
@@ -170,7 +162,7 @@ try {
         foreach ($bin in $AllBins) {
             Copy-Item (Join-Path $StageDir "$bin.exe") (Join-Path $UnsignedBinOutDir "$bin.exe") -Force
         }
-        Write-Host "  -> Exported 7 unsigned Windows binaries to $UnsignedBinOutDir"
+        Write-Host "  -> Exported $($AllBins.Count) unsigned Windows binary (dive-launcher.exe) to $UnsignedBinOutDir"
         if ($BuildOnly) {
             return
         }
@@ -178,7 +170,7 @@ try {
         throw "-BuildOnly requires -UnsignedBinOutDir"
     }
 
-    # Codex 7.3 P1: Sign & verify ALL 7 EXEs BEFORE archiving into Portable ZIP or MSIX!
+    # Codex 7.3 P1: Sign & verify dive-launcher.exe BEFORE archiving into Portable ZIP or MSIX!
     if ($HasSignCert -and [string]::IsNullOrWhiteSpace($SignedBinDir)) {
         foreach ($bin in $AllBins) {
             $exePath = Join-Path $StageDir "$bin.exe"

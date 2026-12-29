@@ -813,7 +813,7 @@ func TestWave11ObserveTokenStoreRedactionAndConcurrentDoubleSpend(t *testing.T) 
 	emptyWinID.Store(false)
 
 	// Token store single-use, PrincipalID binding, TTL, stale envelope, and capacity checks.
-	store := NewObserveTokenStore(30*time.Second, 2, nowFn)
+	store := NewObserveTokenStore(ObserveTokenTTL, 2, nowFn)
 	t1, err := store.Issue("mcp-1", domain.RoleMCP, "sess-obs", 1, 1, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -845,16 +845,25 @@ func TestWave11ObserveTokenStoreRedactionAndConcurrentDoubleSpend(t *testing.T) 
 	if wins.Load() != 1 {
 		t.Fatalf("expected strictly 1 winner on concurrent token consume, got %d", wins.Load())
 	}
-	// Stale revision rejected and consumed.
+	// Stale display revision rejected and consumed.
 	if err := store.Consume(t2, "mcp-1", domain.RoleMCP, "sess-obs", 1, 2, 1); !errors.Is(err, ErrObserveTokenStale) {
 		t.Fatalf("expected ErrObserveTokenStale, got %v", err)
 	}
-	// Expiry > 30s rejected.
+	// Benign targetRev increment within 5m TTL succeeds.
+	tBenign, err := store.Issue("mcp-1", domain.RoleMCP, "sess-obs", 1, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advance(4 * time.Minute)
+	if err := store.Consume(tBenign, "mcp-1", domain.RoleMCP, "sess-obs", 1, 1, 4); err != nil {
+		t.Fatalf("expected benign targetRev increment within 5m TTL to succeed, got %v", err)
+	}
+	// Expiry > 5m rejected.
 	t3, err := store.Issue("mcp-1", domain.RoleMCP, "sess-obs", 1, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	advance(31 * time.Second)
+	advance(5*time.Minute + time.Second)
 	if err := store.Consume(t3, "mcp-1", domain.RoleMCP, "sess-obs", 1, 1, 1); !errors.Is(err, ErrObserveTokenExpired) {
 		t.Fatalf("expected ErrObserveTokenExpired, got %v", err)
 	}

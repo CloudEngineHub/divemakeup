@@ -1,0 +1,789 @@
+package mygoadapter
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/plugins/audiocapture"
+
+	"github.com/web-casa/divemakeup/internal/media"
+)
+
+type fixedSampleStream struct {
+	format  audiocapture.Format
+	sample  float32
+	chunks  int
+	sent    int
+	delay   time.Duration
+	failErr error
+	onRead  func()
+	closed  atomic.Bool
+}
+
+func (s *fixedSampleStream) Format() audiocapture.Format { return s.format }
+func (s *fixedSampleStream) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+func (s *fixedSampleStream) Read(dst []float32) (int, error) {
+	if s.closed.Load() {
+		return 0, io.EOF
+	}
+	if s.failErr != nil {
+		return 0, s.failErr
+	}
+	if s.chunks > 0 && s.sent >= s.chunks {
+		return 0, io.EOF
+	}
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	n := min(len(dst), 320)
+	for i := 0; i < n; i++ {
+		dst[i] = s.sample
+	}
+	s.sent++
+	if s.onRead != nil {
+		s.onRead()
+	}
+	return n, nil
+}
+
+func TestSaturateAddAndSystemRingBuffer(t *testing.T) {
+	if got := saturateAddPCM16(20000, 20000); got != 32767 {
+		t.Fatalf("positive clamp got %d, want 32767", got)
+	}
+	if got := saturateAddPCM16(-20000, -20000); got != -32768 {
+		t.Fatalf("negative clamp got %d, want -32768", got)
+	}
+	if got := saturateAddPCM16(1234, -234); got != 1000 {
+		t.Fatalf("normal sum got %d, want 1000", got)
+	}
+
+	// Verify bounded ring buffer retains the newest cap samples in FIFO order and mixes with saturation.
+	mc := &MicCapturer{
+		sysBuf: make([]int16, 4),
+	}
+	// Push 6 samples -> oldest 2 (0.1, 0.2) dropped, keeping [0.3, 0.7, -0.7, 0.0].
+	mc.pushSystemSamples([]float32{0.1, 0.2, 0.3, 0.7, -0.7, 0.0})
+	if mc.sysLen != 4 {
+		t.Fatalf("sysLen = %d, want 4", mc.sysLen)
+	}
+	dst := make([]byte, 8)
+	micInputs := []int16{1000, 20000, -20000, 500}
+	for i, s := range micInputs {
+		binary.LittleEndian.PutUint16(dst[i*2:i*2+2], uint16(s))
+	}
+	mc.mixWithSystemSamples(dst, 4)
+
+	want0 := saturateAddPCM16(1000, float32ToInt16Sample(0.3))
+	want1 := int16(32767)  // 20000 + ~22937 saturates
+	want2 := int16(-32768) // -20000 + ~-22937 saturates
+	want3 := int16(500)    // 500 + 0
+	wants := []int16{want0, want1, want2, want3}
+	for i, w := range wants {
+		got := int16(binary.LittleEndian.Uint16(dst[i*2 : i*2+2]))
+		if got != w {
+			t.Fatalf("sample[%d] = %d, want %d", i, got, w)
+		}
+	}
+	if mc.sysLen != 0 {
+		t.Fatalf("expected sysLen=0 after pop, got %d", mc.sysLen)
+	}
+}
+
+func TestMicCapturerIncludeSystemAudioMixingAndDegradation(t *testing.T) {
+	// 1. DeviceID smuggling MUST remain rejected even with IncludeSystemAudio=true.
+	smuggleBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.1, chunks: 1}, nil
+		},
+	)
+	if _, err := NewMicCapturer(MicOptions{
+		DeviceID:           "system",
+		IncludeSystemAudio: true,
+		Backend:            smuggleBackend,
+	}); !errors.Is(err, ErrDisallowedAudioDevice) {
+		t.Fatalf("expected ErrDisallowedAudioDevice for DeviceID=system even with IncludeSystemAudio=true, got %v", err)
+	}
+
+	if !systemAudioAllowedOnBuild() {
+		// Store builds MUST ignore IncludeSystemAudio and keep SystemAudio=false.
+		var sawSys atomic.Bool
+		storeBackend := audiocapture.NewFakeBackend(
+			[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+			func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				if req.SystemAudio {
+					sawSys.Store(true)
+				}
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.25, chunks: 2}, nil
+			},
+		)
+		mc, err := NewMicCapturer(MicOptions{
+			SampleRate:         16000,
+			FrameDuration:      20 * time.Millisecond,
+			IncludeSystemAudio: true,
+			Backend:            storeBackend,
+		})
+		if err != nil {
+			t.Fatalf("store NewMicCapturer failed: %v", err)
+		}
+		defer mc.Close()
+		if err := mc.Start(1); err != nil {
+			t.Fatalf("store Start failed: %v", err)
+		}
+		select {
+		case <-mc.Frames():
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for store mic frame")
+		}
+		if sawSys.Load() {
+			t.Fatal("store build must NEVER open SystemAudio stream")
+		}
+		return
+	}
+
+	// 2. Direct build: mic (+0.6) + system (+0.6) saturates to 32767.
+	var micOpens, sysOpens atomic.Int32
+	var sysClosed, micClosed atomic.Bool
+	sysStream := &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.6, chunks: 20, delay: 2 * time.Millisecond}
+	micStream := &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.6, chunks: 10, delay: 10 * time.Millisecond}
+	mixBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				sysOpens.Add(1)
+				return sysStream, nil
+			}
+			micOpens.Add(1)
+			return micStream, nil
+		},
+	)
+	mc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            mixBackend,
+	})
+	if err != nil {
+		t.Fatalf("NewMicCapturer mix failed: %v", err)
+	}
+	if err := mc.Start(2); err != nil {
+		t.Fatalf("Start(2): %v", err)
+	}
+	if micOpens.Load() != 1 || sysOpens.Load() != 1 {
+		t.Fatalf("expected 1 mic open and 1 sys open after Start, got mic=%d sys=%d", micOpens.Load(), sysOpens.Load())
+	}
+
+	var sawSaturated bool
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < 6 && !sawSaturated; i++ {
+		select {
+		case fr := <-mc.Frames():
+			if fr.Epoch != 2 || len(fr.PCM16) != 640 {
+				t.Fatalf("unexpected frame: epoch=%d len=%d", fr.Epoch, len(fr.PCM16))
+			}
+			for j := 0; j < len(fr.PCM16); j += 2 {
+				v := int16(binary.LittleEndian.Uint16(fr.PCM16[j : j+2]))
+				if v >= 32760 {
+					sawSaturated = true
+					break
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for mixed frame")
+		}
+	}
+	if !sawSaturated {
+		t.Fatal("expected mixed mic(+0.6)+system(+0.6) PCM16 frame to saturate near 32767")
+	}
+	if _, err := mc.StopAndCommit(); err != nil {
+		t.Fatalf("StopAndCommit: %v", err)
+	}
+	if err := mc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	sysClosed.Store(sysStream.closed.Load())
+	micClosed.Store(micStream.closed.Load())
+	if !sysClosed.Load() || !micClosed.Load() {
+		t.Fatalf("expected both streams closed, got micClosed=%v sysClosed=%v", micClosed.Load(), sysClosed.Load())
+	}
+
+	// 3. Direct build: graceful degradation when system loopback fails to open on Start.
+	noticeCh := make(chan error, 1)
+	degradeBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				return nil, errors.New("system audio permission denied")
+			}
+			return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.25, chunks: 3}, nil
+		},
+	)
+	dmc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            degradeBackend,
+		OnSystemAudioNotice: func(err error) {
+			select {
+			case noticeCh <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected graceful degrade when system loopback open fails, got %v", err)
+	}
+	defer dmc.Close()
+	if err := dmc.Start(3); err != nil {
+		t.Fatalf("degraded Start(3): %v", err)
+	}
+	select {
+	case <-noticeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected OnSystemAudioNotice to fire on loopback open failure")
+	}
+	dmc.WaitCallbacks()
+	select {
+	case fr := <-dmc.Frames():
+		if fr.Epoch != 3 || len(fr.PCM16) != 640 || media.PCM16RMSLevel(fr.PCM16) < 0.20 {
+			t.Fatalf("unexpected degraded mic frame: epoch=%d len=%d rms=%.4f", fr.Epoch, len(fr.PCM16), media.PCM16RMSLevel(fr.PCM16))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for degraded mic-only frame")
+	}
+
+	// 4. Direct build: mic-less fallback (system-audio-only mode when mic open fails on Start).
+	sysOnlyBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if !req.SystemAudio {
+				return nil, errors.New("no microphone device available")
+			}
+			return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.3, chunks: 3}, nil
+		},
+	)
+	smc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            sysOnlyBackend,
+	})
+	if err != nil {
+		t.Fatalf("expected system-audio-only fallback when mic open fails, got %v", err)
+	}
+	defer smc.Close()
+	if err := smc.Start(4); err != nil {
+		t.Fatalf("sysOnly Start(4): %v", err)
+	}
+	if !smc.sysOnly.Load() {
+		t.Fatal("expected sysOnly=true in mic-less fallback after Start")
+	}
+	select {
+	case fr := <-smc.Frames():
+		if fr.Epoch != 4 || len(fr.PCM16) != 640 || media.PCM16RMSLevel(fr.PCM16) < 0.25 {
+			t.Fatalf("unexpected sysOnly frame: epoch=%d len=%d rms=%.4f", fr.Epoch, len(fr.PCM16), media.PCM16RMSLevel(fr.PCM16))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sysOnly frame")
+	}
+	if _, err := smc.StopAndCommit(); err != nil {
+		t.Fatalf("sysOnly StopAndCommit: %v", err)
+	}
+
+	// 5. Direct build: runtime system-audio error degrades cleanly without stopping mic.
+	runtimeNotice := make(chan error, 1)
+	runtimeBackend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, failErr: errors.New("tap revoked")}, nil
+			}
+			return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.25, chunks: 5, delay: 5 * time.Millisecond}, nil
+		},
+	)
+	rmc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            runtimeBackend,
+		OnSystemAudioNotice: func(err error) {
+			select {
+			case runtimeNotice <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("runtime degrade NewMicCapturer: %v", err)
+	}
+	defer rmc.Close()
+	if err := rmc.Start(5); err != nil {
+		t.Fatalf("runtime degrade Start(5): %v", err)
+	}
+	select {
+	case <-runtimeNotice:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected runtime OnSystemAudioNotice")
+	}
+	select {
+	case fr := <-rmc.Frames():
+		if fr.Epoch != 5 || len(fr.PCM16) != 640 {
+			t.Fatalf("unexpected post-degrade mic frame: epoch=%d len=%d", fr.Epoch, len(fr.PCM16))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected mic frames to continue after runtime system-audio error")
+	}
+	rmc.WaitCallbacks()
+}
+
+func TestMicCapturerLiveSetIncludeSystemAudioAndJitterCap(t *testing.T) {
+	if got := systemJitterBufferCap(16000, 20*time.Millisecond); got != 3200 {
+		t.Fatalf("systemJitterBufferCap(16000, 20ms) = %d, want 3200 (200ms)", got)
+	}
+	if !systemAudioAllowedOnBuild() {
+		mc, err := NewMicCapturer(MicOptions{
+			SampleRate:         16000,
+			FrameDuration:      20 * time.Millisecond,
+			IncludeSystemAudio: false,
+			Backend: audiocapture.NewFakeBackend(
+				[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+				func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+					if req.SystemAudio {
+						t.Fatal("store build must never open system audio stream")
+					}
+					return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.1, chunks: 5}, nil
+				},
+			),
+		})
+		if err != nil {
+			t.Fatalf("store NewMicCapturer: %v", err)
+		}
+		defer mc.Close()
+		mc.SetIncludeSystemAudio(true)
+		if mc.includeSystemAudio.Load() {
+			t.Fatal("store build SetIncludeSystemAudio(true) must stay false")
+		}
+		return
+	}
+
+	var sysClosed atomic.Bool
+	var sysOpens atomic.Int32
+	backend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				sysOpens.Add(1)
+				return &closeTrackStream{
+					inner:  &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.6, chunks: 1000, delay: 2 * time.Millisecond},
+					closed: &sysClosed,
+				}, nil
+			}
+			return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.1, chunks: 1000, delay: 4 * time.Millisecond}, nil
+		},
+	)
+	mc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend:            backend,
+	})
+	if err != nil {
+		t.Fatalf("NewMicCapturer: %v", err)
+	}
+	defer mc.Close()
+
+	mc.sysMu.Lock()
+	bufCap := len(mc.sysBuf)
+	mc.sysMu.Unlock()
+	if bufCap > 16000/5 {
+		t.Fatalf("sysBuf capacity = %d, want <= %d (200ms)", bufCap, 16000/5)
+	}
+
+	if err := mc.Start(1); err != nil {
+		t.Fatalf("Start(1): %v", err)
+	}
+	// Confirm at least one mixed frame contains elevated RMS from system audio (+0.6) over mic (+0.1).
+	var sawMixed bool
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < 10 && !sawMixed; i++ {
+		select {
+		case fr := <-mc.Frames():
+			if fr.RMS > 0.35 {
+				sawMixed = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for mixed frame")
+		}
+	}
+	if !sawMixed {
+		t.Fatal("expected mixed mic(+0.1)+system(+0.6) frame with RMS > 0.35")
+	}
+
+	// Pre-seed residual buffer and toggle OFF live while running.
+	mc.pushSystemSamples([]float32{0.8, 0.8, 0.8})
+	mc.SetIncludeSystemAudio(false)
+
+	mc.sysMu.Lock()
+	remLen := mc.sysLen
+	mc.sysMu.Unlock()
+	if remLen != 0 {
+		t.Fatalf("sysLen after live SetIncludeSystemAudio(false) = %d, want 0", remLen)
+	}
+	if !sysClosed.Load() {
+		t.Fatal("expected system audio stream to be closed on live SetIncludeSystemAudio(false)")
+	}
+	// Drain any frames already queued before SetIncludeSystemAudio(false), then verify subsequent frames are mic-only (~0.1).
+	mc.drainQueue()
+	select {
+	case fr := <-mc.Frames():
+		if fr.RMS > 0.2 {
+			t.Fatalf("expected mic-only frame after live disable (RMS <= 0.2), got RMS=%.4f", fr.RMS)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-disable mic-only frame")
+	}
+
+	// Toggle back ON live while running -> opens a second system stream and resumes mixing.
+	sysClosed.Store(false)
+	mc.SetIncludeSystemAudio(true)
+	if sysOpens.Load() < 2 {
+		t.Fatalf("expected live SetIncludeSystemAudio(true) to reopen system stream, opens=%d", sysOpens.Load())
+	}
+	var sawResumed bool
+	deadline = time.After(2 * time.Second)
+	for i := 0; i < 15 && !sawResumed; i++ {
+		select {
+		case fr := <-mc.Frames():
+			if fr.RMS > 0.35 {
+				sawResumed = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for resumed mixed frame")
+		}
+	}
+	if !sawResumed {
+		t.Fatal("expected resumed mixed frame (RMS > 0.35) after live SetIncludeSystemAudio(true)")
+	}
+}
+
+type closeTrackStream struct {
+	inner  *fixedSampleStream
+	closed *atomic.Bool
+}
+
+func (c *closeTrackStream) Format() audiocapture.Format { return c.inner.Format() }
+func (c *closeTrackStream) Read(dst []float32) (int, error) {
+	return c.inner.Read(dst)
+}
+func (c *closeTrackStream) Close() error {
+	c.closed.Store(true)
+	return c.inner.Close()
+}
+
+func TestMicCapturerRecoverTransientResetsSysBuf(t *testing.T) {
+	var opens atomic.Int32
+	backend := audiocapture.NewFakeBackend(
+		[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+		func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+			if req.SystemAudio {
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.0, chunks: 100, delay: 10 * time.Millisecond}, nil
+			}
+			opens.Add(1)
+			return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.05, chunks: 100, delay: 10 * time.Millisecond}, nil
+		},
+	)
+	mc, err := NewMicCapturer(MicOptions{
+		SampleRate:       16000,
+		FrameDuration:    20 * time.Millisecond,
+		RecoveryBackoffs: []time.Duration{1 * time.Millisecond},
+		Backend:          backend,
+	})
+	if err != nil {
+		t.Fatalf("NewMicCapturer: %v", err)
+	}
+	defer mc.Close()
+	if err := mc.Start(7); err != nil {
+		t.Fatalf("Start(7): %v", err)
+	}
+	mc.sysMu.Lock()
+	mc.sysBuf = make([]int16, 3200)
+	mc.sysMu.Unlock()
+	mc.pushSystemSamples([]float32{0.5, 0.5, 0.5, 0.5})
+	mc.sysMu.Lock()
+	before := mc.sysLen
+	mc.sysMu.Unlock()
+	if before != 4 {
+		t.Fatalf("expected seeded sysLen=4, got %d", before)
+	}
+
+	mc.onRecorderError(errors.New("AUDCLNT_E_DEVICE_INVALIDATED"))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mc.Stats().RecoveredCount >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if mc.Stats().RecoveredCount < 1 {
+		t.Fatalf("expected transient recovery to succeed, stats=%+v opens=%d", mc.Stats(), opens.Load())
+	}
+	mc.sysMu.Lock()
+	after := mc.sysLen
+	mc.sysMu.Unlock()
+	if after != 0 {
+		t.Fatalf("expected sysBuf reset on transient recovery (sysLen=0), got %d", after)
+	}
+}
+
+func TestMicCapturerIsSysOnly(t *testing.T) {
+	normalMC, err := NewMicCapturer(MicOptions{
+		SampleRate:    16000,
+		FrameDuration: 20 * time.Millisecond,
+		Backend: audiocapture.NewFakeBackend(
+			[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+			func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.1, chunks: 2}, nil
+			},
+		),
+	})
+	if err != nil {
+		t.Fatalf("normal NewMicCapturer: %v", err)
+	}
+	defer normalMC.Close()
+	if normalMC.IsSysOnly() {
+		t.Fatal("normal mic capturer must report IsSysOnly() == false")
+	}
+	if !systemAudioAllowedOnBuild() {
+		return
+	}
+	sysOnlyMC, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend: audiocapture.NewFakeBackend(
+			[]audiocapture.Device{},
+			func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				if !req.SystemAudio {
+					return nil, errors.New("no microphone device")
+				}
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.2, chunks: 2}, nil
+			},
+		),
+	})
+	if err != nil {
+		t.Fatalf("sysOnly NewMicCapturer: %v", err)
+	}
+	defer sysOnlyMC.Close()
+	if err := sysOnlyMC.Start(1); err != nil {
+		t.Fatalf("sysOnly Start(1): %v", err)
+	}
+	if !sysOnlyMC.IsSysOnly() {
+		t.Fatal("mic-less fallback capturer must report IsSysOnly() == true after Start")
+	}
+}
+
+func TestMicCapturerDisableSystemAudioDrainsFramesAndHandlesNoAudioSource(t *testing.T) {
+	// Empty capturer with neither mic nor system recorder must fail closed with ErrNoAudioSource.
+	framer, err := media.NewPCMFramer(16000, 1, 20*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewPCMFramer: %v", err)
+	}
+	emptyMC := &MicCapturer{
+		opts:    MicOptions{SampleRate: 16000, FrameDuration: 20 * time.Millisecond},
+		framer:  framer,
+		frameCh: make(chan MicFrame, 4),
+	}
+	if err := emptyMC.Start(1); !errors.Is(err, ErrNoAudioSource) {
+		t.Fatalf("expected ErrNoAudioSource when no audio source is available, got %v", err)
+	}
+	if emptyMC.Stats().ActiveEpoch != 0 || emptyMC.IsSysOnly() {
+		t.Fatalf("expected reset epoch/sysOnly after ErrNoAudioSource, stats=%+v sysOnly=%v", emptyMC.Stats(), emptyMC.IsSysOnly())
+	}
+
+	if !systemAudioAllowedOnBuild() {
+		return
+	}
+
+	// 1. Disabling system audio while running in mic+system mode drains queued frames and resets framer.
+	mc, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend: audiocapture.NewFakeBackend(
+			[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+			func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				if req.SystemAudio {
+					return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.7, chunks: 1000, delay: 4 * time.Millisecond}, nil
+				}
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.05, chunks: 1000, delay: 4 * time.Millisecond}, nil
+			},
+		),
+	})
+	if err != nil {
+		t.Fatalf("NewMicCapturer mix: %v", err)
+	}
+	defer mc.Close()
+	if err := mc.Start(1); err != nil {
+		t.Fatalf("Start(1): %v", err)
+	}
+	// Seed a stale mixed frame into frameCh and partial samples into framer.
+	mc.frameCh <- MicFrame{Epoch: 1, PCM16: make([]byte, 640), RMS: 0.8}
+	mc.framerMu.Lock()
+	mc.framer.PushFloat32([]float32{0.9, 0.9, 0.9}, func([]byte) {})
+	mc.framerMu.Unlock()
+	mc.SetIncludeSystemAudio(false)
+
+	if len(mc.frameCh) != 0 {
+		t.Fatalf("expected queued frames drained on SetIncludeSystemAudio(false), got len=%d", len(mc.frameCh))
+	}
+	mc.sysMu.Lock()
+	sysLen := mc.sysLen
+	mc.sysMu.Unlock()
+	if sysLen != 0 || mc.sysRecPtr.Load() != nil || mc.IsSysOnly() {
+		t.Fatalf("expected sys buffer/recorder/sysOnly cleared, sysLen=%d sysRec=%v sysOnly=%v", sysLen, mc.sysRecPtr.Load(), mc.IsSysOnly())
+	}
+
+	// 2. Idle sysOnly with no mic -> SetIncludeSystemAudio(false) clears sysOnly and subsequent Start fails closed.
+	idleSysOnly, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		Backend: audiocapture.NewFakeBackend(
+			[]audiocapture.Device{},
+			func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				if !req.SystemAudio {
+					return nil, errors.New("no microphone device")
+				}
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.3, chunks: 10}, nil
+			},
+		),
+	})
+	if err != nil {
+		t.Fatalf("idle sysOnly NewMicCapturer: %v", err)
+	}
+	defer idleSysOnly.Close()
+	if err := idleSysOnly.Start(2); err != nil {
+		t.Fatalf("idle sysOnly Start(2): %v", err)
+	}
+	if !idleSysOnly.IsSysOnly() {
+		t.Fatal("expected sysOnly=true after Start(2)")
+	}
+	if _, err := idleSysOnly.StopAndCommit(); err != nil {
+		t.Fatalf("idle sysOnly StopAndCommit: %v", err)
+	}
+	idleSysOnly.SetIncludeSystemAudio(false)
+	if idleSysOnly.IsSysOnly() || idleSysOnly.sysRecPtr.Load() != nil {
+		t.Fatalf("expected sysOnly cleared after disable, sysOnly=%v sysRec=%v", idleSysOnly.IsSysOnly(), idleSysOnly.sysRecPtr.Load())
+	}
+	if err := idleSysOnly.Start(2); err == nil {
+		t.Fatal("expected Start error after disabling sysOnly with no mic")
+	}
+	if idleSysOnly.Stats().ActiveEpoch != 0 || idleSysOnly.IsSysOnly() {
+		t.Fatalf("expected stopped state after failed restart, stats=%+v sysOnly=%v", idleSysOnly.Stats(), idleSysOnly.IsSysOnly())
+	}
+
+	// 3. Running sysOnly with no mic -> SetIncludeSystemAudio(false) triggers terminal error and clears state.
+	errCh := make(chan error, 1)
+	runSysOnly, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		OnError: func(err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		},
+		Backend: audiocapture.NewFakeBackend(
+			[]audiocapture.Device{},
+			func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				if !req.SystemAudio {
+					return nil, errors.New("no microphone device")
+				}
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.3, chunks: 100, delay: 4 * time.Millisecond}, nil
+			},
+		),
+	})
+	if err != nil {
+		t.Fatalf("running sysOnly NewMicCapturer: %v", err)
+	}
+	defer runSysOnly.Close()
+	if err := runSysOnly.Start(3); err != nil {
+		t.Fatalf("running sysOnly Start(3): %v", err)
+	}
+	runSysOnly.SetIncludeSystemAudio(false)
+	select {
+	case gotErr := <-errCh:
+		if gotErr == nil {
+			t.Fatal("expected non-nil terminal error via OnError")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnError when disabling sysOnly with no mic")
+	}
+	if runSysOnly.Stats().ActiveEpoch != 0 || runSysOnly.IsSysOnly() || runSysOnly.sysRecPtr.Load() != nil {
+		t.Fatalf("expected stopped state after terminal error, stats=%+v sysOnly=%v sysRec=%v", runSysOnly.Stats(), runSysOnly.IsSysOnly(), runSysOnly.sysRecPtr.Load())
+	}
+	runSysOnly.WaitCallbacks()
+
+	// 4. Running sysOnly where a microphone becomes available on disable -> starts mic seamlessly.
+	var allowMic atomic.Bool
+	var micErrCh = make(chan error, 1)
+	handoffMC, err := NewMicCapturer(MicOptions{
+		SampleRate:         16000,
+		FrameDuration:      20 * time.Millisecond,
+		IncludeSystemAudio: true,
+		OnError: func(err error) {
+			select {
+			case micErrCh <- err:
+			default:
+			}
+		},
+		Backend: audiocapture.NewFakeBackend(
+			[]audiocapture.Device{{ID: "mic-1", Name: "Mic", Kind: audiocapture.KindMicrophone, Channels: 1, SampleRate: 16000, IsDefault: true}},
+			func(req audiocapture.StreamRequest) (audiocapture.Stream, error) {
+				if req.SystemAudio {
+					return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.6, chunks: 100, delay: 4 * time.Millisecond}, nil
+				}
+				if !allowMic.Load() {
+					return nil, errors.New("mic temporarily absent")
+				}
+				return &fixedSampleStream{format: audiocapture.PresetSpeech, sample: 0.12, chunks: 100, delay: 4 * time.Millisecond}, nil
+			},
+		),
+	})
+	if err != nil {
+		t.Fatalf("handoff NewMicCapturer: %v", err)
+	}
+	defer handoffMC.Close()
+	if err := handoffMC.Start(4); err != nil {
+		t.Fatalf("handoff Start(4): %v", err)
+	}
+	if !handoffMC.IsSysOnly() {
+		t.Fatal("expected initial sysOnly=true")
+	}
+	allowMic.Store(true)
+	handoffMC.SetIncludeSystemAudio(false)
+	if handoffMC.IsSysOnly() {
+		t.Fatal("expected sysOnly=false after mic handoff")
+	}
+	select {
+	case fr := <-handoffMC.Frames():
+		if fr.Epoch != 4 || fr.RMS > 0.25 {
+			t.Fatalf("expected mic-only frame after handoff (epoch=4, RMS<=0.25), got epoch=%d RMS=%.4f", fr.Epoch, fr.RMS)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mic frame after sysOnly->mic handoff")
+	}
+	select {
+	case e := <-micErrCh:
+		t.Fatalf("unexpected terminal error during sysOnly->mic handoff: %v", e)
+	default:
+	}
+}

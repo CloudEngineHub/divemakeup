@@ -214,10 +214,30 @@ func renderAINotConnectedCard(state *QuickInputState, rad RadiusSpec) {
 	})
 }
 
+// hasActiveDirectCLIBridge reports whether a Direct-build CLI subscription bridge is configured
+// and authorized (Tier-2 bridges require explicit CLIBridgeTier2OptIn).
+func hasActiveDirectCLIBridge(cfg config.Config) bool {
+	if buildflags.IsStoreBuild() {
+		return false
+	}
+	kind := cfg.Planner.CLIBridge
+	if kind == "" || kind == config.CLIBridgeNone {
+		return false
+	}
+	if kind.IsTier2() && !cfg.Planner.CLIBridgeTier2OptIn {
+		return false
+	}
+	return true
+}
+
 // aiNotConnected reports whether a question typed or spoken now would only reach the offline
 // practice provider. Questions asked while the practice window is open are practice.
 func (a *DesktopApp) aiNotConnected() bool {
 	if a == nil || a.Core == nil || a.sandboxVisible.Load() {
+		return false
+	}
+	cfg := a.Core.Config()
+	if hasActiveDirectCLIBridge(cfg) {
 		return false
 	}
 	if pol, active := a.Core.ActivePolicy(); active && a.Core.ActiveSandboxID() == "" {
@@ -225,17 +245,15 @@ func (a *DesktopApp) aiNotConnected() bool {
 			return false
 		}
 		if a.isExecModeActive() {
-			cfg := a.Core.Config()
-			return !cfg.Planner.Enabled && (cfg.Planner.CLIBridge == "" || cfg.Planner.CLIBridge == config.CLIBridgeNone)
+			return !cfg.Planner.Enabled
 		}
 		return true
 	}
-	cfg := a.Core.Config()
 	if cfg.Provider.Active != config.ProviderMock {
 		return false
 	}
 	if a.isExecModeActive() {
-		return !cfg.Planner.Enabled && (cfg.Planner.CLIBridge == "" || cfg.Planner.CLIBridge == config.CLIBridgeNone)
+		return !cfg.Planner.Enabled
 	}
 	return true
 }

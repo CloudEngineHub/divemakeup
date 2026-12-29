@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/web-casa/divemakeup/internal/buildflags"
 )
 
 var pathLocks sync.Map // clean absolute path -> *sync.Mutex
@@ -297,6 +299,7 @@ func (s *Store) Update(mutator func(*Config) error) (Config, error) {
 	if err := mutator(&cfg); err != nil {
 		return Config{}, err
 	}
+	sanitizeStoreBuildConfig(&cfg)
 	data, err := marshalConfigFile(cfg)
 	if err != nil {
 		return Config{}, err
@@ -316,7 +319,19 @@ func (s *Store) Update(mutator func(*Config) error) (Config, error) {
 	return cfg.Clone(), nil
 }
 
+// sanitizeStoreBuildConfig forces store-prohibited capabilities off in MAS and MSStore builds
+// so persisted or in-memory configs stay strictly microphone-only.
+func sanitizeStoreBuildConfig(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	if buildflags.IsStoreBuild() {
+		cfg.Audio.SystemAudioEnabled = false
+	}
+}
+
 func marshalConfigFile(cfg Config) ([]byte, error) {
+	sanitizeStoreBuildConfig(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -405,6 +420,7 @@ func ParseStrictJSON(raw []byte) (Config, error) {
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return Config{}, fmt.Errorf("%w: trailing json content", ErrInvalidConfig)
 	}
+	sanitizeStoreBuildConfig(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}

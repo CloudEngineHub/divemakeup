@@ -84,24 +84,24 @@
 <details>
 <summary><strong>安全架构与设计记录</strong></summary>
 
-Dive Makeup 将原生 GPU 界面与 **Zero-MyGo 纯 Go 核心**按 7 个独立进程硬隔离。界面进程 `cmd/dive` 不链接任何键鼠写入或数据库代码，所有受控写入均受系统级进程身份校验、HMAC-SHA256 IPC、实时物理接管守护与独立审批弹窗保护。
+Dive Makeup 将原生 GPU 界面与 **Zero-MyGo 纯 Go 核心**按职责硬隔离。自 `v0.11.0`（`ADR-0007`）起，Direct 与 Microsoft Store 构建合并为**单个统一 `dive-launcher` 可执行文件**（约 34–37 MB），通过 `--internal-supervisor` / `--internal-approval` / `--mcp-stdio` 承担各隔离角色；Mac App Store 的 `cmd/dive` 目标仍严格保持 `0-SPI` 只读，不链接任何键鼠写入、Broker、执行器或 SQLite 代码。所有受控写入均受系统级进程身份校验、HMAC-SHA256 IPC、实时物理接管守护与独立 `internal/approvalui` 审批通道保护。
 
 <p align="center">
   <img src="./docs/assets/readme/zh/architecture.svg" width="100%" alt="Dive Makeup 多进程纵深安全隔离架构" />
 </p>
 
-| 进程 | 职责 | 硬性隔离门禁 |
+| 组件 | 职责 | 硬性隔离门禁 |
 | :--- | :--- | :--- |
-| `cmd/dive-launcher` | 统一 `.app` / MSIX / Linux 入口与进程编排 | Zero-MyGo、零 Broker/执行器/SQLite |
-| `cmd/dive` | 原生 GPU 界面（悬浮岛、任务面板、控制中心、画圈白板） | ADR-0002/0004 只读白名单、零写入依赖 |
-| `cmd/dive-broker` | `SafetyBroker`、HMAC IPC、执行器、`ActionJournal`、SQLite WAL | Zero-MyGo、Fail-Closed 接管与目标校验 |
-| `cmd/dive-approval` | 极简独立审批窗（仅允许 350ms 物理点击确认） | 零 DSL/UI/Broker/Store 依赖 |
-| `cmd/dive-supervisor` | Broker 看门狗与崩溃键鼠状态安全释放 | Zero-MyGo |
-| `cmd/dive-runtime` | 实时语音 + 经典双引擎规划器与 CLI 订阅桥接 | Zero-MyGo、零 Broker/执行器/Store |
-| `cmd/dive-mcp` | 官方 Go MCP 2.0 服务端（`stdio` + 本地 HTTP/SSE） | Zero-MyGo、Observe-First 护栏 |
+| `cmd/dive-launcher` | 统一 `.app` / MSIX / Linux 单二进制入口与编排（`--internal-supervisor`、`--internal-approval`、`--mcp-stdio`） | 集成以下隔离包；MAS `cmd/dive` 保持零写入链接 |
+| `cmd/dive` | Mac App Store / M1 只读原生 GPU 界面（悬浮岛、任务面板、控制中心、画圈白板） | ADR-0002/0004 只读白名单、`0-SPI` MAS 目标、零写入依赖 |
+| `internal/brokerhost` | `SafetyBroker`、HMAC IPC、执行器、`ActionJournal`、SQLite WAL | Zero-MyGo、Fail-Closed 接管与目标校验 |
+| `internal/approvalui` | 极简独立审批窗（`120ms` 防误触点击或 `CmdOrCtrl+Enter` 确认） | 零 DSL/UI/Broker/Store 依赖 |
+| `internal/supervisorhost` | Broker 看门狗与崩溃键鼠状态安全释放 | Zero-MyGo |
+| `internal/runtimehost` | 实时语音 + 经典双引擎规划器与 CLI 订阅桥接 | Zero-MyGo、零 Broker/执行器/Store |
+| `internal/mcphost` | 官方 Go MCP 2.0 服务端（`stdio` + 本地 HTTP/SSE） | Zero-MyGo、Observe-First 护栏 |
 
 - **设计与文档**：[Skydive-Arena 真机评测](docs/SKYDIVE_ARENA_BENCHMARK.zh-CN.md) · [设计规范](docs/DESIGN.md) · [产品概览](PRODUCT.md) · [更新日志](CHANGELOG.md) · [路线图](docs/ROADMAP.md) · [QA 与真机验证](qa/README.md)
-- **架构决策（ADR）**：[ADR-0001](docs/adr/0001-architecture-baseline.md) · [ADR-0002](docs/adr/0002-m1-readonly-boundaries.md) · [ADR-0003](docs/adr/0003-m15-controlled-execution.md) · [ADR-0004](docs/adr/0004-unified-launcher-roleui-ipc.md) · [ADR-0005](docs/adr/0005-m15-optional-accessibility-boundaries.md) · [ADR-0006](docs/adr/0006-cli-subscription-bridge-trust-boundary.md)
+- **架构决策（ADR）**：[ADR-0001](docs/adr/0001-architecture-baseline.md) · [ADR-0002](docs/adr/0002-m1-readonly-boundaries.md) · [ADR-0003](docs/adr/0003-m15-controlled-execution.md) · [ADR-0004](docs/adr/0004-unified-launcher-roleui-ipc.md) · [ADR-0005](docs/adr/0005-m15-optional-accessibility-boundaries.md) · [ADR-0006](docs/adr/0006-cli-subscription-bridge-trust-boundary.md) · [ADR-0007](docs/adr/0007-v0110-unified-single-binary-and-ux-first-safety.md)
 - **合规与透明**：[代码签名政策](docs/CODE_SIGNING_POLICY.md) · [隐私政策](https://dive.makeup/zh/privacy) · [支持中心](https://dive.makeup/zh/support) · [Apache-2.0 许可证](LICENSE)
 
 [安全策略](./SECURITY.md)
@@ -112,7 +112,7 @@ Dive Makeup 将原生 GPU 界面与 **Zero-MyGo 纯 Go 核心**按 7 个独立�
 
 - **云端实时语音**：通义千问、Gemini、OpenAI、豆包、MOSS 等。OpenRouter、硅基流动、OpenCode Go 这类平台，一个密钥可用多个模型。
 - **本地零费用**：内置 `llama-server`，或 Ollama、LM Studio、Lemonade、oMLX。
-- **用已有的订阅**：桥接 Codex、OpenCode、Claude Code 等命令行工具（只做引导，不代操作）。
+- **用已有的订阅**：Direct 构建支持桥接 Claude Code、Codex、OpenCode、Pi 等命令行工具进行完整桌面操作与屏幕问答（不支持视觉输入时自动回退纯文本）。
 - **给其他智能体用**：提供 MCP 2.0 服务（`stdio` 或 HTTP）。
 
 <details open>
@@ -153,8 +153,8 @@ Dive Makeup 将原生 GPU 界面与 **Zero-MyGo 纯 Go 核心**按 7 个独立�
 需安装 **Go 1.27.5**（`GOTOOLCHAIN=local`），统一通过 `dive-launcher` 启动：
 
 ```bash
-# 编译全部 7 个协作进程并启动（自动跟随系统语言）
-go build -o bin/ ./cmd/...
+# 编译统一 dive-launcher 单二进制并启动（自动跟随系统语言）
+go build -o bin/dive-launcher ./cmd/dive-launcher
 ./bin/dive-launcher --lang zh
 
 # 一键输出 MCP 2.0 配置（支持 antigravity | claude | cursor | codex | opencode | all）
@@ -180,9 +180,9 @@ make bench
 make visual-offline
 
 # 本地复现安装包构建
-VERSION=0.10.2 ARCH=arm64 ./scripts/package_macos.sh
-VERSION=0.10.2 ARCH=amd64 ./scripts/package_windows.sh
-VERSION=0.10.2 ARCH=amd64 ./scripts/package_linux.sh
+VERSION=0.11.0 ARCH=arm64 ./scripts/package_macos.sh
+VERSION=0.11.0 ARCH=amd64 ./scripts/package_windows.sh
+VERSION=0.11.0 ARCH=amd64 ./scripts/package_linux.sh
 ```
 
 </details>

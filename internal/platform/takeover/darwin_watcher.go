@@ -203,7 +203,8 @@ func darwinEventTapThunk(_ uintptr, evType uint32, event uintptr, userInfo uintp
 		if kc == kDarwinKeyEscape {
 			st.emit(rawInputEvent{kind: rawEscapeDown, sourceTag: tag, isRepeat: isRepeat, detail: "darwin Esc key"})
 		} else if !isRepeat {
-			st.emit(rawInputEvent{kind: rawKeyDown, sourceTag: tag, detail: "darwin physical key"})
+			isApprovalKey := kc == 36 || kc == 76 || kc == 55 || kc == 54 || kc == 59 || kc == 62 || kc == 56 || kc == 60
+			st.emit(rawInputEvent{kind: rawKeyDown, sourceTag: tag, isApprovalKey: isApprovalKey, detail: "darwin physical key"})
 		}
 
 	case kCGEventKeyUp:

@@ -83,7 +83,21 @@ func TestParseEvdevEventsAndWatcherSignals(t *testing.T) {
 		t.Fatalf("expected rawMouseWheel, got %+v ok=%v", evWheel, ok)
 	}
 
-	// 6. EV_SYN (SYN_REPORT) ignored; SYN_DROPPED detected.
+	// 6. Approval shortcut keys tagged isApprovalKey=true; regular keys ('a', Space) false.
+	for _, code := range []uint16{28, 96, 29, 97, 42, 54, 125, 126} {
+		evKey, ok := parseEvdevEvent(encodeEvdevEvent(evKey, code, 1))
+		if !ok || evKey.kind != rawKeyDown || !evKey.isApprovalKey {
+			t.Fatalf("expected approval key code=%d to set isApprovalKey=true, got %+v ok=%v", code, evKey, ok)
+		}
+	}
+	for _, code := range []uint16{30, 57} {
+		evKey, ok := parseEvdevEvent(encodeEvdevEvent(evKey, code, 1))
+		if !ok || evKey.kind != rawKeyDown || evKey.isApprovalKey {
+			t.Fatalf("expected non-approval key code=%d to set isApprovalKey=false, got %+v ok=%v", code, evKey, ok)
+		}
+	}
+
+	// 7. EV_SYN (SYN_REPORT) ignored; SYN_DROPPED detected.
 	if _, ok := parseEvdevEvent(encodeEvdevEvent(evSyn, 0, 0)); ok {
 		t.Fatal("EV_SYN must be ignored")
 	}

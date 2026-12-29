@@ -89,3 +89,65 @@ func TestValidateOpenAppTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestIsTerminalAppTarget(t *testing.T) {
+	terminals := []string{
+		"Terminal",
+		"com.apple.Terminal",
+		"iTerm2",
+		"com.googlecode.iterm2",
+		"kitty.desktop",
+		"org.wezfurlong.wezterm.desktop",
+		"Alacritty.desktop",
+		"org.gnome.Console.desktop",
+		"gnome-console",
+		"PowerShell",
+		"pwsh.exe",
+		"cmd.exe",
+		"wt.exe",
+		"wsl.exe",
+		"bash",
+		"zsh",
+		"fish",
+	}
+	for _, a := range terminals {
+		if !IsTerminalAppTarget(a) {
+			t.Fatalf("IsTerminalAppTarget(%q) = false, want true", a)
+		}
+	}
+
+	nonTerminals := []string{
+		"Safari",
+		"System Settings",
+		"System Settings Privacy & Security",
+		"1Password",
+		"Bitwarden",
+		"com.bitwarden.desktop",
+		"KeePass",
+		"org.keepassxc.KeePassXC.desktop",
+		"LastPass",
+		"Dashlane",
+		"Keychain Access",
+		"Keychain Terminal",
+		"1Password Terminal",
+		"regedit",
+		"regedit.exe",
+		"Registry Editor",
+		"mmc",
+		"gpedit",
+		"Task Manager",
+		"Activity Monitor",
+		"Disk Utility",
+		"Script Editor",
+		"AppleScript",
+		"Automator",
+		"Shortcuts",
+		"/bin/sh",
+		"",
+	}
+	for _, a := range nonTerminals {
+		if IsTerminalAppTarget(a) {
+			t.Fatalf("IsTerminalAppTarget(%q) = true, want false", a)
+		}
+	}
+}

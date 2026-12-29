@@ -3,6 +3,7 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -21,8 +22,8 @@ import (
 )
 
 func TestMCPServerVersionAndOpenURLAppField(t *testing.T) {
-	if mcpserver.ServerVersion != "0.10.2" {
-		t.Fatalf("expected ServerVersion 0.10.2, got %q", mcpserver.ServerVersion)
+	if mcpserver.ServerVersion != "0.11.0" {
+		t.Fatalf("expected ServerVersion 0.11.0, got %q", mcpserver.ServerVersion)
 	}
 
 	var mu sync.Mutex
@@ -172,6 +173,9 @@ func TestMCPProposeActionScrollSchemaDocumentsDirection(t *testing.T) {
 }
 
 type recordingMCPBackend struct {
+	onAcquireLease func(sessionID string) (ipc.LeaseResponse, error)
+	onReleaseLease func(ctx context.Context) (ipc.LeaseResponse, error)
+	onObserve      func(req ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error)
 	onPropose      func(domain.ActionProposal) (domain.ActionResult, error)
 	onActionResult func(string) (ipc.ActionResultResponse, error)
 }
@@ -179,13 +183,22 @@ type recordingMCPBackend struct {
 func (b *recordingMCPBackend) Status(context.Context) (ipc.BrokerStatusResponse, error) {
 	return ipc.BrokerStatusResponse{}, nil
 }
-func (b *recordingMCPBackend) Observe(context.Context, ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+func (b *recordingMCPBackend) Observe(_ context.Context, req ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+	if b.onObserve != nil {
+		return b.onObserve(req)
+	}
 	return ipc.BrokerObserveResponse{}, nil
 }
-func (b *recordingMCPBackend) AcquireLease(context.Context, string) (ipc.LeaseResponse, error) {
+func (b *recordingMCPBackend) AcquireLease(_ context.Context, sessionID string) (ipc.LeaseResponse, error) {
+	if b.onAcquireLease != nil {
+		return b.onAcquireLease(sessionID)
+	}
 	return ipc.LeaseResponse{}, nil
 }
-func (b *recordingMCPBackend) ReleaseLease(context.Context) (ipc.LeaseResponse, error) {
+func (b *recordingMCPBackend) ReleaseLease(ctx context.Context) (ipc.LeaseResponse, error) {
+	if b.onReleaseLease != nil {
+		return b.onReleaseLease(ctx)
+	}
 	return ipc.LeaseResponse{}, nil
 }
 func (b *recordingMCPBackend) ProposeAction(_ context.Context, p domain.ActionProposal) (domain.ActionResult, error) {
@@ -681,5 +694,388 @@ func TestV0101Issue42ActionResultToolRoundTripAndValidation(t *testing.T) {
 	}
 	if out.ActionID != "act-42" || out.State != "finished" || out.Outcome != "rejected" || out.Epoch != 7 || !strings.Contains(out.Reason, "local target patch drifted") {
 		t.Fatalf("unexpected ActionResultOutput: %+v", out)
+	}
+}
+
+func TestV0110ProposeActionSingleCallAutoFieldsAndFailClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu         sync.Mutex
+		leaseCalls int
+		obsCalls   []ipc.BrokerObserveRequest
+		gotProps   []domain.ActionProposal
+		nextObs    = ipc.BrokerObserveResponse{ObservationID: "obs-auto-1", Redacted: false}
+		leaseResp  = ipc.LeaseResponse{Acquired: true, SessionID: "sess-auto-1", Epoch: 12}
+		leaseErr   error
+	)
+	backend := &recordingMCPBackend{
+		onAcquireLease: func(_ string) (ipc.LeaseResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			leaseCalls++
+			return leaseResp, leaseErr
+		},
+		onObserve: func(req ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			obsCalls = append(obsCalls, req)
+			return nextObs, nil
+		},
+		onPropose: func(p domain.ActionProposal) (domain.ActionResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			gotProps = append(gotProps, p)
+			return domain.ActionResult{ActionID: p.ActionID, Epoch: p.Epoch, Outcome: domain.OutcomeVerified}, nil
+		},
+	}
+
+	srv, err := mcpserver.NewServer(backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srvT, clT := mcp.NewInMemoryTransports()
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx, srvT) }()
+	cli := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, nil)
+	session, err := cli.Connect(ctx, clT, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-done
+	}()
+
+	// Schema check: only "kind" must be required.
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, tool := range listed.Tools {
+		if tool.Name != "divemakeup_propose_action" {
+			continue
+		}
+		raw, _ := json.Marshal(tool.InputSchema)
+		var schema map[string]any
+		_ = json.Unmarshal(raw, &schema)
+		reqRaw, _ := schema["required"].([]any)
+		var reqFields []string
+		for _, v := range reqRaw {
+			if s, ok := v.(string); ok {
+				reqFields = append(reqFields, s)
+			}
+		}
+		if len(reqFields) != 1 || reqFields[0] != "kind" {
+			t.Fatalf("expected only [kind] required on divemakeup_propose_action, got %v", reqFields)
+		}
+	}
+
+	// 1. 1-call open_url with only kind + text.
+	res1, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "open_url", "text": "https://example.com"},
+	})
+	if err != nil || res1 == nil || res1.IsError {
+		t.Fatalf("1-call open_url failed: res=%+v err=%v", res1, err)
+	}
+
+	// 2. 1-call click with only kind + x,y.
+	res2, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 120, "y": 240},
+	})
+	if err != nil || res2 == nil || res2.IsError {
+		t.Fatalf("1-call click failed: res=%+v err=%v", res2, err)
+	}
+
+	// 3. Explicit IDs bypass AcquireLease and Observe completely.
+	res3, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "divemakeup_propose_action",
+		Arguments: map[string]any{
+			"action_id":      "explicit-1",
+			"session_id":     "explicit-sess",
+			"epoch":          99,
+			"observation_id": "explicit-obs",
+			"kind":           "move",
+			"x":              5,
+			"y":              6,
+		},
+	})
+	if err != nil || res3 == nil || res3.IsError {
+		t.Fatalf("explicit propose failed: res=%+v err=%v", res3, err)
+	}
+
+	mu.Lock()
+	if leaseCalls != 2 || len(obsCalls) != 2 || len(gotProps) != 3 {
+		mu.Unlock()
+		t.Fatalf("unexpected call counts: lease=%d obs=%d propose=%d", leaseCalls, len(obsCalls), len(gotProps))
+	}
+	if obsCalls[0].IncludeImage || obsCalls[1].IncludeImage {
+		mu.Unlock()
+		t.Fatalf("auto-observe must request IncludeImage=false, got %+v", obsCalls)
+	}
+	for i := 0; i < 2; i++ {
+		if !strings.HasPrefix(gotProps[i].ActionID, "mcp-act-") || len(gotProps[i].ActionID) != len("mcp-act-")+12 {
+			mu.Unlock()
+			t.Fatalf("prop[%d] unexpected auto action_id: %q", i, gotProps[i].ActionID)
+		}
+		if gotProps[i].SessionID != "sess-auto-1" || gotProps[i].Epoch != 12 || gotProps[i].ObservationID != "obs-auto-1" {
+			mu.Unlock()
+			t.Fatalf("prop[%d] unexpected auto binding: %+v", i, gotProps[i])
+		}
+	}
+	if gotProps[0].ActionID == gotProps[1].ActionID {
+		mu.Unlock()
+		t.Fatalf("expected unique auto-generated action_ids, both %q", gotProps[0].ActionID)
+	}
+	if gotProps[2].ActionID != "explicit-1" || gotProps[2].SessionID != "explicit-sess" || gotProps[2].Epoch != 99 || gotProps[2].ObservationID != "explicit-obs" {
+		mu.Unlock()
+		t.Fatalf("explicit proposal mutated: %+v", gotProps[2])
+	}
+	// 4. Redacted observation MUST fail closed without calling ProposeAction.
+	nextObs = ipc.BrokerObserveResponse{ObservationID: "obs-redacted", Redacted: true}
+	mu.Unlock()
+
+	resRed, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	})
+	if err == nil && (resRed == nil || !resRed.IsError) {
+		t.Fatalf("expected redacted observation to fail closed, got res=%+v err=%v", resRed, err)
+	}
+
+	// 5. Empty observation_id MUST fail closed without calling ProposeAction.
+	mu.Lock()
+	nextObs = ipc.BrokerObserveResponse{ObservationID: "", Redacted: false}
+	mu.Unlock()
+	resEmptyObs, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	})
+	if err == nil && (resEmptyObs == nil || !resEmptyObs.IsError) {
+		t.Fatalf("expected empty observation_id to fail closed, got res=%+v err=%v", resEmptyObs, err)
+	}
+
+	// 6. Lease acquisition failure MUST fail closed without calling Observe or ProposeAction.
+	mu.Lock()
+	obsCountBefore := len(obsCalls)
+	leaseResp = ipc.LeaseResponse{Acquired: false}
+	mu.Unlock()
+	resNoLease, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	})
+	if err == nil && (resNoLease == nil || !resNoLease.IsError) {
+		t.Fatalf("expected unacquired lease to fail closed, got res=%+v err=%v", resNoLease, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotProps) != 3 {
+		t.Fatalf("fail-closed cases must NOT invoke ProposeAction, got %d proposals", len(gotProps))
+	}
+	if len(obsCalls) != obsCountBefore {
+		t.Fatalf("failed lease must NOT invoke Observe, obs before=%d after=%d", obsCountBefore, len(obsCalls))
+	}
+}
+
+func TestV0110ProposeActionAutoLeaseReleaseAndIdempotencySchema(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		releaseCalls   int
+		lastReleaseErr error
+		lastHasDeadln  bool
+		obsResp        ipc.BrokerObserveResponse
+		obsErr         error
+		propResp       domain.ActionResult
+		propErr        error
+		leaseResp      = ipc.LeaseResponse{Acquired: true, SessionID: "sess-rel-1", Epoch: 5}
+	)
+	backend := &recordingMCPBackend{
+		onAcquireLease: func(_ string) (ipc.LeaseResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return leaseResp, nil
+		},
+		onReleaseLease: func(relCtx context.Context) (ipc.LeaseResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			releaseCalls++
+			lastReleaseErr = relCtx.Err()
+			_, lastHasDeadln = relCtx.Deadline()
+			return ipc.LeaseResponse{}, nil
+		},
+		onObserve: func(_ ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return obsResp, obsErr
+		},
+		onPropose: func(p domain.ActionProposal) (domain.ActionResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			r := propResp
+			r.ActionID = p.ActionID
+			r.Epoch = p.Epoch
+			return r, propErr
+		},
+	}
+
+	srv, err := mcpserver.NewServer(backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srvT, clT := mcp.NewInMemoryTransports()
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx, srvT) }()
+	cli := mcp.NewClient(&mcp.Implementation{Name: "test-host", Version: "1.0.0"}, nil)
+	session, err := cli.Connect(ctx, clT, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-done
+	}()
+
+	// Schema check: action_id documents reusing action_id for idempotency on retries.
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var actionIDDesc string
+	for _, tool := range listed.Tools {
+		if tool.Name != "divemakeup_propose_action" {
+			continue
+		}
+		raw, _ := json.Marshal(tool.InputSchema)
+		var schema map[string]any
+		_ = json.Unmarshal(raw, &schema)
+		props, _ := schema["properties"].(map[string]any)
+		aid, _ := props["action_id"].(map[string]any)
+		actionIDDesc, _ = aid["description"].(string)
+	}
+	if !strings.Contains(strings.ToLower(actionIDDesc), "reuse") || !strings.Contains(strings.ToLower(actionIDDesc), "idempotency") {
+		t.Fatalf("action_id schema missing retry idempotency guidance: %q", actionIDDesc)
+	}
+
+	getReleases := func() (int, error, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return releaseCalls, lastReleaseErr, lastHasDeadln
+	}
+
+	// 1. Terminal non-approval success releases auto-acquired lease with detached deadline context.
+	mu.Lock()
+	obsResp, obsErr = ipc.BrokerObserveResponse{ObservationID: "obs-1"}, nil
+	propResp, propErr = domain.ActionResult{Outcome: domain.OutcomeVerified, ApprovalRequired: false}, nil
+	mu.Unlock()
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "open_url", "text": "https://example.com"},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("1-call terminal success failed: res=%+v err=%v", res, err)
+	}
+	if n, rErr, hasDL := getReleases(); n != 1 || rErr != nil || !hasDL {
+		t.Fatalf("expected 1 detached-deadline ReleaseLease after terminal success, got n=%d err=%v hasDL=%v", n, rErr, hasDL)
+	}
+
+	// 2. Observe redacted releases auto-acquired lease.
+	mu.Lock()
+	obsResp, obsErr = ipc.BrokerObserveResponse{ObservationID: "obs-red", Redacted: true}, nil
+	mu.Unlock()
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	}); err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected error on redacted observe, got res=%+v", res)
+	}
+	if n, _, _ := getReleases(); n != 2 {
+		t.Fatalf("expected ReleaseLease after redacted observe (count 2), got %d", n)
+	}
+
+	// 3. Observe error releases auto-acquired lease.
+	mu.Lock()
+	obsResp, obsErr = ipc.BrokerObserveResponse{}, errors.New("capture failed")
+	mu.Unlock()
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	}); err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected error on observe failure, got res=%+v", res)
+	}
+	if n, _, _ := getReleases(); n != 3 {
+		t.Fatalf("expected ReleaseLease after observe error (count 3), got %d", n)
+	}
+
+	// 4. Empty observation_id releases auto-acquired lease.
+	mu.Lock()
+	obsResp, obsErr = ipc.BrokerObserveResponse{ObservationID: "  "}, nil
+	mu.Unlock()
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	}); err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected error on empty observation_id, got res=%+v", res)
+	}
+	if n, _, _ := getReleases(); n != 4 {
+		t.Fatalf("expected ReleaseLease after empty observation_id (count 4), got %d", n)
+	}
+
+	// 5. ProposeAction error releases auto-acquired lease.
+	mu.Lock()
+	obsResp, obsErr = ipc.BrokerObserveResponse{ObservationID: "obs-ok"}, nil
+	propResp, propErr = domain.ActionResult{}, errors.New("broker rejected")
+	mu.Unlock()
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	}); err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected error on ProposeAction failure, got res=%+v", res)
+	}
+	if n, _, _ := getReleases(); n != 5 {
+		t.Fatalf("expected ReleaseLease after ProposeAction error (count 5), got %d", n)
+	}
+
+	// 6. ApprovalRequired=true MUST keep auto-acquired lease held while awaiting approval.
+	mu.Lock()
+	obsResp, obsErr = ipc.BrokerObserveResponse{ObservationID: "obs-app"}, nil
+	propResp, propErr = domain.ActionResult{Outcome: domain.OutcomeNotStarted, ApprovalRequired: true, ChallengeID: "ch-1"}, nil
+	mu.Unlock()
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 10, "y": 20},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("approval-required call failed: res=%+v err=%v", res, err)
+	}
+	if n, _, _ := getReleases(); n != 5 {
+		t.Fatalf("approval-required call MUST NOT release lease prematurely (want 5), got %d", n)
+	}
+
+	// 7. Explicit caller-held lease MUST NOT be released by divemakeup_propose_action.
+	mu.Lock()
+	propResp, propErr = domain.ActionResult{Outcome: domain.OutcomeVerified, ApprovalRequired: false}, nil
+	mu.Unlock()
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "divemakeup_propose_action",
+		Arguments: map[string]any{
+			"session_id":     "explicit-sess",
+			"epoch":          9,
+			"observation_id": "explicit-obs",
+			"kind":           "move",
+			"x":              1,
+			"y":              2,
+		},
+	}); err != nil || res == nil || res.IsError {
+		t.Fatalf("explicit-lease call failed: res=%+v err=%v", res, err)
+	}
+	if n, _, _ := getReleases(); n != 5 {
+		t.Fatalf("explicit-lease call MUST NOT release caller lease (want 5), got %d", n)
 	}
 }

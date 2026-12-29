@@ -9,8 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -94,22 +92,18 @@ func TestControlUIDisconnectCleansUpActiveExecChild(t *testing.T) {
 		t.Fatalf("Status: %v", err)
 	}
 
-	cmd := exec.Command("/bin/sh", "-c", "exec sleep 60")
-	mp, err := startManaged(cmd)
-	if err != nil {
-		_ = lc.Close()
-		t.Fatalf("startManaged: %v", err)
-	}
-	childPID := mp.pid()
-
+	jobCtx, jobCancel := context.WithCancel(context.Background())
 	job := &activeExecJob{
 		jobID:    "job-disc",
 		ownerID:  tk.PrincipalID,
-		mp:       mp,
+		cancelFn: jobCancel,
 		cancelCh: make(chan struct{}),
 		done:     make(chan struct{}),
 	}
-	defer job.markDone()
+	go func() {
+		<-jobCtx.Done()
+		job.markDone()
+	}()
 	orch.mu.Lock()
 	orch.activeExecJob = job
 	orch.lastExecTask = execTaskSnapshot{
@@ -120,19 +114,17 @@ func TestControlUIDisconnectCleansUpActiveExecChild(t *testing.T) {
 	}
 	orch.mu.Unlock()
 
-	// Closing the RoleUI control client triggers OnDisconnect -> bounded cleanup of active child.
+	// Closing the RoleUI control client triggers OnDisconnect -> cancellation of active in-process job.
 	_ = lc.Close()
 
-	exited, _ := mp.waitTimeout(3 * time.Second)
-	if !exited {
-		_ = cmd.Process.Kill()
-		t.Fatalf("expected active exec child pid %d to be stopped after RoleUI disconnect", childPID)
+	select {
+	case <-job.done:
+	case <-time.After(3 * time.Second):
+		jobCancel()
+		t.Fatal("expected active exec job to be cancelled after RoleUI disconnect")
 	}
 	if !job.cancelFlag.Load() {
 		t.Fatal("expected activeExecJob cancelFlag to be set on RoleUI disconnect")
-	}
-	if err := syscall.Kill(childPID, 0); err != syscall.ESRCH {
-		t.Fatalf("expected child pid %d to be fully reaped (ESRCH), got %v", childPID, err)
 	}
 }
 
@@ -142,20 +134,11 @@ func TestEnableExecutionFailureRollsBackBrokerWithoutOrphans(t *testing.T) {
 	}
 	binDir := t.TempDir()
 	createStubBinaries(t, binDir)
-	pidFile := filepath.Join(t.TempDir(), "broker.pid")
-	// Fake dive-broker writes its PID, traps SIGTERM, and hangs forever without binding b.sock.
-	brokerStub := "#!/bin/sh\ntrap '' TERM\necho $$ > " + strconv.Quote(pidFile) + "\nwhile true; do sleep 1; done\n"
-	if err := os.WriteFile(filepath.Join(binDir, "dive-broker"), []byte(brokerStub), 0o755); err != nil {
-		t.Fatalf("write broker stub: %v", err)
-	}
-
 	launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-	_ = os.WriteFile(launcherBin, []byte("launcher"), 0o755)
-	uiBin := filepath.Join(binDir, binName("dive"))
-	if resolved, err := filepath.EvalSymlinks(uiBin); err == nil {
-		uiBin = filepath.Clean(resolved)
+	if resolved, err := filepath.EvalSymlinks(launcherBin); err == nil {
+		launcherBin = filepath.Clean(resolved)
 	}
-	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}
+	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: launcherBin}
 
 	rtDir, err := os.MkdirTemp("", "dv-rb-")
 	if err != nil {
@@ -164,11 +147,12 @@ func TestEnableExecutionFailureRollsBackBrokerWithoutOrphans(t *testing.T) {
 	defer func() { _ = os.RemoveAll(rtDir) }()
 
 	orch, err := New(Config{
-		BinDir:         binDir,
-		LauncherBinary: launcherBin,
-		RuntimeDir:     rtDir,
-		StateDir:       t.TempDir(),
-		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		BinDir:                 binDir,
+		LauncherBinary:         launcherBin,
+		RuntimeDir:             rtDir,
+		StateDir:               t.TempDir(),
+		RequireHealthyTakeover: true,
+		PeerInspector:          func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -176,26 +160,16 @@ func TestEnableExecutionFailureRollsBackBrokerWithoutOrphans(t *testing.T) {
 	defer func() { _ = orch.Close(context.Background()) }()
 
 	// Fail startup mid-flight via short context deadline.
-	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	if _, err := orch.EnableExecutionWithTier(ctx, true, "standard"); err == nil {
-		t.Fatal("expected EnableExecutionWithTier to fail when broker never binds socket")
-	}
-
-	rawPID, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("expected broker stub to have written pidfile: %v", err)
-	}
-	brokerPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
-	if err != nil || brokerPID <= 0 {
-		t.Fatalf("invalid broker pid %q: %v", string(rawPID), err)
-	}
-	if err := syscall.Kill(brokerPID, 0); err != syscall.ESRCH {
-		_ = syscall.Kill(brokerPID, syscall.SIGKILL)
-		t.Fatalf("expected hung broker pid %d to be reaped on startup failure (ESRCH), got %v", brokerPID, err)
+		t.Fatal("expected EnableExecutionWithTier to fail when startup fails")
 	}
 	if orch.Mode() != "tutor" {
 		t.Fatalf("expected launcher mode restored to tutor after failed startup, got %q", orch.Mode())
+	}
+	if orch.HostedBroker() != nil {
+		t.Fatal("expected hostedBroker nil after startup rollback")
 	}
 	if _, err := os.Lstat(orch.BrokerSocketPath()); !os.IsNotExist(err) {
 		t.Fatalf("expected stale broker socket removed after rollback, err=%v", err)

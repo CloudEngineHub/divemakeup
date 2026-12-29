@@ -3,8 +3,8 @@
 // Pure-Go Apache-2.0 icon generator for Dive Makeup desktop packages.
 // Renders the geometry of packaging/assets/logo.svg (小潜 half in shallow water, on a continuous
 // squircle) into deterministic macOS AppIcon.icns (PNG-embedded icp4..ic10 chunks) and Windows MSIX /
-// Linux assets. cmd/dive-approval keeps the earlier ring-and-cursor mark on purpose: the isolated
-// approval process must not look like the assistant.
+// Linux assets. internal/approvalui keeps the earlier ring-and-cursor mark on purpose: the isolated
+// approval UI must not look like the assistant.
 package main
 
 import (
@@ -976,11 +976,6 @@ func main() {
 	// Also emit embedded runtime PNG icons and Windows PE RT_GROUP_ICON (.syso) resources
 	// when running against the repository default output directory.
 	if outDir == filepath.Join("packaging", "assets") {
-		approvalImgs, err := buildIconImages(renderSquareIcon)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "gen_icons: build approval images: %v\n", err)
-			os.Exit(1)
-		}
 		for _, app := range []struct {
 			dir, png string
 			icon     *image.NRGBA
@@ -988,7 +983,7 @@ func main() {
 		}{
 			{filepath.Join("cmd", "dive"), filepath.Join("internal", "ui", "assets", "app-icon.png"), renderBrandIcon(256, true), icoImgs},
 			{filepath.Join("cmd", "dive-launcher"), "", nil, icoImgs},
-			{filepath.Join("cmd", "dive-approval"), filepath.Join("cmd", "dive-approval", "app-icon.png"), renderSquareIcon(256, true), approvalImgs},
+			{"", filepath.Join("internal", "approvalui", "app-icon.png"), renderSquareIcon(256, true), nil},
 		} {
 			if app.png != "" {
 				raw, err := writePNGFile(app.png, app.icon)
@@ -997,6 +992,9 @@ func main() {
 					os.Exit(1)
 				}
 				fmt.Printf("generated %s (%d bytes)\n", app.png, len(raw))
+			}
+			if app.dir == "" {
+				continue
 			}
 			for _, arch := range []string{"amd64", "arm64"} {
 				sysoPath := filepath.Join(app.dir, "rsrc_windows_"+arch+".syso")

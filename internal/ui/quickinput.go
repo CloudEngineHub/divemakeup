@@ -17,9 +17,9 @@ import (
 
 const (
 	islandSheetCompactWidth   = 368
-	islandSheetExecBadgeWidth = 436
+	islandSheetExecBadgeWidth = 528
 	islandSheetExpandedWidth  = 368
-	islandSheetTaskPanelWidth = 460
+	islandSheetTaskPanelWidth = 528
 	islandSheetBarHeight      = 44
 	islandSheetPadV           = 12
 	islandSheetPermStripH     = 136
@@ -1065,9 +1065,9 @@ func RenderQuickInput(state *QuickInputState) {
 				if !state.showExecModeBadge(true) {
 					return false
 				}
-				// Avoid duplicating the Safety Mode badge when the unified Task Panel footer is showing it below.
+				// Avoid duplicating the Safety Mode badge when Quick Settings or the unified Task Panel footer is open below.
 				if state.Mode != nil && state.Mode.Get() == IslandModeSettings {
-					return true
+					return false
 				}
 				showFooter := state.ShowTaskPanelFooter != nil && state.ShowTaskPanelFooter.Get()
 				hasRoute := (state.ExecTaskActive != nil && state.ExecTaskActive.Get()) ||

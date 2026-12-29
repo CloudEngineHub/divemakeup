@@ -215,6 +215,7 @@ type SettingsState struct {
 	Displays               *ui.Signal[*[]DisplayChoice]
 	ShareConfig            *ui.Signal[*config.ShareConfig]
 	MicEnabled             *ui.Signal[bool]
+	SystemAudioEnabled     *ui.Signal[bool]
 	MicDeviceID            *ui.Signal[string]
 	MicDevices             *ui.Signal[*[]MicDeviceChoice]
 	MicTestRunning         *ui.Signal[bool]
@@ -495,6 +496,7 @@ func NewSettingsState(langSig *ui.Signal[Language], initialCfg config.Config, ke
 		Displays:                      ui.NewSignal(&dispCopy),
 		ShareConfig:                   ui.NewSignal(&shareCopy),
 		MicEnabled:                    ui.NewSignal(cfg.Audio.MicEnabled),
+		SystemAudioEnabled:            ui.NewSignal(cfg.Audio.EffectiveSystemAudioEnabled()),
 		MicDeviceID:                   ui.NewSignal(strings.TrimSpace(cfg.Audio.MicDeviceID)),
 		MicDevices:                    ui.NewSignal[*[]MicDeviceChoice](nil),
 		MicTestRunning:                ui.NewSignal(false),
@@ -1008,6 +1010,9 @@ func (st *SettingsState) syncFromConfigCore(cfg config.Config, keyConfigured boo
 	shareCopy := clean.Share
 	st.ShareConfig.Set(&shareCopy)
 	st.MicEnabled.Set(clean.Audio.MicEnabled)
+	if st.SystemAudioEnabled != nil {
+		st.SystemAudioEnabled.Set(clean.Audio.EffectiveSystemAudioEnabled())
+	}
 	if st.MicDeviceID != nil {
 		st.MicDeviceID.Set(strings.TrimSpace(clean.Audio.MicDeviceID))
 	}
@@ -1625,6 +1630,11 @@ func (st *SettingsState) BuildConfig() (config.Config, error) {
 	cfg.Share = share
 
 	cfg.Audio.MicEnabled = st.MicEnabled.Get()
+	if buildflags.IsStoreBuild() {
+		cfg.Audio.SystemAudioEnabled = false
+	} else if st.SystemAudioEnabled != nil {
+		cfg.Audio.SystemAudioEnabled = st.SystemAudioEnabled.Get()
+	}
 	if st.MicDeviceID != nil {
 		micID := strings.TrimSpace(st.MicDeviceID.Get())
 		if config.IsForbiddenAudioDeviceID(micID) {
@@ -3588,6 +3598,16 @@ func renderVoiceTab(state *SettingsState, c Copy) {
 			ui.Switch(state.MicEnabled, "").Label(c.SettingsMicEnable)
 		})
 
+		if !buildflags.IsStoreBuild() && state.SystemAudioEnabled != nil {
+			renderGlacierDivider()
+			sysAudioLbl := v092Label(state.Lang.Get(), "system_audio_label")
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+				ui.Text(sysAudioLbl).Style(styleBodyLabel)
+				ui.Spacer()
+				ui.Switch(state.SystemAudioEnabled, "").Label(sysAudioLbl)
+			})
+		}
+
 		renderGlacierDivider()
 
 		// Microphone Input Device Selector + 6s Local Silence Self-Test (P0-1)
@@ -4139,7 +4159,11 @@ func renderPrivacyBudgetTab(ctx *ui.Context, state *SettingsState, c Copy, openU
 				}
 			}
 			if len(consented) == 0 {
-				ui.Text(storeLabel(curLang, "privacy_ai_consent_none")).Style(styleMutedCaption)
+				if reqProviders := RequiredThirdPartyAIProviders(state.baseCfg); len(reqProviders) > 0 {
+					ui.Text(formatQuickSettingsCloudSummary(curLang, reqProviders)).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary))
+				} else {
+					ui.Text(storeLabel(curLang, "privacy_ai_consent_none")).Style(styleMutedCaption)
+				}
 			} else {
 				ui.Text(storeLabel(curLang, "privacy_ai_consent_authorized_prefix")+FormatAuthorizedAIConsents(curLang, consented)).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary))
 			}

@@ -149,13 +149,14 @@ type ApprovalPrompt struct {
 
 // ApprovalSubmission is returned ONLY by the isolated cmd/dive-approval process over authenticated IPC.
 type ApprovalSubmission struct {
-	ChallengeID    string
-	ChallengeNonce string
-	Epoch          uint64
-	Approved       bool
-	SetSafetyMode  string         // Optional atomic mode switch: "full_auto" | "relaxed_safe" | "standard" | "read_only".
-	Origin         ApprovalOrigin // Defaults to OriginPhysicalPointer for RoleApproval; OriginVoice rejected for needsHand.
-	SubmittedAt    time.Time
+	ChallengeID        string
+	ChallengeNonce     string
+	Epoch              uint64
+	Approved           bool
+	SetSafetyMode      string         // Optional atomic mode switch: "full_auto" | "relaxed_safe" | "standard" | "read_only".
+	Origin             ApprovalOrigin // Defaults to OriginPhysicalPointer for RoleApproval; OriginVoice rejected for needsHand.
+	AllowAppForSession bool
+	SubmittedAt        time.Time
 }
 
 // StopTiming captures the measurable four-stage emergency stop metrics (T0 -> T1 -> T2 -> T3).
@@ -302,6 +303,9 @@ type SafetyBroker struct {
 	stopping         atomic.Bool
 	draining         atomic.Bool
 	ledgerDegraded   atomic.Bool
+	dispatchSeq      atomic.Uint64
+	yieldEpoch       atomic.Uint64
+	yieldDispatchSeq atomic.Uint64
 
 	// Lock ordering: dispatchMu -> mu (never acquire dispatchMu while holding mu).
 	dispatchMu sync.Mutex
@@ -318,6 +322,7 @@ type SafetyBroker struct {
 	writeOwnerInstGen         uint64
 	writeOwnerDisconnecting   bool
 	leaseGen                  uint64
+	challengeSeq              uint64
 	challenges                map[string]*pendingChallenge
 	actions                   map[string]actionRecord
 	approvalPolicy            *ApprovalPolicyController
@@ -329,6 +334,8 @@ type SafetyBroker struct {
 	selfPIDs                  []int
 	allowWaylandDesktopPseudo bool
 	recentClicks              []lastClickRecord
+	sessionAllowedApps        map[string]bool
+	taskUserIntent            UserIntentFlags
 	actionVisualSeq           uint64
 	lastActionVisual          *ipc.ActionVisualFeedback
 }
@@ -494,6 +501,7 @@ func (b *SafetyBroker) BeginDrainAndShutdown(reason domain.RevocationReason, det
 	b.writeOwnerInstGen = 0
 	b.writeOwnerDisconnecting = false
 	b.windowLock = LockedWindowScope{}
+	b.sessionAllowedApps = nil
 	b.leaseGen++
 	b.mu.Unlock()
 	return b.HandleTakeover(reason, detail)
@@ -712,6 +720,11 @@ func (b *SafetyBroker) CurrentEpoch() uint64 {
 	return b.epochs.Current()
 }
 
+// IsTakeoverMonitorHealthy reports whether the broker's takeover monitor health flag is active.
+func (b *SafetyBroker) IsTakeoverMonitorHealthy() bool {
+	return b.monitorHealthy.Load()
+}
+
 // PolicyRevision returns the current policy version.
 func (b *SafetyBroker) PolicyRevision() uint64 {
 	return b.policyRevision.Load()
@@ -846,8 +859,47 @@ func (b *SafetyBroker) SetApprovalTier(tier ApprovalTier) error {
 	return b.SetPolicyState(tier, false)
 }
 
-// ResetHumanSessionTaint clears only web taint for a human session reset when no RoleMCP
-// principal actively holds the write lease. It never clears retryGuard (textInterrupts),
+// QuietRemaining returns the remaining human quiet period duration (including cooperative yields).
+func (b *SafetyBroker) QuietRemaining() time.Duration {
+	if b == nil || b.quiet == nil {
+		return 0
+	}
+	return b.quiet.Remaining()
+}
+
+// SetTaskUserIntent computes and stores explicit user intent flags from the active user prompt.
+// An empty prompt clears the flags. Callers MUST NEVER expose this method to RoleMCP.
+func (b *SafetyBroker) SetTaskUserIntent(prompt string) {
+	flags := ExtractExplicitUserIntent(prompt)
+	b.mu.Lock()
+	b.taskUserIntent = flags
+	b.mu.Unlock()
+}
+
+func canonicalAppKey(appID string) string {
+	return strings.ToLower(strings.TrimSpace(appID))
+}
+
+func (b *SafetyBroker) isSessionAllowedApp(appID string) bool {
+	key := canonicalAppKey(appID)
+	if key == "" {
+		return false
+	}
+	b.mu.Lock()
+	allowed := b.sessionAllowedApps[key]
+	b.mu.Unlock()
+	return allowed
+}
+
+// ClearSessionAllowedApps revokes all per-session app approvals.
+func (b *SafetyBroker) ClearSessionAllowedApps() {
+	b.mu.Lock()
+	b.sessionAllowedApps = nil
+	b.mu.Unlock()
+}
+
+// ResetHumanSessionTaint clears web taint and task user intent for a human session reset when no
+// RoleMCP principal actively holds the write lease. It never clears retryGuard (textInterrupts),
 // recentClicks, or windowLock.
 func (b *SafetyBroker) ResetHumanSessionTaint() bool {
 	b.mu.Lock()
@@ -858,12 +910,14 @@ func (b *SafetyBroker) ResetHumanSessionTaint() bool {
 	if b.webTaint != nil {
 		b.webTaint.Reset()
 	}
+	b.taskUserIntent = UserIntentFlags{}
 	b.mu.Unlock()
 	return true
 }
 
-// ResetTransientSessionGuards clears session web taint, repeat-click history, and
-// interrupted-typing guards on explicit RoleLauncher session reset WITHOUT clearing windowLock.
+// ResetTransientSessionGuards clears session web taint, task user intent, session-allowed apps,
+// repeat-click history, and interrupted-typing guards on explicit RoleLauncher session reset
+// WITHOUT clearing windowLock.
 func (b *SafetyBroker) ResetTransientSessionGuards() {
 	if b.webTaint != nil {
 		b.webTaint.Reset()
@@ -873,6 +927,8 @@ func (b *SafetyBroker) ResetTransientSessionGuards() {
 	}
 	b.mu.Lock()
 	b.recentClicks = nil
+	b.taskUserIntent = UserIntentFlags{}
+	b.sessionAllowedApps = nil
 	b.mu.Unlock()
 }
 
@@ -1014,9 +1070,21 @@ func (b *SafetyBroker) UndoLastAction(ctx context.Context) ipc.UndoActionRespons
 		}
 		if inv.Kind == domain.ActionScroll && inv.CoordinateLess &&
 			inv.TargetPoint.X == 0 && inv.TargetPoint.Y == 0 && obs.ActiveWindow.Bounds.Valid() {
-			inv.TargetPoint = domain.Point{
-				X: obs.ActiveWindow.Bounds.X + obs.ActiveWindow.Bounds.Width/2,
-				Y: obs.ActiveWindow.Bounds.Y + obs.ActiveWindow.Bounds.Height/2,
+			if b.waylandDesktopPseudoAllowed() && isWaylandDesktopPseudoWindow(obs.ActiveWindow) {
+				pt, ok := resolveWaylandDesktopScrollCenter(obs.ActiveWindow.Bounds, inv.DisplayID, obs.Layout.Tiles, b.physicalCoords)
+				if !ok {
+					return ipc.UndoActionResponse{
+						Status:     "irreversible",
+						UndoneKind: string(entry.Kind),
+						Detail:     "coordinate-less scroll requires valid Wayland desktop display bounds",
+					}
+				}
+				inv.TargetPoint = pt
+			} else {
+				inv.TargetPoint = domain.Point{
+					X: obs.ActiveWindow.Bounds.X + obs.ActiveWindow.Bounds.Width/2,
+					Y: obs.ActiveWindow.Bounds.Y + obs.ActiveWindow.Bounds.Height/2,
+				}
 			}
 			inv.CoordinateLess = false
 		}
@@ -1179,10 +1247,11 @@ func (b *SafetyBroker) onPrincipalDisconnectInternal(principalID string, instGen
 		}
 	}
 	emptyNow := clearedChallenges && len(b.challenges) == 0
+	emptySeq := b.challengeSeq
 	b.mu.Unlock()
 
-	if emptyNow && b.onChallengesEmpty != nil {
-		b.onChallengesEmpty()
+	if emptyNow {
+		b.notifyChallengesEmptyIfStillEmpty(emptySeq)
 	}
 	if wasOwner {
 		// Release any held keys/buttons owned by the disconnected writer BEFORE exposing the free lease.
@@ -1632,7 +1701,7 @@ func (b *SafetyBroker) resolveVisualDisplayID(proposal domain.ActionProposal, ta
 
 func (b *SafetyBroker) recordActionVisualLocked(phase string, epoch uint64, proposal domain.ActionProposal, targetWin *domain.WindowIdentity, layout domain.CompositionLayout, badge string) {
 	actionKind := mapVisualActionKind(proposal.Action.Kind)
-	if phase != "takeover" && phase != "idle" && actionKind == "" {
+	if phase != "takeover" && phase != "idle" && phase != "yielding" && actionKind == "" {
 		return
 	}
 	b.actionVisualSeq++
@@ -1644,7 +1713,7 @@ func (b *SafetyBroker) recordActionVisualLocked(phase string, epoch uint64, prop
 		BadgeText:       sanitizeBadgeString(badge, 24),
 		UpdatedAtUnixMs: b.nowFn().UTC().UnixMilli(),
 	}
-	if phase != "takeover" && phase != "idle" {
+	if phase != "takeover" && phase != "idle" && phase != "yielding" {
 		av.DisplayID = b.resolveVisualDisplayID(proposal, targetWin, layout)
 		switch proposal.Action.Kind {
 		case domain.ActionDrag:
@@ -1707,6 +1776,65 @@ func (b *SafetyBroker) recordActionVisualDeniedWithBadgeLocked(epoch uint64, pro
 	b.recordActionVisualLocked("denied", epoch, proposal, targetWin, layout, badge)
 }
 
+// BeginHumanYield cooperatively pauses active input in coexist mode without blocking on dispatchMu,
+// revoking the execution epoch, or clearing pending approval challenges.
+func (b *SafetyBroker) BeginHumanYield(detail string) time.Duration {
+	_ = detail
+	curEp := b.epochs.Current()
+	b.yieldEpoch.Store(curEp)
+	b.yieldDispatchSeq.Store(b.dispatchSeq.Load())
+
+	b.cancelMu.Lock()
+	b.quiet.RecordYield(DefaultHumanYieldQuietPeriod)
+	cancel := b.inflightCancel
+	b.inflightCancel = nil
+	b.inflightActionID = ""
+	b.inflightLeaseGen = 0
+	b.inflightIsVerify = false
+	b.cancelMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	b.mu.Lock()
+	if b.lastActionVisual == nil || b.lastActionVisual.Phase != "takeover" || b.lastActionVisual.Epoch < curEp {
+		b.recordActionVisualLocked("yielding", curEp, domain.ActionProposal{}, nil, domain.CompositionLayout{}, "Yielding")
+	}
+	b.mu.Unlock()
+	return DefaultHumanYieldQuietPeriod
+}
+
+// ReleaseYieldedInputs acquires dispatchMu and releases app-owned InputLedger holds after a yield.
+// Skips promptly when stopping, draining, or when epoch/dispatch generation has moved past the yield.
+func (b *SafetyBroker) ReleaseYieldedInputs() {
+	if b.stopping.Load() || b.draining.Load() {
+		return
+	}
+	b.dispatchMu.Lock()
+	if b.stopping.Load() || b.draining.Load() ||
+		b.epochs.Current() != b.yieldEpoch.Load() ||
+		b.dispatchSeq.Load() != b.yieldDispatchSeq.Load() {
+		b.dispatchMu.Unlock()
+		return
+	}
+	cleanupErr := b.ledger.ReleaseOwned(b.epochs.Current(), b.executor.ReleaseKey, b.executor.ReleaseButton)
+	if cleanupErr != nil {
+		b.ledgerDegraded.Store(true)
+	} else {
+		b.ledgerDegraded.Store(false)
+	}
+	b.dispatchMu.Unlock()
+}
+
+// HandleHumanYield cooperatively pauses active input in coexist mode without revoking the
+// execution epoch or clearing pending approval challenges.
+func (b *SafetyBroker) HandleHumanYield(detail string) time.Duration {
+	d := b.BeginHumanYield(detail)
+	b.ReleaseYieldedInputs()
+	return d
+}
+
 // HandleTakeover executes the measurable four-stage stop sequence (T0 -> T1 -> T2 -> T3):
 //   - T0 -> T1: lock-free atomic stopping flag + epoch revocation + in-flight context cancel;
 //   - T2: exclusive dispatchMu acquired (guaranteed no OS input can be submitted afterwards);
@@ -1724,9 +1852,14 @@ func (b *SafetyBroker) HandleTakeover(reason domain.RevocationReason, detail str
 		b.quiet.RecordKeyboard()
 	}
 
-	// Invalidate all pending challenges, repeat-click history, and (on terminate/shutdown) window lock under state lock.
+	// Invalidate pending challenges, repeat-click history, session app approvals, and task user
+	// intent on Esc pause/terminate or shutdown; clear window lock only on terminate/shutdown.
 	b.mu.Lock()
 	b.recentClicks = nil
+	if reason == domain.RevokeEscPause || reason == domain.RevokeEscTerminate || reason == domain.RevokeAppShutdownUpdate {
+		b.sessionAllowedApps = nil
+		b.taskUserIntent = UserIntentFlags{}
+	}
 	if reason == domain.RevokeEscTerminate || reason == domain.RevokeAppShutdownUpdate {
 		b.windowLock = LockedWindowScope{}
 	}
@@ -1736,6 +1869,7 @@ func (b *SafetyBroker) HandleTakeover(reason domain.RevocationReason, detail str
 		b.recordActionVisualLocked("takeover", ev.NewEpoch, domain.ActionProposal{}, nil, domain.CompositionLayout{}, "You took over")
 	}
 	clearedChallenges := len(b.challenges) > 0
+	emptySeq := b.challengeSeq
 	for id, ch := range b.challenges {
 		b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, "broker takeover revoked")
 		delete(b.challenges, id)
@@ -1748,8 +1882,8 @@ func (b *SafetyBroker) HandleTakeover(reason domain.RevocationReason, detail str
 			b.journal.ClearOnEpochChange(ev.NewEpoch)
 		}
 	}
-	if clearedChallenges && b.onChallengesEmpty != nil {
-		b.onChallengesEmpty()
+	if clearedChallenges {
+		b.notifyChallengesEmptyIfStillEmpty(emptySeq)
 	}
 
 	// Acquire serial OS execution lock so cleanup NEVER interleaves with any OS dispatch.
@@ -1980,7 +2114,7 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 		return failReserved(err.Error(), err)
 	}
 	if requireObserveToken {
-		if err := b.observeTokens.Consume(proposal.ObservationID, proposal.PrincipalID, proposal.PrincipalRole, proposal.SessionID, proposal.Epoch, obs.DisplayRevision, obs.TargetRevision); err != nil {
+		if err := b.observeTokens.ConsumeWithWindow(proposal.ObservationID, proposal.PrincipalID, proposal.PrincipalRole, proposal.SessionID, proposal.Epoch, obs.DisplayRevision, obs.TargetRevision, obs.ActiveWindow, proposal.Action.Kind); err != nil {
 			return failReserved(err.Error(), err)
 		}
 	}
@@ -2016,14 +2150,23 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	// Resolve explicit coordinate-less ActionScroll ONCE into a concrete verified TargetPoint
 	// before approval summary, approval digest, patch verification, and OS execution (Codex P0-2).
 	if proposal.Action.Kind == domain.ActionScroll && proposal.Action.CoordinateLess {
-		if !targetWin.Bounds.Valid() {
-			return failReserved("coordinate-less scroll requires valid active window bounds", ErrTargetVerification)
+		if b.waylandDesktopPseudoAllowed() && isWaylandDesktopPseudoWindow(targetWin) {
+			pt, ok := resolveWaylandDesktopScrollCenter(targetWin.Bounds, proposal.Action.DisplayID, obs.Layout.Tiles, b.physicalCoords)
+			if !ok {
+				return failReserved("coordinate-less scroll requires valid Wayland desktop display bounds", ErrTargetVerification)
+			}
+			proposal.Action.TargetPoint = pt
+			proposal.Action.CoordinateLess = false
+		} else {
+			if !targetWin.Bounds.Valid() {
+				return failReserved("coordinate-less scroll requires valid active window bounds", ErrTargetVerification)
+			}
+			proposal.Action.TargetPoint = domain.Point{
+				X: targetWin.Bounds.X + targetWin.Bounds.Width/2,
+				Y: targetWin.Bounds.Y + targetWin.Bounds.Height/2,
+			}
+			proposal.Action.CoordinateLess = false
 		}
-		proposal.Action.TargetPoint = domain.Point{
-			X: targetWin.Bounds.X + targetWin.Bounds.Width/2,
-			Y: targetWin.Bounds.Y + targetWin.Bounds.Height/2,
-		}
-		proposal.Action.CoordinateLess = false
 	}
 
 	riskEval := decision.EvaluateRiskFailClosed(
@@ -2084,7 +2227,14 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	if tier != ApprovalTierFullAuto {
 		verifiedTarget = b.inspectVerifiedTarget(ctx, proposal.Action, targetWin)
 	}
-	floorVerdict := ClassifyActionFloor(proposal.Action, targetWin, tier, webTainted)
+	var userIntent UserIntentFlags
+	if proposal.PrincipalRole != domain.RoleMCP {
+		b.mu.Lock()
+		userIntent = b.taskUserIntent
+		b.mu.Unlock()
+	}
+	floorVerdict := EvaluateActionFloorWithIntent(proposal.Action, targetWin, webTainted, tier, userIntent)
+	labelPayOrSensitive := false
 	if tier != ApprovalTierFullAuto {
 		if proposal.Action.Kind == domain.ActionText && verifiedTarget.TargetControlSensitive {
 			floorVerdict = ActionFloorVerdict{
@@ -2095,12 +2245,49 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 				RequireApproval: true,
 				Reason:          "typing into password or sensitive input field requires physical approval",
 			}
-		} else if (proposal.Action.Kind == domain.ActionClick || proposal.Action.Kind == domain.ActionDoubleClick) && verifiedTarget.UnderCursorLabel != "" && !floorVerdict.HardFloor {
+		} else if (proposal.Action.Kind == domain.ActionClick ||
+			proposal.Action.Kind == domain.ActionDoubleClick ||
+			proposal.Action.Kind == domain.ActionRightClick ||
+			isKeyboardActivationAction(proposal.Action)) && verifiedTarget.UnderCursorLabel != "" {
 			labelVerdict := ClassifyTargetLabelFloor(proposal.Action, verifiedTarget.UnderCursorLabel, targetWin, tier, webTainted)
 			if labelVerdict.HardFloor {
-				floorVerdict = labelVerdict
+				isLabelPayOrSens := labelVerdict.FloorCategory == "pay" ||
+					labelVerdict.FloorCategory == "payment" ||
+					labelVerdict.FloorCategory == "password_field" ||
+					labelVerdict.FloorCategory == "credential" ||
+					labelVerdict.FloorCategory == "admin"
+				if isLabelPayOrSens {
+					labelPayOrSensitive = true
+				}
+				if !floorVerdict.HardFloor || isLabelPayOrSens || labelVerdict.EffectiveRisk > floorVerdict.EffectiveRisk {
+					floorVerdict = labelVerdict
+				}
 			}
 		}
+	}
+	isSessionAllowedCategory := false
+	switch floorVerdict.FloorCategory {
+	case "", "unnamed_click", "chat_send", "send", "delete", "app_switcher":
+		isSessionAllowedCategory = true
+	}
+	if floorVerdict.RequireApproval &&
+		!webTainted &&
+		!irreversible &&
+		baseRisk < domain.RiskL3HighRisk &&
+		!privacy.DefaultPolicy().ClassifyWindow(obs.ActiveWindow).Matched &&
+		!privacy.DefaultPolicy().ClassifyWindow(targetWin).Matched &&
+		!verifiedTarget.TargetControlSensitive &&
+		!labelPayOrSensitive &&
+		!actionHasPayOrCurrency(proposal.Action, tier) &&
+		isSessionAllowedCategory &&
+		b.isSessionAllowedApp(targetWin.AppID) {
+		floorVerdict.HardFloor = false
+		floorVerdict.RequireApproval = false
+		floorVerdict.NeedsHand = false
+		if floorVerdict.EffectiveRisk >= domain.RiskL3HighRisk && baseRisk < domain.RiskL3HighRisk {
+			floorVerdict.EffectiveRisk = domain.RiskL2Interactive
+		}
+		floorVerdict.Reason = "session_allowed_app"
 	}
 	if floorVerdict.EffectiveRisk > riskEval.EffectiveRisk {
 		riskEval.EffectiveRisk = floorVerdict.EffectiveRisk
@@ -2114,8 +2301,29 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	if accessVerdict.UnverifiedBrowserOrigin && !floorVerdict.HardFloor {
 		riskEval.Reason = "browser origin unverified while domain deny rules are active"
 	}
+	deciderEscalatedL3 := riskEval.EffectiveRisk >= domain.RiskL3HighRisk && riskEval.EffectiveRisk > baseRisk
+	sessionAllowedBypass := floorVerdict.Reason == "session_allowed_app" &&
+		!deciderEscalatedL3 &&
+		baseRisk < domain.RiskL3HighRisk
+	// For high-risk shell ActionOpenApp, minimumRisk itself lifts serverRisk to L3 solely for the
+	// shell prompt floor; compare against the non-shell broker-authoritative baseRisk so explicit
+	// AllowTerminal intent can still relax open_app("Terminal") without permitting client L3 hints.
+	nonShellBaseRisk := baseRisk
+	if proposal.Action.Kind == domain.ActionOpenApp && floorVerdict.Reason == "relaxed_safe_explicit_user_intent_terminal" && !irreversible {
+		if _, highRiskShell, appErr := domain.ValidateOpenAppTarget(proposal.Action.Text); appErr == nil && highRiskShell {
+			nonShellBaseRisk = domain.RiskL1LowImpact
+			if proposal.Action.BaseRisk > nonShellBaseRisk {
+				nonShellBaseRisk = proposal.Action.BaseRisk
+			}
+		}
+	}
+	openAppIntentBypass := floorVerdict.Reason == "relaxed_safe_explicit_user_intent_terminal" &&
+		proposal.Action.Kind == domain.ActionOpenApp &&
+		!irreversible &&
+		nonShellBaseRisk < domain.RiskL3HighRisk &&
+		riskEval.EffectiveRisk == baseRisk
 	needsApproval := accessVerdict.UnverifiedBrowserOrigin || floorVerdict.HardFloor || floorVerdict.RequireApproval ||
-		(tier != ApprovalTierFullAuto && (riskEval.EffectiveRisk >= domain.RiskL3HighRisk ||
+		(tier != ApprovalTierFullAuto && !sessionAllowedBypass && !openAppIntentBypass && (riskEval.EffectiveRisk >= domain.RiskL3HighRisk ||
 			(b.conservativeMode.Load() && !skipConservativeL2 && riskEval.EffectiveRisk >= domain.RiskL2Interactive)))
 
 	if needsApproval {
@@ -2260,14 +2468,15 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 			ch.consumed = true
 			delete(b.challenges, sub.ChallengeID)
 			emptyNow := len(b.challenges) == 0
+			emptySeq := b.challengeSeq
 			rec, hasRec := b.actions[ch.actionID]
 			if hasRec && rec.state == actionPending && rec.challengeID == ch.challengeID {
 				b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, ErrInvalidApproval.Error())
 				b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 			}
 			b.mu.Unlock()
-			if emptyNow && b.onChallengesEmpty != nil {
-				b.onChallengesEmpty()
+			if emptyNow {
+				b.notifyChallengesEmptyIfStillEmpty(emptySeq)
 			}
 			return b.rejected(ch.proposal, ErrInvalidApproval.Error()), ErrInvalidApproval
 		}
@@ -2278,18 +2487,19 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 	ch.consumed = true
 	delete(b.challenges, sub.ChallengeID)
 	emptyNow := len(b.challenges) == 0
+	emptySeq := b.challengeSeq
 
 	rec, hasRec := b.actions[ch.actionID]
 	if !hasRec || rec.state != actionPending || rec.challengeID != ch.challengeID {
 		b.mu.Unlock()
-		if emptyNow && b.onChallengesEmpty != nil {
-			b.onChallengesEmpty()
+		if emptyNow {
+			b.notifyChallengesEmptyIfStillEmpty(emptySeq)
 		}
 		return b.rejected(ch.proposal, ErrInvalidApproval.Error()), ErrInvalidApproval
 	}
 	b.mu.Unlock()
-	if emptyNow && b.onChallengesEmpty != nil {
-		b.onChallengesEmpty()
+	if emptyNow {
+		b.notifyChallengesEmptyIfStillEmpty(emptySeq)
 	}
 
 	failApproved := func(reason string, retErr error) (domain.ActionResult, error) {
@@ -2402,11 +2612,26 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 
 	// Pre-dispatch re-verification happens INSIDE dispatchMu right before OS Execute (Pi P0-1)
 	// with strict post-approval observation freshness bound to approvedAt from b.nowFn() (Codex P1-4).
-	l3HumanApproved := ch.effectiveRisk >= domain.RiskL3HighRisk && origin == OriginPhysicalPointer
+	l3HumanApproved := ch.effectiveRisk >= domain.RiskL3HighRisk && (origin == OriginPhysicalPointer || origin == OriginKeyboardShortcut)
 	res, err := b.dispatch(ctx, ch.proposal, &ch.target, activePolicyRev, ch.leaseGen, ch.irreversible, true, l3HumanApproved, now)
 	var esc *repeatClickEscalationError
 	if errors.As(err, &esc) {
 		return b.escalateRepeatClickChallenge(ctx, ch.proposal, esc.obs, ch.target.BeforeFrame, activePolicyRev, ch.leaseGen, ch.irreversible, failApproved)
+	}
+	if err == nil && (res.Outcome == domain.OutcomeSubmitted || res.Outcome == domain.OutcomeVerified) &&
+		sub.Approved && sub.AllowAppForSession && ch.target.Window.AppID != "" &&
+		!privacy.DefaultPolicy().ClassifyWindow(ch.target.Window).Matched &&
+		!ch.target.TargetControlSensitive && !ch.irreversible && !actionHasPayOrCurrency(ch.proposal.Action, b.ApprovalTier()) {
+		if key := canonicalAppKey(ch.target.Window.AppID); key != "" {
+			b.mu.Lock()
+			if !b.draining.Load() && b.epochs.IsValid(ch.epoch) {
+				if b.sessionAllowedApps == nil {
+					b.sessionAllowedApps = make(map[string]bool)
+				}
+				b.sessionAllowedApps[key] = true
+			}
+			b.mu.Unlock()
+		}
 	}
 	return res, err
 }
@@ -2682,14 +2907,22 @@ func (b *SafetyBroker) verifyTargetWithOpts(
 				// Validated and resolved immediately in Propose to obs.ActiveWindow.Bounds center.
 			} else if !obs.ActiveWindow.Bounds.Contains(proposal.Action.TargetPoint) {
 				return domain.ObservationSnapshot{}, fmt.Errorf("%w: target point outside verified active window bounds", ErrTargetVerification)
+			} else if isWaylandDesktop && len(obs.Layout.Tiles) > 0 && !anyDisplayTileContainsPoint(obs.Layout.Tiles, proposal.Action.TargetPoint, b.physicalCoords) {
+				return domain.ObservationSnapshot{}, fmt.Errorf("%w: target point outside active Wayland displays", ErrTargetVerification)
 			}
 			if proposal.Action.Kind == domain.ActionDrag {
 				if !obs.ActiveWindow.Bounds.Contains(proposal.Action.EndPoint) {
 					return domain.ObservationSnapshot{}, fmt.Errorf("%w: drag end point outside verified active window bounds", ErrTargetVerification)
 				}
+				if isWaylandDesktop && len(obs.Layout.Tiles) > 0 && !anyDisplayTileContainsPoint(obs.Layout.Tiles, proposal.Action.EndPoint, b.physicalCoords) {
+					return domain.ObservationSnapshot{}, fmt.Errorf("%w: drag end point outside active Wayland displays", ErrTargetVerification)
+				}
 				for wi, wp := range proposal.Action.Waypoints {
 					if !obs.ActiveWindow.Bounds.Contains(wp) {
 						return domain.ObservationSnapshot{}, fmt.Errorf("%w: drag waypoint[%d] outside verified active window bounds", ErrTargetVerification, wi)
+					}
+					if isWaylandDesktop && len(obs.Layout.Tiles) > 0 && !anyDisplayTileContainsPoint(obs.Layout.Tiles, wp, b.physicalCoords) {
+						return domain.ObservationSnapshot{}, fmt.Errorf("%w: drag waypoint[%d] outside active Wayland displays", ErrTargetVerification, wi)
 					}
 				}
 			}
@@ -2741,11 +2974,39 @@ func (b *SafetyBroker) HasPendingChallenge(challengeID string, epoch uint64) boo
 	return true
 }
 
+// PendingChallengeCount returns the number of unconsumed, non-expired, valid-epoch pending challenges.
+func (b *SafetyBroker) PendingChallengeCount() int {
+	now := b.nowFn()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	count := 0
+	for _, ch := range b.challenges {
+		if !ch.consumed && b.epochs.IsValid(ch.epoch) && !now.After(ch.expiresAt) {
+			count++
+		}
+	}
+	return count
+}
+
+func (b *SafetyBroker) notifyChallengesEmptyIfStillEmpty(seq uint64) {
+	if b.onChallengesEmpty == nil {
+		return
+	}
+	b.mu.Lock()
+	stillEmpty := len(b.challenges) == 0 && b.challengeSeq == seq
+	cb := b.onChallengesEmpty
+	b.mu.Unlock()
+	if stillEmpty && cb != nil {
+		cb()
+	}
+}
+
 // FailPendingChallenges immediately rejects all pending approval challenges (e.g., when the isolated
 // RoleApproval IPC channel drops) so pending actions fail closed without waiting for TTL expiry.
 func (b *SafetyBroker) FailPendingChallenges(reason string) int {
 	b.mu.Lock()
 	count := len(b.challenges)
+	emptySeq := b.challengeSeq
 	for id, ch := range b.challenges {
 		b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, reason)
 		b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
@@ -2753,9 +3014,7 @@ func (b *SafetyBroker) FailPendingChallenges(reason string) int {
 	}
 	b.mu.Unlock()
 	if count > 0 {
-		if b.onChallengesEmpty != nil {
-			b.onChallengesEmpty()
-		}
+		b.notifyChallengesEmptyIfStillEmpty(emptySeq)
 		b.telemetry.Log(telemetry.TraceContext{SessionID: b.sessionID, Epoch: b.epochs.Current()}, "approval_challenges_failed_closed", map[string]string{
 			"reason": reason,
 			"count":  fmt.Sprintf("%d", count),
@@ -2767,6 +3026,7 @@ func (b *SafetyBroker) FailPendingChallenges(reason string) int {
 func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionProposal, expected *approvalTarget, policyRev, leaseGen uint64, irreversible bool, fromApproval bool, l3HumanApproved bool, approvedAt time.Time) (domain.ActionResult, error) {
 	b.dispatchMu.Lock()
 	defer b.dispatchMu.Unlock()
+	b.dispatchSeq.Add(1)
 
 	var visualTargetWin *domain.WindowIdentity
 	var visualLayout domain.CompositionLayout
@@ -2891,6 +3151,13 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				verifyBudget = postApprovalMaxVerifyBudget
 			}
 		}
+		isQuietInterrupt := func() bool {
+			if b.draining.Load() || b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch) {
+				return false
+			}
+			active, _ := b.quiet.Active()
+			return active
+		}
 		verifyCtx, verifyCancel := context.WithTimeout(ctx, verifyBudget)
 		b.cancelMu.Lock()
 		if b.draining.Load() || b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch) || policyRev != b.policyRevision.Load() {
@@ -2901,6 +3168,11 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				return failDispatch("policy revision changed before dispatch", ErrInvalidApproval)
 			}
 			return failDispatch(ErrStaleEpoch.Error(), ErrStaleEpoch)
+		}
+		if active, _ := b.quiet.Active(); active {
+			b.cancelMu.Unlock()
+			verifyCancel()
+			return failDispatch(ErrQuietPeriodActive.Error(), ErrQuietPeriodActive)
 		}
 		b.inflightCancel = verifyCancel
 		b.inflightActionID = proposal.ActionID
@@ -2994,15 +3266,24 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				return domain.ActionResult{}, esc
 			}
 			if ctxErr := verifyCtx.Err(); ctxErr != nil {
+				if isQuietInterrupt() {
+					return failDispatch(ErrQuietPeriodActive.Error(), ErrQuietPeriodActive)
+				}
 				if policyRev != b.policyRevision.Load() {
 					return failDispatch("policy revision changed before execute", ErrInvalidApproval)
 				}
 				return failDispatch(fmt.Sprintf("pre-dispatch patch verify cancelled/expired: %v", ctxErr), fmt.Errorf("%w: %v", ErrTargetVerification, ctxErr))
 			}
 			if pErr != nil {
+				if isQuietInterrupt() {
+					return failDispatch(ErrQuietPeriodActive.Error(), ErrQuietPeriodActive)
+				}
 				return failDispatch(fmt.Sprintf("pre-dispatch patch verify aborted: %v", pErr), fmt.Errorf("%w: %v", ErrTargetVerification, pErr))
 			}
 			if verifyErr != nil {
+				if isQuietInterrupt() {
+					return failDispatch(ErrQuietPeriodActive.Error(), ErrQuietPeriodActive)
+				}
 				return failDispatch(fmt.Sprintf("pre-dispatch target verification failed: %v", verifyErr), verifyErr)
 			}
 			if !matched {
@@ -3023,12 +3304,18 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 			}
 			// Fail closed even if a slow verifier ignored verifyCtx cancellation and returned late (Codex A P1-3).
 			if ctxErr := verifyCtx.Err(); ctxErr != nil {
+				if isQuietInterrupt() {
+					return failDispatch(ErrQuietPeriodActive.Error(), ErrQuietPeriodActive)
+				}
 				if policyRev != b.policyRevision.Load() {
 					return failDispatch("policy revision changed before execute", ErrInvalidApproval)
 				}
 				return failDispatch(fmt.Sprintf("pre-dispatch target verification cancelled/expired: %v", ctxErr), fmt.Errorf("%w: %v", ErrTargetVerification, ctxErr))
 			}
 			if err != nil {
+				if isQuietInterrupt() {
+					return failDispatch(ErrQuietPeriodActive.Error(), ErrQuietPeriodActive)
+				}
 				return failDispatch(fmt.Sprintf("pre-dispatch target verification failed: %v", err), err)
 			}
 		}
@@ -3179,9 +3466,11 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 	}
 	execCtx, cancel := context.WithCancel(ctx)
 	b.cancelMu.Lock()
-	if b.draining.Load() || b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch) || policyRev != b.policyRevision.Load() {
+	quietNow, _ := b.quiet.Active()
+	if b.draining.Load() || b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch) || policyRev != b.policyRevision.Load() || quietNow {
 		drainingNow := b.draining.Load()
 		staleNow := b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch)
+		quietAbort := !drainingNow && !staleNow && policyRev == b.policyRevision.Load() && quietNow
 		b.inflightCancel = nil
 		b.inflightActionID = ""
 		b.inflightLeaseGen = 0
@@ -3201,6 +3490,10 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 		if staleNow {
 			finishAction(domain.OutcomeRejected, ErrStaleEpoch.Error())
 			return b.rejected(proposal, ErrStaleEpoch.Error()), ErrStaleEpoch
+		}
+		if quietAbort {
+			finishAction(domain.OutcomeRejected, ErrQuietPeriodActive.Error())
+			return b.rejected(proposal, ErrQuietPeriodActive.Error()), ErrQuietPeriodActive
 		}
 		finishAction(domain.OutcomeRejected, "policy revision changed before execute")
 		return b.rejected(proposal, "policy revision changed before execute"), ErrInvalidApproval
@@ -3482,6 +3775,7 @@ func (b *SafetyBroker) mintChallenge(
 	rec.challengeID = ch.challengeID
 	b.actions[proposal.ActionID] = rec
 	b.challenges[ch.challengeID] = ch
+	b.challengeSeq++
 	b.recordActionVisualLocked("pending_approval", ch.epoch, ch.proposal, &target.Window, target.Layout, "Pending")
 
 	langFn := b.currentLangFn
@@ -3567,6 +3861,65 @@ func isWaylandDesktopPseudoWindow(win domain.WindowIdentity) bool {
 	return isWaylandDesktopIdentity(win) &&
 		win.Integrity == domain.IntegrityMedium &&
 		win.Bounds.Valid()
+}
+
+func tileDesktopBounds(tile domain.DisplayTransform, physicalSpace bool) domain.Rect {
+	if physicalSpace {
+		if tile.PhysicalBounds.Valid() {
+			return tile.PhysicalBounds
+		}
+		return tile.LogicalBounds
+	}
+	if tile.LogicalBounds.Valid() {
+		return tile.LogicalBounds
+	}
+	return tile.PhysicalBounds
+}
+
+func anyDisplayTileContainsPoint(tiles []domain.DisplayTransform, pt domain.Point, physicalSpace bool) bool {
+	for _, tile := range tiles {
+		if tile.ContainsDesktopPoint(pt, physicalSpace) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveWaylandDesktopScrollCenter(winBounds domain.Rect, displayID string, tiles []domain.DisplayTransform, physicalSpace bool) (domain.Point, bool) {
+	displayID = strings.TrimSpace(displayID)
+	if displayID != "" {
+		for _, tile := range tiles {
+			if strings.TrimSpace(tile.DisplayID) == displayID {
+				if r := tileDesktopBounds(tile, physicalSpace); r.Valid() {
+					return domain.Point{X: r.X + r.Width/2, Y: r.Y + r.Height/2}, true
+				}
+			}
+		}
+		return domain.Point{}, false
+	}
+	if len(tiles) > 0 {
+		var firstValid domain.Rect
+		for _, tile := range tiles {
+			r := tileDesktopBounds(tile, physicalSpace)
+			if !r.Valid() {
+				continue
+			}
+			if tile.IsPrimaryActive {
+				return domain.Point{X: r.X + r.Width/2, Y: r.Y + r.Height/2}, true
+			}
+			if !firstValid.Valid() {
+				firstValid = r
+			}
+		}
+		if firstValid.Valid() {
+			return domain.Point{X: firstValid.X + firstValid.Width/2, Y: firstValid.Y + firstValid.Height/2}, true
+		}
+		return domain.Point{}, false
+	}
+	if winBounds.Valid() {
+		return domain.Point{X: winBounds.X + winBounds.Width/2, Y: winBounds.Y + winBounds.Height/2}, true
+	}
+	return domain.Point{}, false
 }
 
 func isDesktopAllowedAction(act domain.Action) bool {
@@ -3843,6 +4196,11 @@ func (b *SafetyBroker) waitForPostApprovalFocus(
 		waitCancel()
 		return ErrStaleEpoch
 	}
+	if active, _ := b.quiet.Active(); active {
+		b.cancelMu.Unlock()
+		waitCancel()
+		return ErrQuietPeriodActive
+	}
 	b.inflightCancel = waitCancel
 	b.inflightActionID = proposal.ActionID
 	b.inflightLeaseGen = leaseGen
@@ -3852,6 +4210,14 @@ func (b *SafetyBroker) waitForPostApprovalFocus(
 		b.clearInflightCancel()
 		waitCancel()
 	}()
+
+	isQuietNow := func() bool {
+		if b.draining.Load() || b.stopping.Load() || !b.monitorHealthy.Load() || !b.epochs.IsValid(proposal.Epoch) {
+			return false
+		}
+		active, _ := b.quiet.Active()
+		return active
+	}
 
 	deferPixelDigest := expected != nil && expected.BeforeFrame != nil && isPointerPatchAction(proposal.Action.Kind)
 	var lastErr error
@@ -3863,6 +4229,9 @@ func (b *SafetyBroker) waitForPostApprovalFocus(
 			return ErrInvalidApproval
 		}
 		if err := waitCtx.Err(); err != nil {
+			if isQuietNow() {
+				return ErrQuietPeriodActive
+			}
 			if policyRev != b.policyRevision.Load() {
 				return ErrInvalidApproval
 			}
@@ -3875,6 +4244,9 @@ func (b *SafetyBroker) waitForPostApprovalFocus(
 		if err == nil {
 			return nil
 		}
+		if isQuietNow() {
+			return ErrQuietPeriodActive
+		}
 		if !isTransientFocusMismatchErr(err) {
 			return err
 		}
@@ -3883,6 +4255,9 @@ func (b *SafetyBroker) waitForPostApprovalFocus(
 		select {
 		case <-waitCtx.Done():
 			timer.Stop()
+			if isQuietNow() {
+				return ErrQuietPeriodActive
+			}
 			if policyRev != b.policyRevision.Load() {
 				return ErrInvalidApproval
 			}
@@ -3910,7 +4285,8 @@ func (b *SafetyBroker) pruneExpiredChallengesLocked(now time.Time) {
 		}
 	}
 	if hadAny && len(b.challenges) == 0 && b.onChallengesEmpty != nil {
-		go b.onChallengesEmpty()
+		seq := b.challengeSeq
+		go b.notifyChallengesEmptyIfStillEmpty(seq)
 	}
 }
 

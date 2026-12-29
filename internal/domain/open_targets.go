@@ -100,6 +100,14 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
+var terminalEmulatorApps = []string{
+	"terminal", "iterm", "iterm2", "warp", "kitty", "alacritty", "wezterm", "ghostty",
+	"hyper", "tabby", "rio", "foot", "konsole", "gnome-terminal", "xfce4-terminal",
+	"lxterminal", "tilix", "terminator", "xterm", "urxvt",
+	"cmd", "cmd.exe", "command prompt", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+	"windows terminal", "wt", "wt.exe", "wsl", "wsl.exe", "git bash", "bash", "zsh", "sh", "fish",
+}
+
 var highRiskShellOrAdminApps = []string{
 	"terminal", "iterm", "iterm2", "warp", "kitty", "alacritty", "wezterm", "ghostty",
 	"hyper", "tabby", "rio", "foot", "konsole", "gnome-terminal", "xfce4-terminal",
@@ -110,6 +118,57 @@ var highRiskShellOrAdminApps = []string{
 	"regedit", "regedit.exe", "registry editor", "mmc", "gpedit",
 	"task manager", "taskmgr", "activity monitor", "disk utility", "keychain access",
 	"1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane",
+}
+
+func stripAppSuffix(lower string) string {
+	base := lower
+	for _, suf := range []string{".desktop", ".app", ".exe"} {
+		if strings.HasSuffix(base, suf) {
+			return strings.TrimSuffix(base, suf)
+		}
+	}
+	return base
+}
+
+func matchesAppTokenList(lower, base string, tokens []string) bool {
+	segments := strings.FieldsFunc(base, func(r rune) bool {
+		return r == '.' || r == '-' || r == '_' || r == ' '
+	})
+	for _, token := range tokens {
+		if lower == token || base == token || strings.HasSuffix(base, "."+token) {
+			return true
+		}
+		for _, seg := range segments {
+			if seg == token {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsTerminalAppTarget reports whether raw is a valid high-risk terminal or shell emulator target
+// (explicitly excluding password vaults, system settings topics, admin tools, and automation hosts).
+func IsTerminalAppTarget(raw string) bool {
+	clean, highRisk, err := ValidateOpenAppTarget(raw)
+	if err != nil || !highRisk {
+		return false
+	}
+	if _, _, isSettingsPrefix, ok := CanonicalizeSystemSettingsTopic(clean); isSettingsPrefix || ok {
+		return false
+	}
+	lower := strings.ToLower(clean)
+	if strings.Contains(lower, "keychain") || strings.Contains(lower, "password") {
+		return false
+	}
+	base := stripAppSuffix(lower)
+	if base == "org.gnome.console" || strings.HasSuffix(base, ".gnome.console") || base == "gnome-console" {
+		return true
+	}
+	if strings.Contains(lower, "terminal") || strings.Contains(lower, "powershell") {
+		return true
+	}
+	return matchesAppTokenList(lower, base, terminalEmulatorApps)
 }
 
 // ValidateOpenAppTarget validates an ActionOpenApp name/bundle identifier fail-closed:

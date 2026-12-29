@@ -49,10 +49,10 @@ for tgt in "darwin/arm64" "darwin/amd64" "windows/amd64" "windows/arm64"; do
       exit 1
     fi
   done
-  APP_TEST_DEPS="$(CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go list -test -deps ./cmd/dive-approval)"
+  APP_TEST_DEPS="$(CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go list -test -deps ./internal/approvalui)"
   for forbidden in "internal/ui" "internal/dsl" "internal/broker" "internal/store" "internal/launcher"; do
     if grep -q "$forbidden" <<<"$APP_TEST_DEPS"; then
-      echo "FAIL: cmd/dive-approval tests imported forbidden package $forbidden on $tgt" >&2
+      echo "FAIL: internal/approvalui tests imported forbidden package $forbidden on $tgt" >&2
       exit 1
     fi
   done
@@ -62,7 +62,7 @@ echo "PASS: Test dependency isolation verified across all 4 release targets."
 echo "=== [2/5] Running Local Visual Test Suites (Domains A-N, strictly offline) ==="
 DIVEMAKEUP_LIVE_VISUAL=0 DIVEMAKEUP_VISUAL_OUT="$OUT_DIR" go test -v -count=1 -run "TestVisual" \
   ./internal/ui \
-  ./cmd/dive-approval \
+  ./internal/approvalui \
   ./internal/platform/takeover \
   ./tests/visualintegration
 
@@ -115,14 +115,14 @@ cat > "$OUT_DIR/cases/TC-O06.json" <<JSON
   "assert_kind": "semantic",
   "duration_ms": ${DUR_O06},
   "assertions": [
-    "scripts/check_gates.sh PASS (4 targets x 7 CGO_ENABLED=0 binaries, AST, -race, vet)",
-    "go list -test -deps verified zero isolation leaks in internal/ui and cmd/dive-approval across all 4 targets",
+    "scripts/check_gates.sh PASS (6 targets x 2 CGO_ENABLED=0 binaries: dive-launcher, dive; AST, -race, vet)",
+    "go list -test -deps verified zero isolation leaks in internal/ui and internal/approvalui across all 4 targets",
     "Static lint: ${LINT_SUMMARY}",
     "Security guard: zero unused NSAppleEventsUsageDescription"
   ],
   "diagnostic_lines": [
-    "Gate 0-6 + 2b/2c/2d/2e: PASS",
-    "Test isolation (4 targets): internal/ui & cmd/dive-approval clean",
+    "Gate 0-7 + 2b/2c/2d/2e: PASS",
+    "Test isolation (4 targets): internal/ui & internal/approvalui clean",
     "Static lint: ${LINT_SUMMARY}",
     "License & security scan: PASS"
   ],

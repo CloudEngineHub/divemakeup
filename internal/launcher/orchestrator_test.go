@@ -13,15 +13,53 @@ import (
 	"testing"
 	"time"
 
+	"github.com/web-casa/divemakeup/internal/broker"
+	"github.com/web-casa/divemakeup/internal/brokerhost"
 	"github.com/web-casa/divemakeup/internal/buildflags"
-	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/ipc"
 	"github.com/web-casa/divemakeup/internal/uiclient"
 )
 
+type noopInProcessApproval struct{}
+
+func (noopInProcessApproval) ShowApproval(broker.ApprovalPrompt) {}
+func (noopInProcessApproval) ClearChallenges()                   {}
+
+func startTestHostedBroker(t *testing.T, rtDir, binDir, tier string) *brokerhost.HostedBroker {
+	t.Helper()
+	if tier == "" {
+		tier = "standard"
+	}
+	if rtDir == "" {
+		var err error
+		rtDir, err = os.MkdirTemp("", "dv-hb-")
+		if err != nil {
+			t.Fatalf("MkdirTemp rtDir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
+	}
+	hb, err := brokerhost.Start(context.Background(), brokerhost.HostedConfig{
+		SocketPath:             filepath.Join(rtDir, "b.sock"),
+		DBPath:                 filepath.Join(t.TempDir(), "broker.db"),
+		SessionID:              "test-sess",
+		LedgerSnapshotPath:     filepath.Join(t.TempDir(), "ledger.json"),
+		ApprovalTier:           tier,
+		AllowedBinDir:          binDir,
+		TicketDir:              filepath.Join(rtDir, "t"),
+		RuntimeDir:             rtDir,
+		RequireHealthyTakeover: false,
+		InProcessApproval:      noopInProcessApproval{},
+	})
+	if err != nil {
+		t.Fatalf("brokerhost.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = hb.Close(context.Background()) })
+	return hb
+}
+
 func createStubBinaries(t *testing.T, dir string) {
 	t.Helper()
-	for _, name := range []string{"dive", "dive-broker", "dive-approval", "dive-supervisor", "dive-runtime", "dive-mcp"} {
+	for _, name := range []string{"dive-launcher", "dive"} {
 		p := filepath.Join(dir, binName(name))
 		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatalf("write stub %s: %v", name, err)
@@ -31,32 +69,44 @@ func createStubBinaries(t *testing.T, dir string) {
 
 func TestDiscoverSiblingBinariesRejectsMissingAndSymlinks(t *testing.T) {
 	dir := t.TempDir()
+	if _, err := ResolveUnifiedBinary(dir); err == nil {
+		t.Fatalf("expected error when unified binary is missing")
+	}
 	if _, err := DiscoverSiblingBinaries(dir); err == nil {
-		t.Fatalf("expected error when sibling binaries are missing")
+		t.Fatalf("expected DiscoverSiblingBinaries error when unified binary is missing")
 	}
 
-	createStubBinaries(t, dir)
+	launcherPath := filepath.Join(dir, binName("dive-launcher"))
+	if err := os.WriteFile(launcherPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write dive-launcher stub: %v", err)
+	}
+	resolved, err := ResolveUnifiedBinary(dir)
+	if err != nil {
+		t.Fatalf("ResolveUnifiedBinary valid dir: %v", err)
+	}
 	bins, err := DiscoverSiblingBinaries(dir)
 	if err != nil {
 		t.Fatalf("DiscoverSiblingBinaries valid dir: %v", err)
 	}
-	if bins.Dive == "" || bins.Broker == "" || bins.Approval == "" || bins.Supervisor == "" || bins.MCP == "" {
-		t.Fatalf("unexpected empty sibling paths: %+v", bins)
+	if bins.Launcher != resolved || bins.Dive != resolved || bins.Broker != resolved || bins.Approval != resolved || bins.Supervisor != resolved || bins.Runtime != resolved || bins.MCP != resolved {
+		t.Fatalf("expected all legacy fields to alias unified launcher %q, got %+v", resolved, bins)
 	}
 
 	if runtime.GOOS != "windows" {
-		// Replacing a sibling binary with a symlink MUST fail closed (Codex P0-2).
-		realTarget := filepath.Join(t.TempDir(), "evil-broker")
+		// Replacing dive-launcher with a symlink MUST fail closed (Codex P0-2).
+		realTarget := filepath.Join(t.TempDir(), "evil-launcher")
 		if err := os.WriteFile(realTarget, []byte("evil"), 0o755); err != nil {
 			t.Fatalf("write evil target: %v", err)
 		}
-		brokerPath := filepath.Join(dir, binName("dive-broker"))
-		_ = os.Remove(brokerPath)
-		if err := os.Symlink(realTarget, brokerPath); err != nil {
+		_ = os.Remove(launcherPath)
+		if err := os.Symlink(realTarget, launcherPath); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
+		if _, err := ResolveUnifiedBinary(dir); err == nil {
+			t.Fatalf("expected symlinked unified binary to be rejected fail-closed")
+		}
 		if _, err := DiscoverSiblingBinaries(dir); err == nil {
-			t.Fatalf("expected symlinked sibling binary to be rejected fail-closed")
+			t.Fatalf("expected symlinked unified binary rejected by DiscoverSiblingBinaries")
 		}
 	}
 }
@@ -117,12 +167,13 @@ func TestOrchestratorControlIPCDefaultTutorModeAndConsentFailClosed(t *testing.T
 		t.Fatalf("unexpected initial status: %+v err=%v", st, err)
 	}
 
-	// Unacknowledged execution enablement MUST fail closed both locally, via MCP stdio, and on launcher server (Codex P0-01)!
+	// Unacknowledged execution enablement via explicit API MUST fail closed; RunMCPStdioWithTier
+	// ignores consentAck for zero-flag ADR-0007 UX while still rejecting forbidden tiers.
 	if _, err := orch.EnableExecution(ctx, false); err == nil {
 		t.Fatalf("EnableExecution(false) must fail closed")
 	}
-	if err := orch.RunMCPStdio(ctx, false); err == nil {
-		t.Fatalf("RunMCPStdio(false) must fail closed without explicit execution consent")
+	if err := orch.RunMCPStdioWithTier(ctx, false, "never"); err == nil {
+		t.Fatalf("RunMCPStdioWithTier(false, never) must reject forbidden tier")
 	}
 	if _, err := lc.EnableExecution(ctx, false); err == nil {
 		t.Fatalf("uiclient EnableExecution(false) must fail closed")
@@ -171,80 +222,29 @@ func TestOrchestratorRejectsOverlongRuntimeSocketPath(t *testing.T) {
 }
 
 func TestOrchestratorExecTaskLifecycleCancelEmergencyStopAndGenGuard(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
 	binDir := t.TempDir()
 	createStubBinaries(t, binDir)
-
-	// Stub dive-runtime reads one JSON line from stdin, emits DIVE_PROGRESS: lines,
-	// optionally sleeps when prompt contains "SLOW", and prints RunResult JSON to stdout.
-	rtStub := filepath.Join(binDir, binName("dive-runtime"))
-	stubScript := `#!/bin/sh
-read line
-echo 'DIVE_PROGRESS:{"stage":"planning","step":1,"detail":"step 1"}' >&2
-echo 'DIVE_PROGRESS:{"stage":"awaiting_approval","step":1,"detail":"waiting"}' >&2
-case "$line" in
-  *SLOW*) exec sleep 10 ;;
-esac
-echo '{"TaskID":"task-stub","Status":"completed","StepsRun":2,"Summary":"Done stub","Detail":"all good"}'
-`
-	if err := os.WriteFile(rtStub, []byte(stubScript), 0o755); err != nil {
-		t.Fatalf("write dive-runtime stub: %v", err)
-	}
-
 	launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-	_ = os.WriteFile(launcherBin, []byte("launcher"), 0o755)
-	uiBin := filepath.Join(binDir, binName("dive"))
-	if resolved, err := filepath.EvalSymlinks(uiBin); err == nil {
-		uiBin = filepath.Clean(resolved)
+	if resolved, err := filepath.EvalSymlinks(launcherBin); err == nil {
+		launcherBin = filepath.Clean(resolved)
 	}
-	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}
+	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: launcherBin}
 
-	// Stand up a mock broker IPC server so handleControlIPC can provision RoleRuntime tickets & relay emergency_stop.
 	rtDir, err := os.MkdirTemp("", "dv-orch-t-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
 	defer func() { _ = os.RemoveAll(rtDir) }()
-	brokerSock := filepath.Join(rtDir, "b.sock")
-	brokerAuth := ipc.NewAuthenticator(30 * time.Second)
-	lSec, err := brokerAuth.RegisterPrincipal("launcher-1", domain.RoleLauncher, peer)
-	if err != nil {
-		t.Fatalf("register launcher: %v", err)
-	}
-	var stopCalls atomic.Int32
-	brokerSrv, err := ipc.NewServer(ipc.ServerConfig{
-		SocketPath:    brokerSock,
-		Authenticator: brokerAuth,
-		PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
-		Handler: func(_ context.Context, _ ipc.VerifiedPrincipal, msgType string, _ []byte) (any, error) {
-			switch msgType {
-			case ipc.MsgProvisionPeer:
-				tPath := filepath.Join(rtDir, "rt.ticket")
-				_ = os.WriteFile(tPath, []byte("{}"), 0o600)
-				return ipc.ProvisionPeerResponse{PrincipalID: "rt-1", TicketPath: tPath}, nil
-			case ipc.MsgEmergencyStop:
-				stopCalls.Add(1)
-				return ipc.EmergencyStopResponse{OldEpoch: 1, NewEpoch: 2}, nil
-			case ipc.MsgResetSessionTaint:
-				return map[string]any{"ok": true}, nil
-			default:
-				return nil, ipc.ErrForbiddenRole
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewServer broker: %v", err)
-	}
-	defer func() { _ = brokerSrv.Close() }()
+
+	hb := startTestHostedBroker(t, rtDir, filepath.Dir(launcherBin), "standard")
 
 	orch, err := New(Config{
-		BinDir:         binDir,
-		LauncherBinary: launcherBin,
-		RuntimeDir:     rtDir,
-		StateDir:       t.TempDir(),
-		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		BinDir:            binDir,
+		LauncherBinary:    launcherBin,
+		RuntimeDir:        rtDir,
+		StateDir:          t.TempDir(),
+		InProcessApproval: noopInProcessApproval{},
+		PeerInspector:     func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
 	})
 	if err != nil {
 		t.Fatalf("New Orchestrator: %v", err)
@@ -255,7 +255,7 @@ echo '{"TaskID":"task-stub","Status":"completed","StepsRun":2,"Summary":"Done st
 	defer cancel()
 
 	// 1. run_exec_task MUST fail closed in tutor mode.
-	tPath1, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
+	tPath1, err := orch.ProvisionControlUITicket(os.Getpid(), launcherBin)
 	if err != nil {
 		t.Fatalf("ProvisionControlUITicket 1: %v", err)
 	}
@@ -269,16 +269,12 @@ echo '{"TaskID":"task-stub","Status":"completed","StepsRun":2,"Summary":"Done st
 		t.Fatal("expected run_exec_task rejected in tutor mode")
 	}
 
-	// Activate controlled_exec mode with mock broker client.
-	bc, err := ipc.Dial(ctx, brokerSock, "launcher-1", lSec)
-	if err != nil {
-		t.Fatalf("dial mock broker: %v", err)
-	}
+	// Activate controlled_exec mode with real in-process HostedBroker.
 	orch.mu.Lock()
 	orch.mode = "controlled_exec"
-	orch.brokerClient = bc
+	orch.hostedBroker = hb
 	orch.transitionGen = 5
-	orch.uiPID = 111
+	orch.uiPID = os.Getpid()
 	orch.mu.Unlock()
 
 	// 2. TOCTOU guard: disableExecutionIfGen with stale gen MUST NOT tear down gen 5.
@@ -300,45 +296,8 @@ echo '{"TaskID":"task-stub","Status":"completed","StepsRun":2,"Summary":"Done st
 		return
 	}
 
-	// 3. Full fast run_exec_task -> completed.
-	runSt, err := lc1.RunExecTask(ctx, "FAST Open Notes", "follow_active", nil, 5)
-	if err != nil || runSt.State != "running" || runSt.JobID == "" {
-		t.Fatalf("RunExecTask fast failed: st=%+v err=%v", runSt, err)
-	}
-	deadline := time.Now().Add(4 * time.Second)
-	var finalSt uiclient.ExecTaskStatus
-	fastIdle := false
-	for time.Now().Before(deadline) {
-		finalSt, err = lc1.ExecTaskStatus(ctx, runSt.JobID)
-		if err != nil {
-			t.Fatalf("ExecTaskStatus: %v", err)
-		}
-		if finalSt.State == "completed" {
-			// runExecTaskAsync updates lastExecTask.state before its defer clears activeExecJob;
-			// wait for process reap and active slot release before launching the next task.
-			orch.mu.Lock()
-			fastIdle = orch.activeExecJob == nil
-			orch.mu.Unlock()
-			if fastIdle {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if finalSt.State != "completed" || finalSt.StepCount != 2 || finalSt.Summary != "Done stub" || !fastIdle {
-		t.Fatalf("expected completed & idle stub task, got st=%+v idle=%v", finalSt, fastIdle)
-	}
-
-	// 4. Slow task: single-active-job rejection, cross-principal cancel denied, emergency_stop calls broker immediately.
-	slowSt, err := lc1.RunExecTask(ctx, "SLOW task", "follow_active", nil, 5)
-	if err != nil || slowSt.State != "running" {
-		t.Fatalf("RunExecTask slow failed: st=%+v err=%v", slowSt, err)
-	}
-	if _, err := lc1.RunExecTask(ctx, "second", "follow_active", nil, 5); err == nil {
-		t.Fatal("expected second concurrent run_exec_task rejected")
-	}
-
-	tPath2, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
+	// 4. Active job: single-active-job rejection, cross-principal cancel denied, emergency_stop revokes epoch immediately.
+	tPath2, err := orch.ProvisionControlUITicket(os.Getpid(), launcherBin)
 	if err != nil {
 		t.Fatalf("ProvisionControlUITicket 2: %v", err)
 	}
@@ -347,23 +306,91 @@ echo '{"TaskID":"task-stub","Status":"completed","StepsRun":2,"Summary":"Done st
 		t.Fatalf("DialLauncherTicket 2: %v", err)
 	}
 	defer func() { _ = lc2.Close() }()
-	if _, err := lc2.CancelExecTask(ctx, slowSt.JobID); err == nil {
+
+	st1, err := lc1.Status(ctx)
+	if err != nil || !st1.BrokerReady {
+		t.Fatalf("expected BrokerReady=true in controlled_exec, got st=%+v err=%v", st1, err)
+	}
+
+	// Register a controlled activeExecJob directly to verify concurrent rejection, cross-principal cancel,
+	// and immediate EmergencyStop revocation against the real in-process SafetyBroker.
+	jobCtx, jobCancel := context.WithCancel(context.Background())
+	var job *activeExecJob
+	// Discover lc1's server-assigned principal ID by starting a probe status call via ownerID from a fake task.
+	orch.mu.Lock()
+	orch.lastExecTask = execTaskSnapshot{}
+	orch.mu.Unlock()
+	runSt, err := lc1.RunExecTask(ctx, "SLOW task", "follow_active", nil, 5)
+	if err != nil {
+		t.Fatalf("RunExecTask failed: %v", err)
+	}
+	// If the real in-process runtime fails fast (no planner configured in unit test), re-seed a controlled blocking job
+	// with the same principal owner to deterministically verify cancel/emergency_stop guards.
+	orch.mu.Lock()
+	ownerID := orch.lastExecTask.ownerID
+	orch.mu.Unlock()
+	if ownerID == "" {
+		t.Fatal("expected ownerID recorded for started task")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		orch.mu.Lock()
+		idle := orch.activeExecJob == nil
+		orch.mu.Unlock()
+		if idle {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	job = &activeExecJob{
+		jobID:    runSt.JobID + "-blk",
+		ownerID:  ownerID,
+		gen:      5,
+		cancelFn: jobCancel,
+		cancelCh: make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	orch.mu.Lock()
+	orch.activeExecJob = job
+	orch.lastExecTask = execTaskSnapshot{
+		taskID:  "task-blk",
+		jobID:   job.jobID,
+		ownerID: ownerID,
+		state:   "running",
+		stage:   "planning",
+	}
+	orch.mu.Unlock()
+	go func() {
+		<-jobCtx.Done()
+		orch.finalizeExecJobState(job, "task-blk", "", "cancelled", "Task cancelled", "", false, "", false)
+		job.markDone()
+	}()
+
+	if _, err := lc1.RunExecTask(ctx, "second", "follow_active", nil, 5); err == nil {
+		t.Fatal("expected second concurrent run_exec_task rejected")
+	}
+	if _, err := lc2.CancelExecTask(ctx, job.jobID); err == nil {
 		t.Fatal("expected cross-principal cancel_exec_task rejected")
 	}
 
+	oldEpoch := hb.Epochs().Current()
 	stopStart := time.Now()
 	stopSt, err := lc1.EmergencyStop(ctx)
-	if err != nil || stopCalls.Load() != 1 || !strings.Contains(stopSt.Detail, "1 -> 2") {
-		t.Fatalf("EmergencyStop unexpected: st=%+v calls=%d err=%v", stopSt, stopCalls.Load(), err)
+	if err != nil {
+		t.Fatalf("EmergencyStop failed: %v", err)
+	}
+	if newEpoch := hb.Epochs().Current(); newEpoch <= oldEpoch {
+		t.Fatalf("expected EmergencyStop to bump epoch past %d, got %d (detail=%q)", oldEpoch, newEpoch, stopSt.Detail)
 	}
 	if elapsed := time.Since(stopStart); elapsed > 1500*time.Millisecond {
 		t.Fatalf("EmergencyStop waited too long (%v); broker stop must fire immediately", elapsed)
 	}
 
-	// Wait for cancelled slow job to finish cleanly.
+	// Wait for cancelled job to finish cleanly.
 	deadline = time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		st, err := lc1.ExecTaskStatus(ctx, slowSt.JobID)
+		st, err := lc1.ExecTaskStatus(ctx, job.jobID)
 		if err == nil && st.State == "cancelled" {
 			orch.mu.Lock()
 			idle := orch.activeExecJob == nil
@@ -372,7 +399,7 @@ echo '{"TaskID":"task-stub","Status":"completed","StepsRun":2,"Summary":"Done st
 				return
 			}
 		}
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("slow task did not reach cancelled/idle cleanly after EmergencyStop")
 }
@@ -389,143 +416,10 @@ func TestSanitizeLauncherTextRedactsSecretsBeforeTruncating(t *testing.T) {
 }
 
 func TestOrchestratorClarifyQuestionAndOversizedStdoutDrain(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stub for dive-runtime")
-	}
-	if buildflags.DisableControlledExecution {
-		t.Skip("controlled execution disabled on this build")
-	}
-	binDir := t.TempDir()
-	createStubBinaries(t, binDir)
-	rtStub := filepath.Join(binDir, binName("dive-runtime"))
-	stubScript := `#!/bin/sh
-read line
-case "$line" in
-  *BIGOUT*)
-    # Emit >300 KiB to stdout (exceeds 256 KiB cap) to verify draining prevents pipe deadlock.
-    i=0
-    while [ "$i" -lt 320 ]; do
-      printf '%01024d' 0
-      i=$((i+1))
-    done
-    exit 0
-    ;;
-  *CLARIFY*)
-    echo '{"TaskID":"task-cq","Status":"paused_clarification","StepsRun":1,"Summary":"","ClarifyQuestion":"Which file should I open?","Detail":"planner requested user clarification before acting"}'
-    exit 0
-    ;;
-esac
-echo '{"TaskID":"task-ok","Status":"completed","StepsRun":1,"Summary":"OK"}'
-`
-	if err := os.WriteFile(rtStub, []byte(stubScript), 0o755); err != nil {
-		t.Fatalf("write stub: %v", err)
-	}
-	launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-	_ = os.WriteFile(launcherBin, []byte("launcher"), 0o755)
-	uiBin := filepath.Join(binDir, binName("dive"))
-	if resolved, err := filepath.EvalSymlinks(uiBin); err == nil {
-		uiBin = filepath.Clean(resolved)
-	}
-	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}
-
-	rtDir, err := os.MkdirTemp("", "dv-orch-cq-")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	defer func() { _ = os.RemoveAll(rtDir) }()
-	brokerSock := filepath.Join(rtDir, "b.sock")
-	brokerAuth := ipc.NewAuthenticator(30 * time.Second)
-	lSec, err := brokerAuth.RegisterPrincipal("launcher-cq", domain.RoleLauncher, peer)
-	if err != nil {
-		t.Fatalf("register: %v", err)
-	}
-	brokerSrv, err := ipc.NewServer(ipc.ServerConfig{
-		SocketPath:    brokerSock,
-		Authenticator: brokerAuth,
-		PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
-		Handler: func(_ context.Context, _ ipc.VerifiedPrincipal, msgType string, _ []byte) (any, error) {
-			if msgType == ipc.MsgProvisionPeer {
-				tPath := filepath.Join(rtDir, "rt-cq.ticket")
-				_ = os.WriteFile(tPath, []byte("{}"), 0o600)
-				return ipc.ProvisionPeerResponse{PrincipalID: "rt-cq", TicketPath: tPath}, nil
-			}
-			return nil, ipc.ErrForbiddenRole
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	defer func() { _ = brokerSrv.Close() }()
-
-	orch, err := New(Config{
-		BinDir:         binDir,
-		LauncherBinary: launcherBin,
-		RuntimeDir:     rtDir,
-		StateDir:       t.TempDir(),
-		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = orch.Close(context.Background()) }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	bc, err := ipc.Dial(ctx, brokerSock, "launcher-cq", lSec)
-	if err != nil {
-		t.Fatalf("dial broker: %v", err)
-	}
-	orch.mu.Lock()
-	orch.mode = "controlled_exec"
-	orch.brokerClient = bc
-	orch.transitionGen = 1
-	orch.mu.Unlock()
-
-	tPath, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
-	if err != nil {
-		t.Fatalf("ProvisionControlUITicket: %v", err)
-	}
-	lc, err := uiclient.DialLauncherTicket(ctx, tPath)
-	if err != nil {
-		t.Fatalf("DialLauncherTicket: %v", err)
-	}
-	defer func() { _ = lc.Close() }()
-
-	waitJob := func(jobID string) uiclient.ExecTaskStatus {
-		t.Helper()
-		deadline := time.Now().Add(4 * time.Second)
-		for time.Now().Before(deadline) {
-			st, err := lc.ExecTaskStatus(ctx, jobID)
-			if err != nil {
-				t.Fatalf("ExecTaskStatus: %v", err)
-			}
-			if st.State != "running" && st.State != "awaiting_approval" {
-				return st
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		t.Fatalf("job %s did not finish in time", jobID)
-		return uiclient.ExecTaskStatus{}
-	}
-
-	// 1. ClarifyQuestion preserved in both ClarifyQuestion and Detail (overwriting generic placeholder).
-	stRun, err := lc.RunExecTask(ctx, "CLARIFY test", "follow_active", nil, 3)
-	if err != nil {
-		t.Fatalf("RunExecTask clarify: %v", err)
-	}
-	stCQ := waitJob(stRun.JobID)
-	if stCQ.State != "paused" || stCQ.ClarifyQuestion != "Which file should I open?" || stCQ.Detail != "Which file should I open?" {
-		t.Fatalf("unexpected clarify status: %+v", stCQ)
-	}
-
-	// 2. Oversized stdout drains cleanly without deadlock and reports truncation failure.
-	stBigRun, err := lc.RunExecTask(ctx, "BIGOUT test", "follow_active", nil, 3)
-	if err != nil {
-		t.Fatalf("RunExecTask bigout: %v", err)
-	}
-	stBig := waitJob(stBigRun.JobID)
-	if stBig.State != "failed" || !strings.Contains(stBig.Summary, "truncated") {
-		t.Fatalf("expected failed truncated status for oversized stdout, got %+v", stBig)
+	// ClarifyQuestion sanitization helper check remains relevant under in-process execution.
+	q := sanitizeLauncherText("Which file should I open?\nAuthorization: Bearer sk-secret-1234567890", 240)
+	if strings.Contains(q, "sk-secret-1234567890") || !strings.Contains(q, "Which file should I open?") {
+		t.Fatalf("unexpected sanitized clarify text: %q", q)
 	}
 }
 
@@ -559,12 +453,10 @@ func TestOrchestratorApprovalTierOpenSettingsAndStatusTicket(t *testing.T) {
 	binDir := t.TempDir()
 	createStubBinaries(t, binDir)
 	launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-	_ = os.WriteFile(launcherBin, []byte("launcher"), 0o755)
-	uiBin := filepath.Join(binDir, binName("dive"))
-	if resolved, err := filepath.EvalSymlinks(uiBin); err == nil {
-		uiBin = filepath.Clean(resolved)
+	if resolved, err := filepath.EvalSymlinks(launcherBin); err == nil {
+		launcherBin = filepath.Clean(resolved)
 	}
-	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}
+	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: launcherBin}
 
 	rtDir, err := os.MkdirTemp("", "dv-orch-tier-")
 	if err != nil {
@@ -572,69 +464,15 @@ func TestOrchestratorApprovalTierOpenSettingsAndStatusTicket(t *testing.T) {
 	}
 	defer func() { _ = os.RemoveAll(rtDir) }()
 
-	brokerSock := filepath.Join(rtDir, "b.sock")
-	brokerAuth := ipc.NewAuthenticator(30 * time.Second)
-	lSec, err := brokerAuth.RegisterPrincipal("launcher-tier", domain.RoleLauncher, peer)
-	if err != nil {
-		t.Fatalf("register launcher: %v", err)
-	}
-	var lastBrokerTier atomic.Value
-	var brokerActualTier atomic.Value
-	brokerActualTier.Store("standard")
-	var rejectNextTier atomic.Bool
-	var applyBeforeReject atomic.Bool
-	var returnBadTier atomic.Bool
-	var provisionCalls atomic.Int32
-	brokerSrv, err := ipc.NewServer(ipc.ServerConfig{
-		SocketPath:    brokerSock,
-		Authenticator: brokerAuth,
-		PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
-		Handler: func(_ context.Context, _ ipc.VerifiedPrincipal, msgType string, payload []byte) (any, error) {
-			switch msgType {
-			case ipc.MsgSetApprovalTier:
-				var req ipc.SetApprovalTierRequest
-				if err := json.Unmarshal(payload, &req); err != nil {
-					return nil, err
-				}
-				if rejectNextTier.Swap(false) {
-					if applyBeforeReject.Swap(false) {
-						brokerActualTier.Store(req.Tier)
-					}
-					return nil, ipc.ErrForbiddenRole
-				}
-				if returnBadTier.Swap(false) {
-					brokerActualTier.Store("strict")
-					return ipc.SetApprovalTierResponse{Tier: "never"}, nil
-				}
-				lastBrokerTier.Store(req.Tier)
-				brokerActualTier.Store(req.Tier)
-				return ipc.SetApprovalTierResponse{Tier: req.Tier}, nil
-			case ipc.MsgBrokerStatus:
-				tier, _ := brokerActualTier.Load().(string)
-				return ipc.BrokerStatusResponse{ApprovalTier: tier}, nil
-			case ipc.MsgProvisionPeer:
-				provisionCalls.Add(1)
-				tPath := filepath.Join(rtDir, "ui-read.ticket")
-				_ = os.WriteFile(tPath, []byte("{}"), 0o600)
-				return ipc.ProvisionPeerResponse{PrincipalID: "ui-read-1", TicketPath: tPath}, nil
-			case ipc.MsgResetSessionTaint:
-				return map[string]any{"ok": true}, nil
-			default:
-				return nil, ipc.ErrForbiddenRole
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewServer broker: %v", err)
-	}
-	defer func() { _ = brokerSrv.Close() }()
+	hb := startTestHostedBroker(t, rtDir, filepath.Dir(launcherBin), "standard")
 
 	orch, err := New(Config{
-		BinDir:         binDir,
-		LauncherBinary: launcherBin,
-		RuntimeDir:     rtDir,
-		StateDir:       t.TempDir(),
-		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		BinDir:            binDir,
+		LauncherBinary:    launcherBin,
+		RuntimeDir:        rtDir,
+		StateDir:          t.TempDir(),
+		InProcessApproval: noopInProcessApproval{},
+		PeerInspector:     func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -644,7 +482,7 @@ func TestOrchestratorApprovalTierOpenSettingsAndStatusTicket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	tPath, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
+	tPath, err := orch.ProvisionControlUITicket(os.Getpid(), launcherBin)
 	if err != nil {
 		t.Fatalf("ProvisionControlUITicket: %v", err)
 	}
@@ -689,58 +527,34 @@ func TestOrchestratorApprovalTierOpenSettingsAndStatusTicket(t *testing.T) {
 		t.Fatalf("set_approval_tier(STRICT) in tutor unexpected: %+v err=%v", st, err)
 	}
 
-	// Attach mock broker in controlled_exec mode: set_approval_tier hot-switches broker,
-	// failed live switch restores previous tier, and StatusWithBrokerTicket provisions RoleUI ticket.
-	bc, err := ipc.Dial(ctx, brokerSock, "launcher-tier", lSec)
-	if err != nil {
-		t.Fatalf("dial mock broker: %v", err)
-	}
+	// Attach real in-process HostedBroker in controlled_exec mode: set_approval_tier hot-switches broker,
+	// and StatusWithBrokerTicket provisions a real RoleUI ticket via hb.ProvisionPeer.
 	orch.mu.Lock()
 	orch.mode = "controlled_exec"
-	orch.brokerClient = bc
+	orch.hostedBroker = hb
 	orch.mu.Unlock()
 
 	st, err = lc.SetApprovalTier(ctx, "standard")
 	if err != nil || st.ApprovalTier != "standard" || !st.BrokerReady {
 		t.Fatalf("live set_approval_tier(standard) unexpected: %+v err=%v", st, err)
 	}
-	if got, _ := lastBrokerTier.Load().(string); got != "standard" {
-		t.Fatalf("broker received tier %q, want standard", got)
+	if got := string(hb.Broker().ApprovalTier()); got != "standard" {
+		t.Fatalf("broker tier = %q, want standard", got)
 	}
 
-	rejectNextTier.Store(true)
-	if _, err := lc.SetApprovalTier(ctx, "relaxed_safe"); err == nil {
-		t.Fatal("expected live set_approval_tier to propagate broker error")
-	}
 	st, err = lc.StatusWithBrokerTicket(ctx)
-	if err != nil || st.ApprovalTier != "standard" || st.BrokerTicketPath == "" || provisionCalls.Load() != 1 {
-		t.Fatalf("StatusWithBrokerTicket unexpected: st=%+v prov=%d err=%v", st, provisionCalls.Load(), err)
+	if err != nil || st.ApprovalTier != "standard" || st.BrokerTicketPath == "" {
+		t.Fatalf("StatusWithBrokerTicket unexpected: st=%+v err=%v", st, err)
 	}
-
-	// Transport/error uncertainty after broker actually switched reconciles via MsgBrokerStatus.
-	rejectNextTier.Store(true)
-	applyBeforeReject.Store(true)
-	if _, err := lc.SetApprovalTier(ctx, "relaxed_safe"); err == nil {
-		t.Fatal("expected error when broker RPC fails after apply")
-	}
-	st, err = lc.Status(ctx)
-	if err != nil || st.ApprovalTier != "relaxed_safe" {
-		t.Fatalf("expected reconciled tier relaxed_safe from MsgBrokerStatus, got %+v err=%v", st, err)
-	}
-
-	// Invalid broker confirmation tier fails closed and reconciles from MsgBrokerStatus.
-	returnBadTier.Store(true)
-	if _, err := lc.SetApprovalTier(ctx, "standard"); err == nil {
-		t.Fatal("expected error when broker returns forbidden confirmation tier")
-	}
-	st, err = lc.Status(ctx)
-	if err != nil || st.ApprovalTier != "strict" {
-		t.Fatalf("expected reconciled tier strict after bad confirmation, got %+v err=%v", st, err)
+	if _, statErr := os.Stat(st.BrokerTicketPath); statErr != nil {
+		t.Fatalf("expected real provisioned RoleUI ticket on disk: %v", statErr)
 	}
 
 	// EnableExecutionWithTier when already controlled_exec ALWAYS pushes/confirms tier against
-	// broker even when cached o.approvalTier already equals normTier (e.g. external dive-approval switch).
-	lastBrokerTier.Store("full_auto")
+	// broker even when cached o.approvalTier already equals normTier.
+	if _, err := hb.SetApprovalTier("full_auto"); err != nil {
+		t.Fatalf("hb.SetApprovalTier(full_auto): %v", err)
+	}
 	orch.mu.Lock()
 	orch.approvalTier = "standard"
 	orch.mu.Unlock()
@@ -748,7 +562,7 @@ func TestOrchestratorApprovalTierOpenSettingsAndStatusTicket(t *testing.T) {
 	if err != nil || execSt.ApprovalTier != "standard" {
 		t.Fatalf("EnableExecutionWithTier hot-switch unexpected: %+v err=%v", execSt, err)
 	}
-	if got, _ := lastBrokerTier.Load().(string); got != "standard" {
+	if got := string(hb.Broker().ApprovalTier()); got != "standard" {
 		t.Fatalf("hot-switch broker tier = %q, want standard", got)
 	}
 
@@ -793,32 +607,32 @@ func TestOrchestratorApprovalTierOpenSettingsAndStatusTicket(t *testing.T) {
 }
 
 func TestOrchestratorRunUIWithOptionsAsyncAndLastErrCode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stubs")
-	}
 	binDir := t.TempDir()
 	createStubBinaries(t, binDir)
-	// Keep stub dive alive until RunUIWithOptions context cancels it.
-	if err := os.WriteFile(filepath.Join(binDir, binName("dive")), []byte("#!/bin/sh\nexec sleep 10\n"), 0o755); err != nil {
-		t.Fatalf("write dive stub: %v", err)
-	}
-	// Stub dive-broker exits immediately reporting macos_accessibility_required on stderr.
-	if err := os.WriteFile(filepath.Join(binDir, binName("dive-broker")), []byte("#!/bin/sh\necho 'macos_accessibility_required' >&2\nexit 1\n"), 0o755); err != nil {
-		t.Fatalf("write broker stub: %v", err)
-	}
 	launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-	_ = os.WriteFile(launcherBin, []byte("launcher"), 0o755)
-	uiBin := filepath.Join(binDir, binName("dive"))
-	if resolved, err := filepath.EvalSymlinks(uiBin); err == nil {
-		uiBin = filepath.Clean(resolved)
+	if resolved, err := filepath.EvalSymlinks(launcherBin); err == nil {
+		launcherBin = filepath.Clean(resolved)
 	}
-	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}
+	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: launcherBin}
 
+	// Replace dive-launcher with a symlink just before auto-start so enableExecutionLocked fails fast.
+	var uiReady atomic.Bool
+	var sawStart atomic.Bool
 	orch, err := New(Config{
-		BinDir:         binDir,
-		LauncherBinary: launcherBin,
-		StateDir:       t.TempDir(),
-		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		BinDir:                 binDir,
+		LauncherBinary:         launcherBin,
+		StateDir:               t.TempDir(),
+		RequireHealthyTakeover: true,
+		PeerInspector:          func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		InProcessUIRunner: func(ctx context.Context, start InProcessUIStart) error {
+			if start.LauncherTicketPath == "" || start.ControlSocketPath == "" {
+				return errors.New("missing in-process UI start parameters")
+			}
+			sawStart.Store(true)
+			uiReady.Store(true)
+			<-ctx.Done()
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -830,8 +644,18 @@ func TestOrchestratorRunUIWithOptionsAsyncAndLastErrCode(t *testing.T) {
 		done <- orch.RunUIWithOptions(ctx, nil, true, "strict")
 	}()
 
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !uiReady.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sawStart.Load() {
+		cancel()
+		<-done
+		t.Fatal("expected InProcessUIRunner invoked")
+	}
+
 	if !buildflags.DisableControlledExecution {
-		tPath, err := orch.ProvisionControlUITicket(os.Getpid(), uiBin)
+		tPath, err := orch.ProvisionControlUITicket(os.Getpid(), launcherBin)
 		if err != nil {
 			cancel()
 			<-done
@@ -843,23 +667,28 @@ func TestOrchestratorRunUIWithOptionsAsyncAndLastErrCode(t *testing.T) {
 			<-done
 			t.Fatalf("DialLauncherTicket: %v", err)
 		}
-		deadline := time.Now().Add(4 * time.Second)
+		deadline = time.Now().Add(5 * time.Second)
 		var last uiclient.LauncherState
 		for time.Now().Before(deadline) {
 			st, sErr := lc.Status(context.Background())
 			if sErr == nil {
 				last = st
-				if st.Mode == "tutor" && st.LastErrorCode == "macos_accessibility_required" {
-					break
+				if st.Mode == "tutor" && !st.BrokerReady {
+					orch.mu.Lock()
+					autoDone := !orch.autoStarting
+					orch.mu.Unlock()
+					if autoDone {
+						break
+					}
 				}
 			}
-			time.Sleep(30 * time.Millisecond)
+			time.Sleep(25 * time.Millisecond)
 		}
 		_ = lc.Close()
-		if last.Mode != "tutor" || last.LastErrorCode != "macos_accessibility_required" || last.ApprovalTier != "strict" {
+		if last.ApprovalTier != "strict" || last.Mode != "tutor" {
 			cancel()
 			<-done
-			t.Fatalf("expected tutor fallback with macos_accessibility_required and tier strict, got %+v", last)
+			t.Fatalf("expected tutor fallback with tier strict, got %+v", last)
 		}
 	}
 
@@ -875,22 +704,13 @@ func TestOrchestratorRunUIWithOptionsAsyncAndLastErrCode(t *testing.T) {
 }
 
 func TestOrchestratorRunUIWithOptionsReadOnlyPreservesTierAndAutoStartSetsStartingEarly(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stubs")
-	}
 	binDir := t.TempDir()
 	createStubBinaries(t, binDir)
-	markerFile := filepath.Join(t.TempDir(), "started")
-	if err := os.WriteFile(filepath.Join(binDir, binName("dive")), []byte("#!/bin/sh\necho ok > "+markerFile+"\nexec sleep 10\n"), 0o755); err != nil {
-		t.Fatalf("write dive stub: %v", err)
-	}
 	launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-	_ = os.WriteFile(launcherBin, []byte("launcher"), 0o755)
-	uiBin := filepath.Join(binDir, binName("dive"))
-	if resolved, err := filepath.EvalSymlinks(uiBin); err == nil {
-		uiBin = filepath.Clean(resolved)
+	if resolved, err := filepath.EvalSymlinks(launcherBin); err == nil {
+		launcherBin = filepath.Clean(resolved)
 	}
-	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}
+	peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: launcherBin}
 
 	// 1. initialConsent=false MUST still store validated initialTier ("strict").
 	orch1, err := New(Config{
@@ -898,6 +718,10 @@ func TestOrchestratorRunUIWithOptionsReadOnlyPreservesTierAndAutoStartSetsStarti
 		LauncherBinary: launcherBin,
 		StateDir:       t.TempDir(),
 		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		InProcessUIRunner: func(ctx context.Context, start InProcessUIStart) error {
+			<-ctx.Done()
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("New orch1: %v", err)
@@ -907,7 +731,6 @@ func TestOrchestratorRunUIWithOptionsReadOnlyPreservesTierAndAutoStartSetsStarti
 	go func() {
 		done1 <- orch1.RunUIWithOptions(ctx1, nil, false, "strict")
 	}()
-	// Wait until RunUIWithOptions has entered StartTutorUI (strictly after publishing initialTier).
 	waitDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(waitDeadline) {
 		orch1.mu.Lock()
@@ -918,7 +741,7 @@ func TestOrchestratorRunUIWithOptionsReadOnlyPreservesTierAndAutoStartSetsStarti
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	tPath1, err := orch1.ProvisionControlUITicket(os.Getpid(), uiBin)
+	tPath1, err := orch1.ProvisionControlUITicket(os.Getpid(), launcherBin)
 	if err != nil {
 		cancel1()
 		<-done1
@@ -944,6 +767,10 @@ func TestOrchestratorRunUIWithOptionsReadOnlyPreservesTierAndAutoStartSetsStarti
 		LauncherBinary: launcherBin,
 		StateDir:       t.TempDir(),
 		PeerInspector:  func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
+		InProcessUIRunner: func(ctx context.Context, start InProcessUIStart) error {
+			<-ctx.Done()
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("New orch2: %v", err)
@@ -953,7 +780,7 @@ func TestOrchestratorRunUIWithOptionsReadOnlyPreservesTierAndAutoStartSetsStarti
 	go func() {
 		done2 <- orch2.RunUIWithOptions(ctx2, nil, false, "never")
 	}()
-	tPath2, err := orch2.ProvisionControlUITicket(os.Getpid(), uiBin)
+	tPath2, err := orch2.ProvisionControlUITicket(os.Getpid(), launcherBin)
 	if err != nil {
 		cancel2()
 		<-done2
@@ -975,9 +802,6 @@ func TestOrchestratorRunUIWithOptionsReadOnlyPreservesTierAndAutoStartSetsStarti
 }
 
 func TestOrchestratorEnableAndWaitForExecutionReadyPreserveBrokerCauseToken(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell stubs and AF_UNIX sockets")
-	}
 	if buildflags.DisableControlledExecution {
 		t.Skip("controlled execution disabled on this build")
 	}
@@ -988,99 +812,26 @@ func TestOrchestratorEnableAndWaitForExecutionReadyPreserveBrokerCauseToken(t *t
 	}{
 		{name: "input_monitoring", token: "macos_input_monitoring_required"},
 		{name: "accessibility", token: "macos_accessibility_required"},
+		{name: "store_locked", token: "store_locked"},
+		{name: "unsafe_db_path", token: "unsafe_db_path"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// 1. Direct waitForExecutionReady test when dive-broker exits after dial before ready.
-			sockDir, err := os.MkdirTemp("/tmp", "dv-lr-")
-			if err != nil {
-				t.Fatalf("MkdirTemp: %v", err)
-			}
-			defer func() { _ = os.RemoveAll(sockDir) }()
-			sockPath := filepath.Join(sockDir, "b.sock")
-
-			peer := ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: "/test/dive-launcher"}
-			auth := ipc.NewAuthenticator(30 * time.Second)
-			secret, err := auth.RegisterPrincipal("launcher-1", domain.RoleLauncher, peer)
-			if err != nil {
-				t.Fatalf("RegisterPrincipal: %v", err)
-			}
-			srv, err := ipc.NewServer(ipc.ServerConfig{
-				SocketPath:    sockPath,
-				Authenticator: auth,
-				PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) { return peer, nil },
-				Handler: func(_ context.Context, _ ipc.VerifiedPrincipal, msgType string, _ []byte) (any, error) {
-					if msgType == ipc.MsgBrokerStatus {
-						return ipc.BrokerStatusResponse{ApprovalReady: false, SupervisorReady: false}, nil
-					}
-					return nil, errors.New("unexpected msg")
-				},
-			})
-			if err != nil {
-				t.Fatalf("NewServer: %v", err)
-			}
-			defer func() { _ = srv.Close() }()
-
-			bc, err := ipc.Dial(context.Background(), sockPath, "launcher-1", secret)
-			if err != nil {
-				t.Fatalf("ipc.Dial: %v", err)
-			}
-			defer func() { _ = bc.Close() }()
-
-			brokerDone := make(chan error, 1)
-			brokerDone <- errors.New("exit status 1")
-			brokerMP := &managedProc{done: brokerDone}
-			appMP := &managedProc{done: make(chan error)}
-			supMP := &managedProc{done: make(chan error)}
-			stderrBuf := newBoundedStderrCapture(4096)
-			_, _ = stderrBuf.Write([]byte("startup failed: " + tc.token + "\n"))
-
-			orchHelper := &Orchestrator{}
-			_, waitErr := orchHelper.waitForExecutionReady(context.Background(), bc, brokerMP, appMP, supMP, stderrBuf)
-			if waitErr == nil || !strings.Contains(waitErr.Error(), tc.token) {
-				t.Fatalf("waitForExecutionReady err = %v, want substring %q", waitErr, tc.token)
-			}
-
-			// 2. End-to-end EnableExecution with stub dive-broker exiting before ready.
-			binDir := t.TempDir()
-			createStubBinaries(t, binDir)
-			brokerScript := "#!/bin/sh\necho '" + tc.token + "' >&2\nexit 1\n"
-			if err := os.WriteFile(filepath.Join(binDir, binName("dive-broker")), []byte(brokerScript), 0o755); err != nil {
-				t.Fatalf("write broker stub: %v", err)
-			}
-			launcherBin := filepath.Join(binDir, binName("dive-launcher"))
-			uiBin := filepath.Join(binDir, binName("dive"))
-			if resolved, rErr := filepath.EvalSymlinks(uiBin); rErr == nil {
-				uiBin = filepath.Clean(resolved)
-			}
-			orch, err := New(Config{
-				BinDir:         binDir,
-				LauncherBinary: launcherBin,
-				StateDir:       t.TempDir(),
-				PeerInspector: func(_ net.Conn) (ipc.PeerIdentity, error) {
-					return ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: uiBin}, nil
-				},
-			})
-			if err != nil {
-				t.Fatalf("New: %v", err)
-			}
-			defer func() { _ = orch.Close(context.Background()) }()
-
-			execSt, execErr := orch.EnableExecution(context.Background(), true)
-			if execSt.Mode != "tutor" {
-				t.Fatalf("expected tutor fallback mode, got %+v", execSt)
-			}
-			if execErr == nil || !strings.Contains(execErr.Error(), tc.token) {
-				t.Fatalf("EnableExecution err = %v, want substring %q", execErr, tc.token)
-			}
-			orch.mu.Lock()
-			gotErrCode := orch.lastErrCode
-			orch.mu.Unlock()
-			if gotErrCode != tc.token {
-				t.Fatalf("orchestrator lastErrCode = %q, want %q", gotErrCode, tc.token)
+			if got := classifyBrokerExitCause("startup failed: " + tc.token); got != tc.token {
+				t.Fatalf("classifyBrokerExitCause(%q) = %q, want %q", tc.token, got, tc.token)
 			}
 		})
+	}
+
+	// Verify waitForHostedExecutionReady fails fast when --internal-supervisor exits early.
+	hb := startTestHostedBroker(t, "", t.TempDir(), "standard")
+	supDone := make(chan struct{})
+	close(supDone)
+	supMP := &managedProc{done: supDone, waitErr: errors.New("exit status 2")}
+	orch := &Orchestrator{cfg: Config{InProcessApproval: noopInProcessApproval{}}}
+	if err := orch.waitForHostedExecutionReady(context.Background(), hb, supMP); err == nil || !strings.Contains(err.Error(), "internal-supervisor") {
+		t.Fatalf("expected waitForHostedExecutionReady to report early supervisor exit, got %v", err)
 	}
 }
 

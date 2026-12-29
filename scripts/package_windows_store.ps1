@@ -109,9 +109,7 @@ foreach ($a in $RequiredAssets) {
     if (-not (Test-Path (Join-Path "packaging/assets" $a))) { $NeedGenIcons = $true; break }
 }
 foreach ($arch in $Architectures) {
-    foreach ($cmd in @("dive", "dive-launcher", "dive-approval")) {
-        if (-not (Test-Path "cmd/$cmd/rsrc_windows_$arch.syso")) { $NeedGenIcons = $true; break }
-    }
+    if (-not (Test-Path "cmd/dive-launcher/rsrc_windows_$arch.syso")) { $NeedGenIcons = $true; break }
 }
 if ($NeedGenIcons) {
     Write-Host "  -> Regenerating Windows 11 multi-scale/unplated icons and PE resources via scripts/gen_icons.go"
@@ -129,9 +127,8 @@ $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("dv-msstore-" + [System.
 $BundleInputDir = Join-Path $WorkDir "bundle-input"
 New-Item -ItemType Directory -Force -Path $BundleInputDir | Out-Null
 
-$AllBins = @("dive", "dive-approval", "dive-launcher", "dive-broker", "dive-supervisor", "dive-runtime", "dive-mcp")
-$GuiBins = @("dive", "dive-approval", "dive-launcher")
-$CliBins = @("dive-broker", "dive-supervisor", "dive-runtime", "dive-mcp")
+$AllBins = @("dive-launcher")
+$GuiBins = @("dive-launcher")
 
 $AllowedRootFiles = @(
     "AppxManifest.xml",
@@ -141,13 +138,7 @@ $AllowedRootFiles = @(
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "resources.pri",
-    "dive.exe",
-    "dive-approval.exe",
-    "dive-launcher.exe",
-    "dive-broker.exe",
-    "dive-supervisor.exe",
-    "dive-runtime.exe",
-    "dive-mcp.exe"
+    "dive-launcher.exe"
 )
 
 $ReceiptPackages = New-Object System.Collections.Generic.List[object]
@@ -196,26 +187,18 @@ try {
         $ManifestPath = Join-Path $StageDir "AppxManifest.xml"
         $ManifestXml.Save($ManifestPath)
 
-        # Build all 7 production binaries with -tags=msstore and CGO_ENABLED=0.
+        # Build unified dive-launcher.exe with -tags=msstore and CGO_ENABLED=0.
         $env:CGO_ENABLED = "0"
         $env:GOOS = "windows"
         $env:GOARCH = $arch
 
         $GuiLdFlags = "-s -w -H=windowsgui -X github.com/web-casa/divemakeup/internal/launcher.Version=$Version -X github.com/web-casa/divemakeup/internal/ui.AppVersion=$Version"
-        $CliLdFlags = "-s -w -X github.com/web-casa/divemakeup/internal/launcher.Version=$Version -X github.com/web-casa/divemakeup/internal/ui.AppVersion=$Version"
 
         $BuiltExeHashes = @{}
         foreach ($bin in $GuiBins) {
             Write-Host "  -> building ./cmd/$bin (windows/$arch, -tags=msstore, windowsgui)"
             $outExe = Join-Path $StageDir "$bin.exe"
             & $GoBin build -trimpath -tags="msstore" -ldflags="$GuiLdFlags" -o $outExe "./cmd/$bin"
-            if ($LASTEXITCODE -ne 0) { throw "build $bin ($arch) failed" }
-            $BuiltExeHashes["$bin.exe"] = (Get-FileHash -Algorithm SHA256 -Path $outExe).Hash.ToLowerInvariant()
-        }
-        foreach ($bin in $CliBins) {
-            Write-Host "  -> building ./cmd/$bin (windows/$arch, -tags=msstore)"
-            $outExe = Join-Path $StageDir "$bin.exe"
-            & $GoBin build -trimpath -tags="msstore" -ldflags="$CliLdFlags" -o $outExe "./cmd/$bin"
             if ($LASTEXITCODE -ne 0) { throw "build $bin ($arch) failed" }
             $BuiltExeHashes["$bin.exe"] = (Get-FileHash -Algorithm SHA256 -Path $outExe).Hash.ToLowerInvariant()
         }

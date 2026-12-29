@@ -7,6 +7,7 @@
 
 ## 2. Hard Dependency & Security Isolation Gates
 1. **Zero-MyGo Core**: None of the following packages or binaries may transitively import `github.com/egoist/mygo`:
+   - `./internal/buildflags/...`
    - `./internal/domain/...`
    - `./internal/dsl/...`
    - `./internal/ports/...`
@@ -14,11 +15,17 @@
    - `./internal/control/...`
    - `./internal/config/...`
    - `./internal/media/...`
+   - `./internal/skills/...`
+   - `./internal/eval/...`
    - `./internal/engine/...`
    - `./internal/adapters/realtime/...`
    - `./internal/ipc/...`
    - `./internal/uiclient/...`
    - `./internal/launcher/...`
+   - `./internal/brokerhost/...`
+   - `./internal/runtimehost/...`
+   - `./internal/supervisorhost/...`
+   - `./internal/mcphost/...`
    - `./internal/store/...`
    - `./internal/mcpserver/...`
    - `./internal/broker/...`
@@ -26,13 +33,13 @@
    - `./internal/telemetry/...`
    - `./internal/privacy/...`
    - `./internal/platform/...`
-   - `./cmd/dive-launcher`, `./cmd/dive-broker`, `./cmd/dive-supervisor`, `./cmd/dive-runtime`, `./cmd/dive-mcp`
-2. **M1 Read-Only Isolation Guarantee (per `docs/adr/0002-m1-readonly-boundaries.md` & `docs/adr/0004-unified-launcher-roleui-ipc.md`)**:
-   - Default builds of `./cmd/dive` must NOT link `./internal/broker`, `./internal/platform/takeover`, `./internal/input`, `./internal/executor`, `./internal/store`, `./internal/mcpserver`, `./internal/launcher`, or `modernc.org/sqlite`, and must NOT directly import `./internal/ipc` (all `RoleUI` read-only, emergency-stop, and user-confirmed scoped privacy-cleanup `MsgDataClear` communication routes exclusively through the AST-verified narrow package `./internal/uiclient` per `ADR-0004`). Allowed internal packages: `domain`, `dsl`, `control`, `decision`, `config`, `media`, `ui`, `uiclient`, `telemetry`, `ports`, `privacy`, `platform/observe`, `engine/tutor`, `engine/realtime`, `adapters/realtime/qwen`, `adapters/realtime/gemini`, `adapters/realtime/openai`, `adapters/realtime/doubao`, `adapters/realtime/custom`, `adapters/realtime/mock`, `adapters/mygo`.
+2. **Store Read-Only Isolation & Direct Unified Binary (per `docs/adr/0007-v0110-unified-single-binary-and-ux-first-safety.md`)**:
+   - Direct & MSStore builds ship the single unified binary `./cmd/dive-launcher` (`dive-launcher` / `dive-launcher.exe`). The retired standalone `cmd/dive-{broker,runtime,approval,supervisor,mcp}` binaries live in reusable internal packages (`internal/brokerhost`, `internal/runtimehost`, `internal/approvalui`, `internal/supervisorhost`, `internal/mcphost`).
+   - Mac App Store builds (`-tags="mygo_appstore,mas"`) and default `./cmd/dive` verification retain strict M1 Read-Only isolation: `./cmd/dive` must NOT link `./internal/broker`, `./internal/platform/takeover`, `./internal/input`, `./internal/executor`, `./internal/store`, `./internal/mcpserver`, `./internal/launcher`, or `modernc.org/sqlite`, and must NOT directly import `./internal/ipc` (all `RoleUI` IPC routes through AST-verified `./internal/uiclient`). Allowed internal packages: `buildflags`, `domain`, `dsl`, `control`, `decision`, `config`, `media`, `skills`, `ui`, `uiclient`, `ipc`, `telemetry`, `ports`, `privacy`, `platform/observe`, `engine/tutor`, `engine/realtime`, `adapters/realtime/{qwen,gemini,openai,doubao,custom,mock}`, `adapters/mygo`.
    - `internal/platform/observe` and `internal/privacy` MUST contain zero OS write/focus injection symbols (AST Gate 2b).
-   - Pure-Go M1 core packages (`config`, `media`, `decision`, `dsl`, `control`, `engine/...`, `adapters/realtime/...`) MUST NOT import `os/exec`, `unsafe`, `syscall`, `purego`, or `golang.org/x/sys` (AST Gate 2c).
-   - M1 requests ONLY Screen Recording + optional Microphone; Accessibility / Input Monitoring / Apple Events are forbidden until M1.5.
-3. **Approval Separation**: `cmd/dive-approval` is a minimal independent approval UI; it must never import model DSL parsers, Overlay renderers, or `ActionProposer` paths.
+   - Pure-Go core packages (`buildflags`, `config`, `media`, `decision`, `dsl`, `control`, `skills`, `eval`, `engine/...`, `adapters/realtime/...`) MUST NOT import `os/exec`, `unsafe`, `syscall`, `purego`, or `golang.org/x/sys` (AST Gate 2c).
+   - Store builds (`-tags=mas` / `-tags=msstore`) keep `SystemAudio: false` and forbid `KindSystem` (AST Gate 2d `-store=true`), and compile zero `os/exec` inside `internal/runtimehost` CLI bridge stubs. Direct builds allow opt-in `AudioConfig.SystemAudioEnabled` (`SystemAudio: true`).
+3. **Approval Separation**: `internal/approvalui` is a minimal approval UI reusable both in-process inside `dive-launcher` and via `--internal-approval` for headless `--mcp-stdio` sessions; it must never import model DSL parsers, Overlay renderers, or `ActionProposer` paths.
 4. **MyGo 1.0 Signals API Only**:
    - Pinned strictly to `github.com/egoist/mygo v1.0.0-beta.14` with no unapproved `replace` directives.
    - `ui.View` runs once per window; bind all dynamic labels, colors, and subtrees via `ui.Signal`, `func() T` closures, `ui.Dynamic`, `ui.Show`, or `ui.For`.
@@ -43,9 +50,9 @@
 ## 3. Mandatory Runtime, Concurrency & Safety Invariants
 1. **Authoritative IPC Identity**: All `SafetyBroker` authorization identities MUST originate from OS/HMAC-verified IPC peer records (`ipc.VerifiedPrincipal`), never from client-declared fields.
 2. **Fail-Closed Startup**: Real write execution is forbidden until both a live takeover monitor (`SetTakeoverMonitorHealthy(true)`) and a non-nil `TargetVerifier` are active.
-3. **Broker-Exclusive Challenges**: All `ApprovalChallenge` objects and `ChallengeNonce` values remain exclusive to `SafetyBroker` and the isolated `cmd/dive-approval` channel; never expose secret fields or mutable pointers to proposers.
+3. **Broker-Exclusive Challenges**: All `ApprovalChallenge` objects and `ChallengeNonce` values remain exclusive to `SafetyBroker` and the `internal/approvalui` channel (in-process or `--internal-approval`); never expose secret fields or mutable pointers to proposers.
 4. **UI Main-Thread Signal Writes**: All `ui.Signal` mutations MUST run on the owning window's UI thread via `ui.Context.Post(...)`; background stores remain pure lock-protected Go types.
-5. **Fresh Armed Approval Gestures**: `cmd/dive-approval` MUST block focused `Enter`/`Space` activation, start the arming timer only when the window is actually shown (`MarkShown`), and require a fresh armed primary-pointer press-and-release gesture.
+5. **Fresh Armed Approval Gestures**: `internal/approvalui` MUST start the `120ms` arming timer only when the window is actually shown (`MarkShown`), reject bare unmodified `Enter`/`Space` activation and `OriginVoice` for `needsHand`, accept armed `Cmd+Enter`/`Ctrl+Enter` (`OriginKeyboardShortcut`) or fresh armed primary-pointer press-and-release (`OriginPhysicalPointer`) for approval, and allow `Esc` immediate rejection.
 6. **Fail-Closed Input Ownership**: Every `InputLedger` ownership transition MUST handle persistence errors and partial release failures without deleting unconfirmed/unreleased entries.
 7. **Per-Target Cross-Platform Gates**: All dependency isolation checks MUST run against every release `GOOS/GOARCH` target, never host-only.
 8. **Fail-Fast Dependency Analysis**: Any `go list` error or empty dependency graph MUST fail the gate script immediately.
@@ -63,6 +70,6 @@ Run `./scripts/check_gates.sh` before finishing any milestone step.
 ## 6. Mandatory Release Feature Verification Gates (End-to-End Real-OS DoD)
 Unit tests (`check_gates.sh`) and static reviews (Codex / Pi) verify safety invariants and concurrency, NOT user-perceived product completeness. Before tagging or publishing ANY release, ALL 4 release feature verification gates MUST be completed and checked off:
 1. **Explicit User-Visible Feature DoD Matrix**: Write an explicit checklist of every user-facing feature or bugfix promised in the release (with observable runtime acceptance criteria) before tagging; zero items may be assumed working from component mocks alone.
-2. **Packaged Multi-Process Default-Config E2E Verification**: Test the real packaged application bundle (`.app` / portable / `.deb`) launched via `dive-launcher` across all cooperating OS processes (`dive`, `dive-broker`, `dive-approval`, `dive-runtime`, `dive-mcp`) under default out-of-the-box configuration (no hidden test flags or single-process stubs substituting for cross-process IPC).
+2. **Packaged Unified-Binary Default-Config E2E Verification**: Test the real packaged application bundle (`.app` / portable / `.deb`) launched via unified `dive-launcher` (with `--internal-supervisor` and optional `--internal-approval` / `--mcp-stdio` modes) under default out-of-the-box configuration (no hidden test flags or stubs substituting for real OS behavior).
 3. **Multi-Frame Real-OS Screenshot Audit (Motion + Localization + Layout)**: On real OS targets (e.g., `ovh-pve` macOS VM), capture sequential multi-frame screenshots across dynamic user flows (idle -> summon/thinking -> cursor movement/action execution -> approval/settings -> completion) and visually inspect EVERY screenshot in the main session for: (a) visible rendering of new motion/UI features, (b) 100% localization completeness with zero untranslated English/enum leaks or text clipping, and (c) proper window z-order and focus handoff.
 4. **Black-Box Subprocess Regression Tests in CI**: Every cross-process bug (IPC, multi-instance `--mcp-stdio`, state locking, revision sync, env/locale propagation) MUST include an automated subprocess/black-box regression test so single-process mock blind spots cannot recur.

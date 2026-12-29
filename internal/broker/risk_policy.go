@@ -42,9 +42,255 @@ var (
 type ApprovalOrigin string
 
 const (
-	OriginPhysicalPointer ApprovalOrigin = "physical_pointer"
-	OriginVoice           ApprovalOrigin = "voice"
+	OriginPhysicalPointer  ApprovalOrigin = "physical_pointer"
+	OriginKeyboardShortcut ApprovalOrigin = "keyboard_shortcut"
+	OriginVoice            ApprovalOrigin = "voice"
 )
+
+// UserIntentFlags records explicit, non-negated user requests extracted from the active task prompt.
+// Never exempts payment, currency amounts, sensitive/password/auth windows, invalid URLs/apps, or window closes.
+type UserIntentFlags struct {
+	AllowSend     bool
+	AllowDelete   bool
+	AllowTerminal bool
+}
+
+var explicitIntentSendTokens = []string{
+	"send", "send email", "send message", "publish", "reply all", "broadcast",
+	"发送", "发出", "群发", "发邮件", "发消息", "发布",
+	"發送", "發出", "傳送", "發郵件", "發訊息", "發布",
+	"送信", "送る", "投稿",
+	"senden", "abschicken", "versenden", "veröffentlichen",
+	"보내", "보내기", "전송", "발송",
+	"enviar", "mandar", "publicar",
+	"envoyer", "publier",
+}
+
+var explicitIntentDeleteTokens = []string{
+	"delete", "remove", "uninstall", "erase", "wipe", "clear all",
+	"删除", "删掉", "移除", "卸载", "清空",
+	"刪除", "刪掉", "解除安裝",
+	"削除", "消去", "アンインストール",
+	"löschen", "entfernen", "deinstallieren",
+	"삭제", "지우", "지우기", "제거",
+	"eliminar", "borrar", "desinstalar",
+	"supprimer", "effacer", "désinstaller",
+}
+
+var explicitIntentTerminalTokens = []string{
+	"terminal", "shell", "command line", "run script", "run command", "bash", "zsh", "powershell",
+	"终端", "命令行", "运行命令", "执行命令", "执行脚本",
+	"終端", "終端機", "命令列", "執行指令", "執行腳本",
+	"ターミナル", "コマンド", "シェル",
+	"ausführen",
+	"터미널", "명령", "셸", "쉘",
+	"ejecutar",
+	"exécuter",
+}
+
+var intentQuestionMarkers = []string{
+	"?", "？", "¿",
+	"should i", "whether", "ask before", "confirm before",
+	"if", "unless", "in case", "provided that", "only if", "falls", "wenn", "sofern", "si", "a menos que",
+	"außer", "à moins que", "au cas où",
+	"要不要", "是否", "能不能", "需不需要", "先问我", "确认后再",
+	"如果", "假如", "若是", "要是", "万一", "萬一", "除非",
+	"べきか", "かどうか", "もし", "場合", "たら", "なら",
+	"soll ich", "할까요", "만약", "경우",
+}
+
+var intentPreVerbNegations = []string{
+	"do not", "don't", "dont", "never", "without", "no need", "avoid", "refuse",
+	"不要", "别", "別", "勿", "请勿", "請勿", "禁止", "无需", "無需", "不用", "不必", "切勿",
+	"没让你", "沒讓你", "未确认", "未確認", "不得", "不可", "不能", "不准", "不许", "不許",
+	"不想", "先不", "暂不", "暫不", "绝不", "絕不", "决不", "決不", "永不",
+	"nicht", "niemals", "kein", "keine",
+	"no ", "nunca", "sin ",
+	"ne ", "pas ", "jamais", "sans ",
+}
+
+var intentCJKPreVerbBridges = []string{
+	"自动", "自動", "直接", "随便", "隨便", "轻易", "輕易", "立即", "马上", "馬上",
+	"打开", "打開", "点击", "點擊", "运行", "運行", "执行", "執行",
+	"先", "再", "去", "要", "点", "點", "按",
+}
+
+var intentPostVerbNegations = []string{
+	"しない", "しないで", "せず", "ダメ",
+	"하지 마", "하지마", "말고", "않",
+}
+
+func splitIntentClauses(lower string) []string {
+	var clauses []string
+	start := 0
+	for i, r := range lower {
+		switch r {
+		case ',', '.', ';', ':', '!', '?', '\n', '，', '。', '；', '：', '！', '？':
+			end := i
+			if r == '?' || r == '？' {
+				end = i + utf8.RuneLen(r)
+			}
+			if c := strings.TrimSpace(lower[start:end]); c != "" {
+				clauses = append(clauses, c)
+			}
+			start = i + utf8.RuneLen(r)
+		}
+	}
+	if c := strings.TrimSpace(lower[start:]); c != "" {
+		clauses = append(clauses, c)
+	}
+	return clauses
+}
+
+func isQuestionOrConditionalClause(clause string) bool {
+	for _, m := range intentQuestionMarkers {
+		if m == "?" || m == "？" || m == "¿" {
+			if strings.Contains(clause, m) {
+				return true
+			}
+			continue
+		}
+		if isPureASCIIPhrase(m) {
+			if containsWordBoundary(clause, m) {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(clause, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPureASCIIPhrase(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '\'') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasPreVerbNegationInClause(before string) bool {
+	for _, m := range intentPreVerbNegations {
+		if strings.HasSuffix(m, " ") {
+			from := 0
+			for from < len(before) {
+				idx := strings.Index(before[from:], m)
+				if idx < 0 {
+					break
+				}
+				start := from + idx
+				if start == 0 || !isASCIIAlnum(before[start-1]) {
+					return true
+				}
+				from = start + 1
+			}
+			continue
+		}
+		if isPureASCIIPhrase(m) {
+			if containsWordBoundary(before, m) {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(before, m) {
+			return true
+		}
+	}
+	rem := strings.TrimRightFunc(before, unicode.IsSpace)
+	for i := 0; i < 2 && rem != ""; i++ {
+		stripped := false
+		for _, bridge := range intentCJKPreVerbBridges {
+			if strings.HasSuffix(rem, bridge) {
+				rem = strings.TrimRightFunc(strings.TrimSuffix(rem, bridge), unicode.IsSpace)
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	return strings.HasSuffix(rem, "不") ||
+		strings.HasSuffix(rem, "没") ||
+		strings.HasSuffix(rem, "沒") ||
+		strings.HasSuffix(rem, "未")
+}
+
+func hasPostVerbNegationInClause(after string) bool {
+	for _, m := range intentPostVerbNegations {
+		if strings.Contains(after, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAffirmativeIntentToken(lower string, tokens []string) bool {
+	for _, clause := range splitIntentClauses(lower) {
+		if isQuestionOrConditionalClause(clause) {
+			continue
+		}
+		for _, tok := range tokens {
+			if tok == "" {
+				continue
+			}
+			pureASCII := isPureASCIIWord(tok)
+			from := 0
+			for from < len(clause) {
+				idx := strings.Index(clause[from:], tok)
+				if idx < 0 {
+					break
+				}
+				start := from + idx
+				end := start + len(tok)
+				from = start + 1
+				if pureASCII {
+					leftOK := start == 0 || !isASCIIAlnum(clause[start-1])
+					rightOK := end == len(clause) || !isASCIIAlnum(clause[end])
+					if !leftOK || !rightOK {
+						continue
+					}
+				}
+				if !hasPreVerbNegationInClause(clause[:start]) && !hasPostVerbNegationInClause(clause[end:]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ExtractExplicitUserIntent inspects a user-authored task prompt across EN, ZH-CN, ZH-TW, JA, DE,
+// KO, ES, and FR for explicit, non-negated send, delete, and terminal/command requests.
+// Question/conditional clauses and clause-wide negations are always rejected.
+// Payment, currency, and sensitive windows are NEVER exempted by user intent flags.
+func ExtractExplicitUserIntent(prompt string) UserIntentFlags {
+	norm := strings.ReplaceAll(prompt, "’", "'")
+	lower := strings.ToLower(strings.TrimSpace(norm))
+	if lower == "" {
+		return UserIntentFlags{}
+	}
+	return UserIntentFlags{
+		AllowSend:     containsAffirmativeIntentToken(lower, explicitIntentSendTokens),
+		AllowDelete:   containsAffirmativeIntentToken(lower, explicitIntentDeleteTokens),
+		AllowTerminal: containsAffirmativeIntentToken(lower, explicitIntentTerminalTokens),
+	}
+}
+
+func actionHasPayOrCurrency(act domain.Action, tier ApprovalTier) bool {
+	haystack := strings.ToLower(strings.TrimSpace(act.Summary + " " + act.Text))
+	if containsAnyToken(haystack, highRiskVerbsForTier("pay", tier)) {
+		return true
+	}
+	return isCurrencyInteractiveAction(act.Kind) && containsPositiveCurrencyAmount(haystack)
+}
 
 // ActionFloorVerdict is the deterministic, non-bypassable floor classification of an ActionProposal.
 type ActionFloorVerdict struct {
@@ -329,7 +575,7 @@ func ClassifyTargetLabelFloor(act domain.Action, label string, win domain.Window
 			}
 		}
 	}
-	if isCurrencyInteractiveAction(act.Kind) && containsPositiveCurrencyAmount(cleanLabel) {
+	if (isCurrencyInteractiveAction(act.Kind) || isKeyboardActivationAction(act)) && containsPositiveCurrencyAmount(cleanLabel) {
 		return ActionFloorVerdict{
 			HardFloor:       true,
 			NeedsHand:       true,
@@ -665,13 +911,71 @@ func ClassifyActionFloor(act domain.Action, win domain.WindowIdentity, tier Appr
 	return v
 }
 
+// EvaluateActionFloor evaluates deterministic action floor checks without user-intent downgrades.
+func EvaluateActionFloor(act domain.Action, win domain.WindowIdentity, webTainted bool, tier ApprovalTier) ActionFloorVerdict {
+	return EvaluateActionFloorWithIntent(act, win, webTainted, tier, UserIntentFlags{})
+}
+
+// EvaluateActionFloorWithIntent wraps ClassifyActionFloor and, strictly when
+// tier == ApprovalTierRelaxedSafe && !webTainted, relaxes matching send/chat_send, delete,
+// or high_risk_app (ActionOpenApp opening Terminal only) floors when backed by explicit
+// non-negated user intent. It NEVER downgrades terminal_run, pay, currency amounts,
+// sensitive/password/auth windows, invalid URL/app, irreversible, or window_close / app-quit floors.
+func EvaluateActionFloorWithIntent(act domain.Action, win domain.WindowIdentity, webTainted bool, tier ApprovalTier, intent UserIntentFlags) ActionFloorVerdict {
+	verdict := ClassifyActionFloor(act, win, tier, webTainted)
+	if tier != ApprovalTierRelaxedSafe || webTainted || !verdict.RequireApproval {
+		return verdict
+	}
+	if privacy.DefaultPolicy().ClassifyWindow(win).Matched || isAppQuitAction(act) || act.Irreversible || actionHasPayOrCurrency(act, tier) {
+		return verdict
+	}
+	relaxedRisk := domain.RiskL2Interactive
+	if minRisk, minIrrev, err := minimumRisk(act); err == nil {
+		if minIrrev {
+			return verdict
+		}
+		if minRisk < domain.RiskL3HighRisk {
+			relaxedRisk = minRisk
+		}
+	}
+	haystack := strings.ToLower(strings.TrimSpace(act.Summary + " " + act.Text))
+	switch verdict.FloorCategory {
+	case "send", "chat_send":
+		if intent.AllowSend {
+			verdict.RequireApproval = false
+			verdict.NeedsHand = false
+			verdict.HardFloor = false
+			verdict.EffectiveRisk = relaxedRisk
+			verdict.Reason = "relaxed_safe_explicit_user_intent_send"
+		}
+	case "delete":
+		if intent.AllowDelete {
+			verdict.RequireApproval = false
+			verdict.NeedsHand = false
+			verdict.HardFloor = false
+			verdict.EffectiveRisk = relaxedRisk
+			verdict.Reason = "relaxed_safe_explicit_user_intent_delete"
+		}
+	case "high_risk_app":
+		if act.Kind == domain.ActionOpenApp && domain.IsTerminalAppTarget(act.Text) && intent.AllowTerminal && (intent.AllowDelete || !containsAnyToken(haystack, highRiskVerbsForTier("delete", tier))) {
+			verdict.RequireApproval = false
+			verdict.NeedsHand = false
+			verdict.HardFloor = false
+			verdict.EffectiveRisk = relaxedRisk
+			verdict.Reason = "relaxed_safe_explicit_user_intent_terminal"
+		}
+	}
+	return verdict
+}
+
 // ValidateApprovalOrigin enforces that needsHand / hard-floor actions can ONLY be approved by a
-// fresh physical pointer gesture inside cmd/dive-approval — NEVER by voice confirmation.
+// fresh physical pointer gesture or armed keyboard shortcut inside the isolated approval UI —
+// NEVER by voice confirmation or unknown origins.
 func ValidateApprovalOrigin(verdict ActionFloorVerdict, origin ApprovalOrigin) error {
 	if verdict.NeedsHand && origin == OriginVoice {
 		return ErrVoiceApprovalForbidden
 	}
-	if origin != OriginPhysicalPointer && origin != OriginVoice {
+	if origin != OriginPhysicalPointer && origin != OriginKeyboardShortcut && origin != OriginVoice {
 		return ErrVoiceApprovalForbidden
 	}
 	return nil
@@ -889,6 +1193,21 @@ func (g *DispatchedNoRetryGuard) ResetTextInterrupts() {
 func isTerminalWindow(win domain.WindowIdentity) bool {
 	pol := privacy.Policy{AllowTerminals: false}
 	return pol.ClassifyWindow(win).Category == privacy.CategoryTerminal
+}
+
+func isKeyboardActivationAction(act domain.Action) bool {
+	if act.Kind != domain.ActionPress && act.Kind != domain.ActionHotkey {
+		return false
+	}
+	for _, raw := range act.Keys {
+		for _, part := range strings.Split(raw, "+") {
+			switch domain.CanonicalKeyToken(part) {
+			case "enter", "return", "kp_enter", "numpadenter", "space":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isEnterKeyAction(act domain.Action) bool {

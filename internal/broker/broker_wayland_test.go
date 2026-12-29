@@ -360,3 +360,195 @@ func TestBrokerWaylandDesktopApprovalReVerification(t *testing.T) {
 		}
 	})
 }
+
+func TestBrokerWaylandDesktopDualMonitorMetadataOnly(t *testing.T) {
+	ctx := context.Background()
+	unionBounds := domain.Rect{X: 0, Y: 0, Width: 3584, Height: 1152}
+	makeObs := func(tiles []domain.DisplayTransform, bounds domain.Rect) domain.ObservationSnapshot {
+		win := domain.WindowIdentity{
+			WindowID:  "wayland-desktop",
+			AppID:     "wayland-compositor",
+			Bounds:    bounds,
+			Integrity: domain.IntegrityMedium,
+		}
+		obs := desktopObs(1, 1, 1, win, nil)
+		obs.EncodedJPEG = nil
+		obs.Layout = domain.CompositionLayout{
+			EncodedSize: domain.Size{Width: bounds.Width, Height: bounds.Height},
+			Tiles:       tiles,
+		}
+		return obs
+	}
+
+	tiles := []domain.DisplayTransform{
+		{
+			DisplayID:      "DP-1",
+			Authorized:     true,
+			TileRect:       domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			CropRect:       domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			PhysicalBounds: domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			LogicalBounds:  domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
+			ScaleFactor:    1,
+		},
+		{
+			DisplayID:      "DP-2",
+			Authorized:     true,
+			TileRect:       domain.Rect{X: 1536, Y: 0, Width: 2048, Height: 1152},
+			CropRect:       domain.Rect{X: 0, Y: 0, Width: 2048, Height: 1152},
+			PhysicalBounds: domain.Rect{X: 1536, Y: 0, Width: 2048, Height: 1152},
+			LogicalBounds:  domain.Rect{X: 1536, Y: 0, Width: 2048, Height: 1152},
+			ScaleFactor:    1,
+		},
+	}
+
+	b, exec, _ := newWaylandTestBroker(t, ApprovalTierRelaxedSafe, func() domain.ObservationSnapshot {
+		return makeObs(tiles, unionBounds)
+	})
+	b.physicalCoords = false
+
+	// 1. Metadata-only scroll/move/click on Monitor 2 (2560, 500) succeed.
+	for i, act := range []domain.Action{
+		{Kind: domain.ActionScroll, TargetPoint: domain.Point{X: 2560, Y: 500}, DeltaY: -120},
+		{Kind: domain.ActionMove, TargetPoint: domain.Point{X: 2560, Y: 500}},
+		{Kind: domain.ActionClick, TargetPoint: domain.Point{X: 2560, Y: 500}},
+	} {
+		res, err := b.Propose(ctx, domain.ActionProposal{
+			SessionID:       "s-desktop",
+			Epoch:           b.CurrentEpoch(),
+			PrincipalID:     "rt-1",
+			PrincipalRole:   domain.RoleRuntime,
+			ActionID:        "wl-dual-ok-" + string(rune('a'+i)),
+			DisplayRevision: 1,
+			TargetRevision:  1,
+			Action:          act,
+		})
+		if err != nil || (res.Outcome != domain.OutcomeSubmitted && res.Outcome != domain.OutcomeVerified) {
+			t.Fatalf("dual-monitor metadata-only action %q at (2560,500) failed: outcome=%v err=%v reason=%q", act.Kind, res.Outcome, err, res.Reason)
+		}
+	}
+	if len(exec.executed) != 3 {
+		t.Fatalf("expected 3 executed actions on Monitor 2, got %d", len(exec.executed))
+	}
+
+	// 2. L-shaped dead-space gap (500, 1000) is inside union Bounds but outside both display tiles -> rejected.
+	gapActions := []domain.Action{
+		{Kind: domain.ActionMove, TargetPoint: domain.Point{X: 500, Y: 1000}},
+		{Kind: domain.ActionClick, TargetPoint: domain.Point{X: 500, Y: 1000}},
+		{Kind: domain.ActionScroll, TargetPoint: domain.Point{X: 500, Y: 1000}, DeltaY: -120},
+		{Kind: domain.ActionDrag, TargetPoint: domain.Point{X: 200, Y: 200}, EndPoint: domain.Point{X: 500, Y: 1000}},
+		{Kind: domain.ActionDrag, TargetPoint: domain.Point{X: 200, Y: 200}, EndPoint: domain.Point{X: 2560, Y: 500}, Waypoints: []domain.Point{{X: 500, Y: 1000}}},
+	}
+	for i, act := range gapActions {
+		_, err := b.Propose(ctx, domain.ActionProposal{
+			SessionID:       "s-desktop",
+			Epoch:           b.CurrentEpoch(),
+			PrincipalID:     "rt-1",
+			PrincipalRole:   domain.RoleRuntime,
+			ActionID:        "wl-dual-gap-" + string(rune('a'+i)),
+			DisplayRevision: 1,
+			TargetRevision:  1,
+			Action:          act,
+		})
+		if !errors.Is(err, ErrTargetVerification) || !strings.Contains(err.Error(), "outside active Wayland displays") {
+			t.Fatalf("gap action %q expected ErrTargetVerification outside active Wayland displays, got %v", act.Kind, err)
+		}
+	}
+	if len(exec.executed) != 3 {
+		t.Fatalf("dead-space gap actions must not execute, got %d executed", len(exec.executed))
+	}
+
+	// 3. Coordinate-less scroll without DisplayID centers on Monitor 1 tile (768, 432), not union center (1792, 576).
+	res, err := b.Propose(ctx, domain.ActionProposal{
+		SessionID:       "s-desktop",
+		Epoch:           b.CurrentEpoch(),
+		PrincipalID:     "rt-1",
+		PrincipalRole:   domain.RoleRuntime,
+		ActionID:        "wl-dual-scroll-default",
+		DisplayRevision: 1,
+		TargetRevision:  1,
+		Action:          domain.Action{Kind: domain.ActionScroll, CoordinateLess: true, DeltaY: -120},
+	})
+	if err != nil || (res.Outcome != domain.OutcomeSubmitted && res.Outcome != domain.OutcomeVerified) {
+		t.Fatalf("coordinate-less scroll failed: outcome=%v err=%v reason=%q", res.Outcome, err, res.Reason)
+	}
+	gotPt := exec.executed[len(exec.executed)-1].TargetPoint
+	if gotPt != (domain.Point{X: 768, Y: 432}) {
+		t.Fatalf("expected coordinate-less scroll on Monitor 1 center (768,432), got %+v", gotPt)
+	}
+
+	// 4. Coordinate-less scroll with DisplayID="DP-2" centers on Monitor 2 tile (2560, 576).
+	res, err = b.Propose(ctx, domain.ActionProposal{
+		SessionID:       "s-desktop",
+		Epoch:           b.CurrentEpoch(),
+		PrincipalID:     "rt-1",
+		PrincipalRole:   domain.RoleRuntime,
+		ActionID:        "wl-dual-scroll-dp2",
+		DisplayRevision: 1,
+		TargetRevision:  1,
+		Action:          domain.Action{Kind: domain.ActionScroll, CoordinateLess: true, DisplayID: "DP-2", DeltaY: -120},
+	})
+	if err != nil || (res.Outcome != domain.OutcomeSubmitted && res.Outcome != domain.OutcomeVerified) {
+		t.Fatalf("coordinate-less scroll on DP-2 failed: outcome=%v err=%v reason=%q", res.Outcome, err, res.Reason)
+	}
+	gotPt = exec.executed[len(exec.executed)-1].TargetPoint
+	if gotPt != (domain.Point{X: 2560, Y: 576}) {
+		t.Fatalf("expected coordinate-less scroll on DP-2 center (2560,576), got %+v", gotPt)
+	}
+
+	// 5. Gap layout where union center (1100, 300) is dead space -> coordinate-less scroll lands on Monitor 1 center (500, 300).
+	gapTiles := []domain.DisplayTransform{
+		{
+			DisplayID:      "DP-1",
+			Authorized:     true,
+			TileRect:       domain.Rect{X: 0, Y: 0, Width: 1000, Height: 600},
+			CropRect:       domain.Rect{X: 0, Y: 0, Width: 1000, Height: 600},
+			PhysicalBounds: domain.Rect{X: 0, Y: 0, Width: 1000, Height: 600},
+			LogicalBounds:  domain.Rect{X: 0, Y: 0, Width: 1000, Height: 600},
+			ScaleFactor:    1,
+		},
+		{
+			DisplayID:      "DP-2",
+			Authorized:     true,
+			TileRect:       domain.Rect{X: 1200, Y: 0, Width: 1000, Height: 600},
+			CropRect:       domain.Rect{X: 0, Y: 0, Width: 1000, Height: 600},
+			PhysicalBounds: domain.Rect{X: 1200, Y: 0, Width: 1000, Height: 600},
+			LogicalBounds:  domain.Rect{X: 1200, Y: 0, Width: 1000, Height: 600},
+			ScaleFactor:    1,
+		},
+	}
+	bGap, execGap, _ := newWaylandTestBroker(t, ApprovalTierRelaxedSafe, func() domain.ObservationSnapshot {
+		return makeObs(gapTiles, domain.Rect{X: 0, Y: 0, Width: 2200, Height: 600})
+	})
+	bGap.physicalCoords = false
+	res, err = bGap.Propose(ctx, domain.ActionProposal{
+		SessionID:       "s-desktop",
+		Epoch:           bGap.CurrentEpoch(),
+		PrincipalID:     "rt-1",
+		PrincipalRole:   domain.RoleRuntime,
+		ActionID:        "wl-gap-scroll-center",
+		DisplayRevision: 1,
+		TargetRevision:  1,
+		Action:          domain.Action{Kind: domain.ActionScroll, CoordinateLess: true, DeltaY: -120},
+	})
+	if err != nil || (res.Outcome != domain.OutcomeSubmitted && res.Outcome != domain.OutcomeVerified) {
+		t.Fatalf("coordinate-less scroll on gapped dual-monitor failed: outcome=%v err=%v reason=%q", res.Outcome, err, res.Reason)
+	}
+	if pt := execGap.executed[0].TargetPoint; pt != (domain.Point{X: 500, Y: 300}) {
+		t.Fatalf("expected coordinate-less scroll at (500,300) avoiding dead gap (1100,300), got %+v", pt)
+	}
+
+	// 6. Helper edge cases: primary-active tile preference, unknown displayID rejection, and empty-tiles fallback.
+	primaryTiles := []domain.DisplayTransform{
+		{DisplayID: "DP-1", LogicalBounds: domain.Rect{X: 0, Y: 0, Width: 1536, Height: 864}},
+		{DisplayID: "DP-2", IsPrimaryActive: true, LogicalBounds: domain.Rect{X: 1536, Y: 0, Width: 2048, Height: 1152}},
+	}
+	if pt, ok := resolveWaylandDesktopScrollCenter(unionBounds, "", primaryTiles, false); !ok || pt != (domain.Point{X: 2560, Y: 576}) {
+		t.Fatalf("expected primary-active tile center (2560,576), got %+v ok=%v", pt, ok)
+	}
+	if _, ok := resolveWaylandDesktopScrollCenter(unionBounds, "MISSING", tiles, false); ok {
+		t.Fatal("expected unknown displayID with non-empty tiles to return ok=false")
+	}
+	if pt, ok := resolveWaylandDesktopScrollCenter(unionBounds, "", nil, false); !ok || pt != (domain.Point{X: 1792, Y: 576}) {
+		t.Fatalf("expected empty-tiles fallback to union center (1792,576), got %+v ok=%v", pt, ok)
+	}
+}

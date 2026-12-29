@@ -2,9 +2,13 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -14,7 +18,7 @@ import (
 
 const (
 	ServerName    = "divemakeup-mcp"
-	ServerVersion = "0.10.2"
+	ServerVersion = "0.11.0"
 )
 
 // Backend abstracts the authenticated local IPC channel to the single login-session SafetyBroker.
@@ -32,7 +36,7 @@ type Backend interface {
 	PatchVFS(ctx context.Context, req ipc.VFSPatchRequest) (ipc.VFSFileResponse, error)
 }
 
-// ObserveInput requests a privacy-filtered desktop observation and single-use 30s token.
+// ObserveInput requests a privacy-filtered desktop observation and single-use 5m token.
 type ObserveInput struct {
 	IncludeImage bool `json:"include_image,omitempty" jsonschema:"Include a privacy-filtered base64 JPEG snapshot when permitted"`
 	MaxEdge      int  `json:"max_edge,omitempty" jsonschema:"Optional maximum image edge in pixels (64-2560) when include_image is true"`
@@ -49,10 +53,10 @@ type LeaseInput struct {
 // ProposeActionInput submits a bounded, typed desktop action proposal to SafetyBroker.
 // Principal identity is NEVER accepted from MCP callers; SafetyBroker stamps ipc.VerifiedPrincipal.
 type ProposeActionInput struct {
-	ActionID       string   `json:"action_id" jsonschema:"Globally unique idempotency ID for this desktop action"`
-	SessionID      string   `json:"session_id" jsonschema:"Active SafetyBroker session ID from divemakeup_status or divemakeup_acquire_lease"`
-	Epoch          uint64   `json:"epoch" jsonschema:"Current SafetyBroker monotonic epoch"`
-	ObservationID  string   `json:"observation_id" jsonschema:"Fresh observation snapshot ID grounding this action"`
+	ActionID       string   `json:"action_id,omitempty" jsonschema:"Optional globally unique idempotency ID for this desktop action (auto-generated when omitted; callers retrying side-effectful calls should reuse action_id for idempotency)"`
+	SessionID      string   `json:"session_id,omitempty" jsonschema:"Optional active SafetyBroker session ID (auto-acquired via broker lease when omitted)"`
+	Epoch          uint64   `json:"epoch,omitempty" jsonschema:"Optional SafetyBroker monotonic epoch (auto-acquired via broker lease when omitted or 0)"`
+	ObservationID  string   `json:"observation_id,omitempty" jsonschema:"Optional fresh observation snapshot ID grounding this action (auto-observed without image when omitted)"`
 	Kind           string   `json:"kind" jsonschema:"Action kind: open_url, open_app, move, click, double_click, right_click, drag, scroll, text, press, hotkey, release, focus_window"`
 	X              float64  `json:"x,omitempty" jsonschema:"Target point X in desktop logical coordinates"`
 	Y              float64  `json:"y,omitempty" jsonschema:"Target point Y in desktop logical coordinates"`
@@ -125,6 +129,16 @@ type VFSPatchInput struct {
 	ExpectedRev int64  `json:"expected_rev,omitempty" jsonschema:"Optional expected VFS revision for optimistic concurrency"`
 }
 
+var mcpFallbackActionSeq atomic.Uint64
+
+func randHex12() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%012x", mcpFallbackActionSeq.Add(1))
+}
+
 func boolPtr(v bool) *bool { return &v }
 
 // NewServer constructs an official Go MCP SDK server exposing Dive Makeup's controlled Computer Use
@@ -151,7 +165,7 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "divemakeup_observe",
-		Description: "Capture a sanitized, privacy-redacted observation of the active desktop and mint a single-use 30s observation_id required before divemakeup_propose_action.",
+		Description: "Capture a sanitized, privacy-redacted observation of the active desktop and mint a single-use 5m observation_id required before divemakeup_propose_action.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ObserveInput) (*mcp.CallToolResult, ipc.BrokerObserveResponse, error) {
 		res, err := backend.Observe(ctx, ipc.BrokerObserveRequest{
@@ -181,22 +195,62 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "divemakeup_propose_action",
-		Description: "Submit one versioned desktop action proposal to SafetyBroker. High-risk actions pause for isolated user approval; never returns approval secrets. When approval_required is true, poll divemakeup_action_result to inspect the final outcome and reason.",
+		Description: "Submit one versioned desktop action proposal to SafetyBroker. Only kind is required; omitted action_id, session_id, epoch, and observation_id are automatically generated or bound from the active lease and a fresh non-image observation. High-risk actions pause for isolated user approval; never returns approval secrets. When approval_required is true, poll divemakeup_action_result to inspect the final outcome and reason.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ProposeActionInput) (*mcp.CallToolResult, ProposeActionOutput, error) {
-		if strings.TrimSpace(in.ActionID) == "" {
-			return nil, ProposeActionOutput{}, errors.New("mcpserver: action_id is required")
-		}
-		if strings.TrimSpace(in.Kind) == "" {
+		kind := strings.TrimSpace(in.Kind)
+		if kind == "" {
 			return nil, ProposeActionOutput{}, errors.New("mcpserver: kind is required")
 		}
+		actionID := strings.TrimSpace(in.ActionID)
+		if actionID == "" {
+			actionID = "mcp-act-" + randHex12()
+		}
+		sessionID := strings.TrimSpace(in.SessionID)
+		epoch := in.Epoch
+		autoAcquired := false
+		releaseAutoLease := func() {
+			if !autoAcquired {
+				return
+			}
+			autoAcquired = false
+			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer relCancel()
+			_, _ = backend.ReleaseLease(relCtx)
+		}
+		if sessionID == "" || epoch == 0 {
+			lease, err := backend.AcquireLease(ctx, sessionID)
+			if err != nil {
+				return nil, ProposeActionOutput{}, fmt.Errorf("mcpserver: auto-acquire write lease failed: %w", err)
+			}
+			autoAcquired = lease.Acquired
+			if !lease.Acquired || strings.TrimSpace(lease.SessionID) == "" || lease.Epoch == 0 {
+				releaseAutoLease()
+				return nil, ProposeActionOutput{}, errors.New("mcpserver: auto-acquire write lease did not grant an active session and epoch")
+			}
+			sessionID = strings.TrimSpace(lease.SessionID)
+			epoch = lease.Epoch
+		}
+		observationID := strings.TrimSpace(in.ObservationID)
+		if observationID == "" {
+			obs, err := backend.Observe(ctx, ipc.BrokerObserveRequest{IncludeImage: false})
+			if err != nil {
+				releaseAutoLease()
+				return nil, ProposeActionOutput{}, fmt.Errorf("mcpserver: auto-observe failed: %w", err)
+			}
+			if obs.Redacted || strings.TrimSpace(obs.ObservationID) == "" {
+				releaseAutoLease()
+				return nil, ProposeActionOutput{}, errors.New("mcpserver: auto-observe returned redacted or empty observation_id (fail-closed)")
+			}
+			observationID = strings.TrimSpace(obs.ObservationID)
+		}
 		prop := domain.ActionProposal{
-			ActionID:      strings.TrimSpace(in.ActionID),
-			SessionID:     strings.TrimSpace(in.SessionID),
-			Epoch:         in.Epoch,
-			ObservationID: strings.TrimSpace(in.ObservationID),
+			ActionID:      actionID,
+			SessionID:     sessionID,
+			Epoch:         epoch,
+			ObservationID: observationID,
 			Action: domain.Action{
-				Kind:           domain.ActionKind(strings.TrimSpace(in.Kind)),
+				Kind:           domain.ActionKind(kind),
 				TargetPoint:    domain.Point{X: in.X, Y: in.Y},
 				EndPoint:       domain.Point{X: in.EndX, Y: in.EndY},
 				DeltaX:         in.DeltaX,
@@ -212,6 +266,7 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 		}
 		res, err := backend.ProposeAction(ctx, prop)
 		if err != nil {
+			releaseAutoLease()
 			return nil, ProposeActionOutput{}, err
 		}
 		out := ProposeActionOutput{
@@ -229,6 +284,9 @@ func NewServer(backend Backend) (*mcp.Server, error) {
 			if obsErr == nil {
 				out.NextObservation = &nextObs
 			}
+		}
+		if !res.ApprovalRequired {
+			releaseAutoLease()
 		}
 		return nil, out, nil
 	})

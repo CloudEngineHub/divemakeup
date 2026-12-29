@@ -3,13 +3,11 @@ package launcher
 import (
 	"context"
 	"encoding/json"
-	"net"
-	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
 
+	"github.com/web-casa/divemakeup/internal/brokerhost"
 	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/ipc"
 )
@@ -34,55 +32,26 @@ func TestV0715UserIntentsUndoTCCAndPracticeApproval(t *testing.T) {
 		}
 	})
 
-	t.Run("undo_forwards_to_live_broker_ipc", func(t *testing.T) {
-		sockDir, err := os.MkdirTemp("", "dv-lu715-*")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sock := filepath.Join(sockDir, "b.sock")
-		auth := ipc.NewAuthenticator(0)
-		secret, err := auth.RegisterPrincipal("launcher-1", domain.RoleLauncher, ipc.PeerIdentity{
-			PID:        100,
-			BinaryPath: "/bin/fake",
+	t.Run("undo_routes_to_live_inprocess_broker", func(t *testing.T) {
+		hb, err := brokerhost.Start(context.Background(), brokerhost.HostedConfig{
+			DisableLocalIPC:        true,
+			DBPath:                 t.TempDir() + "/broker.db",
+			SessionID:              "undo-test",
+			LedgerSnapshotPath:     t.TempDir() + "/ledger.json",
+			ApprovalTier:           "standard",
+			AllowedBinDir:          t.TempDir(),
+			RequireHealthyTakeover: false,
+			InProcessApproval:      noopInProcessApproval{},
 		})
 		if err != nil {
-			t.Fatalf("RegisterPrincipal: %v", err)
+			t.Fatalf("brokerhost.Start: %v", err)
 		}
-		var sawUndo bool
-		srv, err := ipc.NewServer(ipc.ServerConfig{
-			SocketPath:    sock,
-			Authenticator: auth,
-			PeerInspector: func(net.Conn) (ipc.PeerIdentity, error) {
-				return ipc.PeerIdentity{PID: 100, BinaryPath: "/bin/fake"}, nil
-			},
-			Handler: func(_ context.Context, vp ipc.VerifiedPrincipal, msgType string, _ []byte) (any, error) {
-				if vp.Role == domain.RoleLauncher && msgType == ipc.MsgUndoLastAction {
-					sawUndo = true
-					return ipc.UndoActionResponse{
-						Status:        "undone",
-						UndoneKind:    "scroll",
-						UndoneSummary: "Scroll down",
-					}, nil
-				}
-				return nil, ipc.ErrForbiddenRole
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		defer func() { _ = srv.Close() }()
-
-		client, err := ipc.Dial(context.Background(), sock, "launcher-1", secret)
-		if err != nil {
-			t.Fatalf("Dial: %v", err)
-		}
-		defer func() { _ = client.Close() }()
+		defer func() { _ = hb.Close(context.Background()) }()
 
 		o := &Orchestrator{
 			mode:         "controlled_exec",
 			approvalTier: "standard",
-			brokerClient: client,
+			hostedBroker: hb,
 		}
 		raw, _ := json.Marshal(ipc.UserIntentRequest{Action: "undo_last_action"})
 		res, err := o.handleControlIPC(context.Background(), uiVP, ipc.MsgUserIntent, raw)
@@ -90,8 +59,8 @@ func TestV0715UserIntentsUndoTCCAndPracticeApproval(t *testing.T) {
 			t.Fatalf("undo_last_action failed: %v", err)
 		}
 		resp := res.(ipc.UserIntentResponse)
-		if !sawUndo || resp.UndoResult == nil || resp.UndoResult.Status != "undone" || resp.UndoResult.UndoneKind != "scroll" {
-			t.Fatalf("unexpected forwarded undo result: saw=%v resp=%+v", sawUndo, resp)
+		if !resp.BrokerReady || resp.UndoResult == nil || resp.UndoResult.Status == "" {
+			t.Fatalf("unexpected in-process undo result: %+v", resp)
 		}
 	})
 

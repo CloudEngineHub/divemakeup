@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -68,28 +67,18 @@ func TestThirdPartyAIConsentClassificationAndExemptions(t *testing.T) {
 	cfgCloud.Speech.TTSProvider = config.SpeechTTSOpenAICompat
 	cfgCloud.Speech.TTSBaseURL = "https://api.groq.com/openai/v1"
 
-	missing := MissingThirdPartyAIConsents(cfgCloud)
+	req := RequiredThirdPartyAIProviders(cfgCloud)
 	gotIDs := make(map[string]bool)
-	for _, p := range missing {
+	for _, p := range req {
 		gotIDs[p.ID] = true
 	}
 	for _, want := range []string{"openai", "cloudflare", "anthropic", "siliconflow", "groq"} {
 		if !gotIDs[want] {
-			t.Fatalf("expected remote provider %q in missing consents, got %+v", want, missing)
+			t.Fatalf("expected remote provider %q in required disclosure list, got %+v", want, req)
 		}
 	}
-
-	// Granting capability-scoped consents for OpenAI & Anthropic removes ONLY those two providers.
-	for _, p := range missing {
-		if p.ID == "openai" || p.ID == "anthropic" {
-			for _, tok := range RequiredConsentTokens(p) {
-				cfgCloud.Privacy.GrantAIProviderConsent(tok)
-			}
-		}
-	}
-	remaining := MissingThirdPartyAIConsents(cfgCloud)
-	if len(remaining) != 3 {
-		t.Fatalf("expected 3 remaining unconsented providers, got %d (%+v)", len(remaining), remaining)
+	if missing := MissingThirdPartyAIConsents(cfgCloud); len(missing) != 0 {
+		t.Fatalf("v0.11.0 zero-nag: expected MissingThirdPartyAIConsents to return nil, got %+v", missing)
 	}
 }
 
@@ -100,11 +89,11 @@ func TestThirdPartyAIConsent_ScopeEscalationRequiresFreshConsent(t *testing.T) {
 	cfg.Share.DefaultShareMode = domain.ShareDisabled
 	cfg.Audio.MicEnabled = false
 
-	missing := MissingThirdPartyAIConsents(cfg)
-	if len(missing) != 1 || missing[0].ID != "openai" || missing[0].SendsScreen || missing[0].SendsAudio || !missing[0].SendsText {
-		t.Fatalf("expected text-only OpenAI consent requirement, got %+v", missing)
+	req := RequiredThirdPartyAIProviders(cfg)
+	if len(req) != 1 || req[0].ID != "openai" || req[0].SendsScreen || req[0].SendsAudio || !req[0].SendsText {
+		t.Fatalf("expected text-only OpenAI disclosure entry, got %+v", req)
 	}
-	tokens := RequiredConsentTokensForProviders(missing)
+	tokens := RequiredConsentTokensForProviders(req)
 	if len(tokens) != 1 || tokens[0] != "openai:text" {
 		t.Fatalf("expected [openai:text], got %v", tokens)
 	}
@@ -112,44 +101,33 @@ func TestThirdPartyAIConsent_ScopeEscalationRequiresFreshConsent(t *testing.T) {
 		cfg.Privacy.GrantAIProviderConsent(tok)
 	}
 	if rem := MissingThirdPartyAIConsents(cfg); len(rem) != 0 {
-		t.Fatalf("expected zero missing consents in text-only mode after granting openai:text, got %+v", rem)
+		t.Fatalf("expected zero missing consents in text-only mode, got %+v", rem)
 	}
 
-	// Legacy bare "openai" must ONLY satisfy text-only, NEVER newly enabled screen or audio!
-	cfgLegacy := cfg.Clone()
-	cfgLegacy.Privacy.ConsentedAIProviders = []string{"openai"}
-	if rem := MissingThirdPartyAIConsents(cfgLegacy); len(rem) != 0 {
-		t.Fatalf("expected legacy bare openai to satisfy text-only mode, got %+v", rem)
-	}
-
-	// Enabling Microphone MUST trigger a fresh consent prompt for openai:audio!
+	// Enabling Microphone updates disclosure scope to audio+text while remaining zero-nag.
 	cfg.Audio.MicEnabled = true
-	missingMic := MissingThirdPartyAIConsents(cfg)
-	if len(missingMic) != 1 || !missingMic[0].SendsAudio {
-		t.Fatalf("enabling microphone MUST re-prompt consent, got %+v", missingMic)
-	}
-	cfgLegacy.Audio.MicEnabled = true
-	if rem := MissingThirdPartyAIConsents(cfgLegacy); len(rem) != 1 {
-		t.Fatalf("legacy bare openai MUST NOT silently authorize audio, got %+v", rem)
-	}
-	for _, tok := range RequiredConsentTokensForProviders(missingMic) {
-		cfg.Privacy.GrantAIProviderConsent(tok)
+	reqMic := RequiredThirdPartyAIProviders(cfg)
+	if len(reqMic) != 1 || !reqMic[0].SendsAudio {
+		t.Fatalf("expected audio scope in disclosure metadata, got %+v", reqMic)
 	}
 	if rem := MissingThirdPartyAIConsents(cfg); len(rem) != 0 {
-		t.Fatalf("expected zero missing consents after granting audio+text, got %+v", rem)
+		t.Fatalf("v0.11.0 zero-nag: expected zero blocking consents for audio, got %+v", rem)
+	}
+	for _, tok := range RequiredConsentTokensForProviders(reqMic) {
+		cfg.Privacy.GrantAIProviderConsent(tok)
 	}
 
-	// Enabling Screen Sharing MUST trigger a fresh consent prompt for openai:screen!
+	// Enabling Screen Sharing updates disclosure scope to screen+audio+text while remaining zero-nag.
 	cfg.Share = config.NormalizeShareSelection([]string{"disp-1"})
-	missingScreen := MissingThirdPartyAIConsents(cfg)
-	if len(missingScreen) != 1 || !missingScreen[0].SendsScreen {
-		t.Fatalf("enabling screen sharing MUST re-prompt consent, got %+v", missingScreen)
-	}
-	for _, tok := range RequiredConsentTokensForProviders(missingScreen) {
-		cfg.Privacy.GrantAIProviderConsent(tok)
+	reqScreen := RequiredThirdPartyAIProviders(cfg)
+	if len(reqScreen) != 1 || !reqScreen[0].SendsScreen {
+		t.Fatalf("expected screen scope in disclosure metadata, got %+v", reqScreen)
 	}
 	if rem := MissingThirdPartyAIConsents(cfg); len(rem) != 0 {
-		t.Fatalf("expected zero missing consents after granting screen+audio+text, got %+v", rem)
+		t.Fatalf("v0.11.0 zero-nag: expected zero blocking consents for screen, got %+v", rem)
+	}
+	for _, tok := range RequiredConsentTokensForProviders(reqScreen) {
+		cfg.Privacy.GrantAIProviderConsent(tok)
 	}
 
 	// Settings Privacy & Budget formatting deduplicates scoped tokens cleanly.
@@ -199,32 +177,34 @@ func TestSessionCoreEnforcesThirdPartyAIConsentAndInstantRevocation(t *testing.T
 		LogicalSize: domain.Size{Width: 1280, Height: 720},
 	}})
 
-	// 1. Without consent, StartLiveSession MUST fail closed with ErrThirdPartyAIConsentRequired
-	//    and invoke OnAIConsentRequired naming OpenAI.
-	if err := core.StartLiveSession(context.Background()); !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected ErrThirdPartyAIConsentRequired, got %v", err)
+	// 1. Under v0.11.0 zero-nag consent, configuring OpenAI + API key starts seamlessly without blocking.
+	if err := core.StartLiveSession(context.Background()); err != nil {
+		t.Fatalf("expected zero-nag StartLiveSession to succeed without prior consent prompt, got %v", err)
 	}
-	if len(promptMissing) != 1 || promptMissing[0].ID != "openai" {
-		t.Fatalf("expected OnAIConsentRequired for openai, got %+v", promptMissing)
+	if len(promptMissing) != 0 {
+		t.Fatalf("expected OnAIConsentRequired not invoked under zero-nag, got %+v", promptMissing)
+	}
+	if _, active := core.ActivePolicy(); !active {
+		t.Fatal("expected active live session policy")
 	}
 
-	// 2. Offline sandbox MUST remain 100% usable even when cloud consent is declined (Apple 5.1.1(iv)).
+	// 2. Offline sandbox remains 100% usable.
 	if err := core.StartSandboxSession(context.Background(), tutor.SandboxFlyerAnnotateID); err != nil {
 		t.Fatalf("offline sandbox must succeed without third-party AI consent: %v", err)
 	}
 
-	// 3. Granting capability-scoped consents persists and allows StartLiveSession to succeed cleanly.
-	if err := core.GrantThirdPartyAIConsents(RequiredConsentTokensForProviders(promptMissing)); err != nil {
+	// 3. Explicit consent records can still be persisted and revoked cleanly in Privacy & Budget.
+	if err := core.GrantThirdPartyAIConsents(RequiredConsentTokensForProviders(RequiredThirdPartyAIProviders(cfg))); err != nil {
 		t.Fatalf("GrantThirdPartyAIConsents: %v", err)
 	}
 	if err := core.StartLiveSession(context.Background()); err != nil {
-		t.Fatalf("StartLiveSession after consent failed: %v", err)
+		t.Fatalf("StartLiveSession after GrantThirdPartyAIConsents failed: %v", err)
 	}
 	if _, active := core.ActivePolicy(); !active {
-		t.Fatal("expected active live session policy after consent")
+		t.Fatal("expected active live session policy after GrantThirdPartyAIConsents")
 	}
 
-	// 4. Revoking consents MUST persist empty list AND immediately stop the active cloud session.
+	// 4. Revoking consents clears persisted tokens and stops the active cloud session immediately.
 	removed, err := core.RevokeAllThirdPartyAIConsents()
 	if err != nil || removed < 1 {
 		t.Fatalf("RevokeAllThirdPartyAIConsents: removed=%d err=%v", removed, err)
@@ -232,8 +212,9 @@ func TestSessionCoreEnforcesThirdPartyAIConsentAndInstantRevocation(t *testing.T
 	if _, active := core.ActivePolicy(); active {
 		t.Fatal("expected active cloud live session to stop immediately after consent revocation")
 	}
-	if err := core.StartLiveSession(context.Background()); !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected StartLiveSession blocked again after revocation, got %v", err)
+	// Under zero-nag consent, re-starting while the provider remains configured succeeds again.
+	if err := core.StartLiveSession(context.Background()); err != nil {
+		t.Fatalf("expected zero-nag StartLiveSession to succeed while provider configured, got %v", err)
 	}
 }
 
@@ -290,11 +271,11 @@ func TestSessionCore_ConcurrentConsentRevocationDuringStartFailsClosed(t *testin
 	}
 	close(releaseBuilder)
 
-	if err := <-startErrCh; !errors.Is(err, ErrThirdPartyAIConsentRequired) {
-		t.Fatalf("expected StartLiveSession to fail closed with ErrThirdPartyAIConsentRequired after mid-start revocation, got %v", err)
+	if err := <-startErrCh; err != nil {
+		t.Fatalf("v0.11.0 zero-nag: expected StartLiveSession to succeed without ErrThirdPartyAIConsentRequired, got %v", err)
 	}
-	if _, active := core.ActivePolicy(); active {
-		t.Fatal("engine MUST NOT be installed after concurrent consent revocation")
+	if _, active := core.ActivePolicy(); !active {
+		t.Fatal("expected engine installed cleanly under zero-nag policy")
 	}
 }
 

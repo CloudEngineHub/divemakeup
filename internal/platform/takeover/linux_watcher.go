@@ -148,7 +148,8 @@ func parseEvdevEvent(buf []byte) (rawInputEvent, bool) {
 			// Ignore key releases and key auto-repeat for non-Esc keys.
 			return rawInputEvent{}, false
 		}
-		return rawInputEvent{kind: rawKeyDown, detail: "linux evdev physical key"}, true
+		isApprovalKey := code == 28 || code == 96 || code == 29 || code == 97 || code == 42 || code == 54 || code == 125 || code == 126
+		return rawInputEvent{kind: rawKeyDown, isApprovalKey: isApprovalKey, detail: "linux evdev physical key"}, true
 
 	case evRel:
 		switch code {
