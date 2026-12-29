@@ -1,6 +1,6 @@
 pkgbase = divemakeup
 	pkgdesc = Real-time visual desktop AI companion and computer-use agent harness
-	pkgver = 0.11.1
+	pkgver = 0.11.2
 	pkgrel = 1
 	url = https://dive.makeup
 	install = divemakeup.install
@@ -19,7 +19,7 @@ pkgbase = divemakeup
 	conflicts = divemakeup-bin
 	options = !strip
 	options = !debug
-	source = divemakeup-0.11.1.tar.gz::https://github.com/web-casa/divemakeup/archive/refs/tags/v0.11.1.tar.gz
-	sha256sums = d4f7e157c9560882d9bf185cf673a3c00bb933f27324a9bd3b38607e5206d71f
+	source = divemakeup-0.11.2.tar.gz::https://github.com/web-casa/divemakeup/archive/refs/tags/v0.11.2.tar.gz
+	sha256sums = 4615b689e55fed619035fb2035c769562afab92a85518fbc23e0ad4cd00ce4a9
 
 pkgname = divemakeup

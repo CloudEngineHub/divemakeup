@@ -1,6 +1,6 @@
 pkgbase = divemakeup-bin
 	pkgdesc = Real-time visual desktop AI companion and computer-use agent harness (prebuilt binary)
-	pkgver = 0.11.1
+	pkgver = 0.11.2
 	pkgrel = 1
 	url = https://dive.makeup
 	install = divemakeup.install
@@ -18,9 +18,9 @@ pkgbase = divemakeup-bin
 	conflicts = divemakeup
 	options = !strip
 	options = !debug
-	source_x86_64 = DiveMakeup-0.11.1-linux-amd64-preview.tar.gz::https://github.com/web-casa/divemakeup/releases/download/v0.11.1/DiveMakeup-0.11.1-linux-amd64-preview.tar.gz
-	sha256sums_x86_64 = 8ea940e627f154bd6ee85b5adb188d18bedcc00ad7bfd30a23f25ec6886ba25f
-	source_aarch64 = DiveMakeup-0.11.1-linux-arm64-preview.tar.gz::https://github.com/web-casa/divemakeup/releases/download/v0.11.1/DiveMakeup-0.11.1-linux-arm64-preview.tar.gz
-	sha256sums_aarch64 = f6294c473a38b0676ea3d9051a822136f55ae8dc542046104753e1c368d6ee8c
+	source_x86_64 = DiveMakeup-0.11.2-linux-amd64-preview.tar.gz::https://github.com/web-casa/divemakeup/releases/download/v0.11.2/DiveMakeup-0.11.2-linux-amd64-preview.tar.gz
+	sha256sums_x86_64 = 62326f381b946026874538ef99973673ab91d96777cd4737137cbac292e4b1d8
+	source_aarch64 = DiveMakeup-0.11.2-linux-arm64-preview.tar.gz::https://github.com/web-casa/divemakeup/releases/download/v0.11.2/DiveMakeup-0.11.2-linux-arm64-preview.tar.gz
+	sha256sums_aarch64 = dbd29096d914c18709236d6b70e60b6d6b38b9975359f1bbce5b5d576c6c53d6
 
 pkgname = divemakeup-bin
