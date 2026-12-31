@@ -187,6 +187,208 @@ func renderVoiceTab(state *SettingsState, c Copy) {
 	if state.V030 != nil && state.V030.RealtimeVoice != nil && state.V030.TTSSpeed != nil {
 		renderTutorVoiceAndSpeedCard(state)
 	}
+
+	// Voice Dictation Hotkey, Polish Mode & Personal Glossary card (v0.12.0).
+	renderDictationAndGlossaryCard(state)
+}
+
+const maxParsedGlossaryLines = 250
+
+func formatGlossaryEntries(entries []config.GlossaryEntry) string {
+	norm := config.NormalizeGlossary(entries)
+	if len(norm) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(norm))
+	for _, e := range norm {
+		lines = append(lines, e.Spoken+" -> "+e.Canonical)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func parseGlossaryText(raw string) []config.GlossaryEntry {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []config.GlossaryEntry
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if len(out) >= maxParsedGlossaryLines {
+			break
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		var left, right string
+		switch {
+		case strings.Contains(trimmed, "->"):
+			left, right, _ = strings.Cut(trimmed, "->")
+		case strings.Contains(trimmed, "→"):
+			left, right, _ = strings.Cut(trimmed, "→")
+		case strings.Contains(trimmed, "="):
+			left, right, _ = strings.Cut(trimmed, "=")
+		default:
+			continue
+		}
+		spoken := strings.TrimSpace(left)
+		canonical := strings.TrimSpace(right)
+		if spoken == "" || canonical == "" {
+			continue
+		}
+		out = append(out, config.GlossaryEntry{Spoken: spoken, Canonical: canonical})
+	}
+	return config.NormalizeGlossary(out)
+}
+
+func renderDictationAndGlossaryCard(state *SettingsState) {
+	if state == nil || state.DictationPolishMode == nil || state.GlossaryText == nil {
+		return
+	}
+	onRec := func(recording bool) {
+		if state.V041 != nil && state.V041.OnShortcutRecording != nil {
+			state.V041.OnShortcutRecording(recording)
+		}
+	}
+
+	ui.Column().Style(styleCard, s.Gap(10)).Children(func() {
+		ui.Text(func() string {
+			return v092Label(state.Lang.Get(), "dictation_card_title")
+		}).Style(styleBodyLabel)
+
+		// 1. Global Dictation Hotkey Recorder + Enable/Disable Toggle
+		if state.DictationHotkey != nil {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+				ui.Text(func() string {
+					return v092Label(state.Lang.Get(), "dictation_hotkey_label")
+				}).Style(styleBodyLabel)
+				ui.Spacer()
+				ui.Dynamic(func() {
+					curLang := state.Lang.Get()
+					disabled := state.DictationHotkeyDisabled != nil && state.DictationHotkeyDisabled.Get()
+					if disabled {
+						ui.Text(v092Label(curLang, "dictation_hotkey_disabled_hint")).Style(styleMutedCaption)
+						enableLbl := v092Label(curLang, "dictation_hotkey_enable")
+						ui.Row().Style(styleGhostPillBtn, s.NoShrink(true)).Label(enableLbl).OnClick(func() {
+							if state.DictationHotkeyDisabled != nil {
+								state.DictationHotkeyDisabled.Set(false)
+							}
+							if state.DictationHotkey.Get().IsZero() {
+								state.DictationHotkey.Set(parseShortcutOrDefault(config.DefaultDictationHotkey, config.DefaultDictationHotkey))
+							}
+						}).Children(func() {
+							ui.Text(enableLbl).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.NoWrap(true))
+						})
+						return
+					}
+					ui.ShortcutRecorder(state.DictationHotkey).
+						Label(v092Label(curLang, "dictation_hotkey_label")).
+						OnRecording(onRec).
+						Validate(func(k ui.KeyShortcut) error {
+							if k.IsZero() {
+								return nil
+							}
+							acc := k.Accelerator()
+							if err := config.ValidateHotkey(acc); err != nil {
+								return err
+							}
+							if conflict, owner := config.DetectHotkeyConflict(acc); conflict {
+								return fmt.Errorf("conflicts with %s", owner)
+							}
+							if state.V041 != nil {
+								if state.V041.TogglePTTShortcut != nil {
+									if ptt := state.V041.TogglePTTShortcut.Get(); !ptt.IsZero() && config.HotkeysCollide(ptt.Accelerator(), acc) {
+										return config.ErrHotkeyCollision
+									}
+								}
+								if state.V041.EmergencyStopShortcut != nil {
+									if stop := state.V041.EmergencyStopShortcut.Get(); !stop.IsZero() && config.HotkeysCollide(stop.Accelerator(), acc) {
+										return config.ErrHotkeyCollision
+									}
+								}
+								if state.V041.CircleAskShortcut != nil && (state.V041.CircleAskDisabled == nil || !state.V041.CircleAskDisabled.Get()) {
+									if circle := state.V041.CircleAskShortcut.Get(); !circle.IsZero() && config.HotkeysCollide(circle.Accelerator(), acc) {
+										return config.ErrHotkeyCollision
+									}
+								}
+							}
+							return nil
+						}).
+						OnChange(func() {
+							if state.DictationHotkey.Get().IsZero() {
+								if state.DictationHotkeyDisabled != nil {
+									state.DictationHotkeyDisabled.Set(true)
+								}
+								state.DictationHotkey.Set(parseShortcutOrDefault(config.DefaultDictationHotkey, config.DefaultDictationHotkey))
+							}
+						})
+					disableLbl := v092Label(curLang, "dictation_hotkey_disable")
+					ui.Row().Style(styleGhostPillBtn, s.NoShrink(true)).Label(disableLbl).OnClick(func() {
+						if state.DictationHotkeyDisabled != nil {
+							state.DictationHotkeyDisabled.Set(true)
+						}
+					}).Children(func() {
+						ui.Text(disableLbl).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkSecondary), s.NoWrap(true))
+					})
+				})
+			})
+			renderGlacierDivider()
+		}
+
+		// 2. Voice Polish Mode Segmented Selector
+		ui.Dynamic(func() {
+			curLang := state.Lang.Get()
+			curMode := config.NormalizeDictationPolishMode(state.DictationPolishMode.Get())
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+					ui.Text(v092Label(curLang, "dictation_polish_label")).Style(styleBodyLabel)
+					ui.Spacer()
+					renderSegmentedControl([]struct{ Value, Label string }{
+						{config.DictationPolishOff, v092Label(curLang, "dictation_polish_off")},
+						{config.DictationPolishStandard, v092Label(curLang, "dictation_polish_standard")},
+						{config.DictationPolishSmartScene, v092Label(curLang, "dictation_polish_smart_scene")},
+					}, curMode, func(val string) {
+						state.DictationPolishMode.Set(config.NormalizeDictationPolishMode(val))
+					})
+				})
+				ui.Text(v092Label(curLang, "dictation_polish_hint")).Style(styleMutedCaption)
+			})
+		})
+
+		renderGlacierDivider()
+
+		// 3. Compact Personal Glossary Editor (source -> target or wrong = right)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(func() string {
+					return v092Label(state.Lang.Get(), "dictation_glossary_label")
+				}).Style(styleBodyLabel)
+				ui.Spacer()
+				ui.Text(func() string {
+					n := len(parseGlossaryText(state.GlossaryText.Get()))
+					return fmt.Sprintf("%d / %d", n, config.MaxGlossaryEntries)
+				}).Style(styleMutedCaption, s.NoWrap(true))
+			})
+			ta := ui.TextArea(state.GlossaryText).
+				Placeholder(func() string {
+					return v092Label(state.Lang.Get(), "dictation_glossary_placeholder")
+				}).
+				Lines(4, 8)
+			ta.Style(
+				s.Width(s.Fill),
+				s.Padding(s.Pad(10, 12)),
+				s.Radius(9),
+				s.Background(tokSurface),
+				s.BorderWidth(1),
+				s.BorderColor(tokBorder),
+				s.FontSize(13),
+				s.TextColor(tokInkPrimary),
+				s.PlaceholderColor(tokInkMuted),
+			)
+			ui.Text(func() string {
+				return v092Label(state.Lang.Get(), "dictation_glossary_hint")
+			}).Style(styleMutedCaption)
+		})
+	})
 }
 
 // sanitizeVoiceForProviderTransition clears or resets foreign provider-specific RealtimeVoice

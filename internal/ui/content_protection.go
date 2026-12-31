@@ -17,6 +17,7 @@ const maxWindowProtectionCacheEntries = 64
 type windowProtectionLatch struct {
 	mu    sync.Mutex
 	state map[*mygo.Window]bool
+	order []*mygo.Window
 }
 
 func (l *windowProtectionLatch) shouldApply(w *mygo.Window, target bool) bool {
@@ -31,8 +32,13 @@ func (l *windowProtectionLatch) shouldApply(w *mygo.Window, target bool) bool {
 	if prev, ok := l.state[w]; ok && prev == target {
 		return false
 	}
-	if _, exists := l.state[w]; !exists && len(l.state) >= maxWindowProtectionCacheEntries {
-		clear(l.state)
+	if _, exists := l.state[w]; !exists {
+		for len(l.state) >= maxWindowProtectionCacheEntries && len(l.order) > 0 {
+			oldest := l.order[0]
+			l.order = l.order[1:]
+			delete(l.state, oldest)
+		}
+		l.order = append(l.order, w)
 	}
 	l.state[w] = target
 	return true
@@ -44,10 +50,25 @@ func (l *windowProtectionLatch) clearWindow(w *mygo.Window) {
 	}
 	l.mu.Lock()
 	delete(l.state, w)
+	if len(l.order) > 0 {
+		dst := l.order[:0]
+		for _, item := range l.order {
+			if item != w {
+				dst = append(dst, item)
+			}
+		}
+		clear(l.order[len(dst):])
+		l.order = dst
+	}
 	l.mu.Unlock()
 }
 
 var defaultWindowProtectionLatch windowProtectionLatch
+
+// setWindowContentProtection is a test seam wrapping mygo.Window.SetContentProtection.
+var setWindowContentProtection = func(w *mygo.Window, target bool) {
+	w.SetContentProtection(target)
+}
 
 // clearWindowProtectionCache drops cached protection state for a closed/recreated window.
 func clearWindowProtectionCache(w *mygo.Window) {
@@ -77,7 +98,7 @@ func applyNormalWindowProtection(w *mygo.Window, hideFromScreenShare bool, liveC
 	if !defaultWindowProtectionLatch.shouldApply(w, target) {
 		return
 	}
-	w.SetContentProtection(target)
+	setWindowContentProtection(w, target)
 }
 
 // applyOverlayWindowProtection configures content protection for transparent overlay windows.
@@ -95,5 +116,5 @@ func applyOverlayWindowProtection(w *mygo.Window, hideFromScreenShare bool) {
 	if !defaultWindowProtectionLatch.shouldApply(w, target) {
 		return
 	}
-	w.SetContentProtection(target)
+	setWindowContentProtection(w, target)
 }

@@ -19,6 +19,7 @@ const (
 	dataClearScopeSessionHistory = "session_history"
 	dataClearScopeSharedMemory   = "shared_memory"
 	dataClearScopeLogs           = "logs"
+	dataClearScopeMeetingNotes   = "meeting_notes"
 )
 
 type dataClearRowSpec struct {
@@ -31,6 +32,14 @@ var dataClearRows = []dataClearRowSpec{
 	{scope: dataClearScopeSessionHistory, titleKey: "data_clear_history_title", descKey: "data_clear_history_desc"},
 	{scope: dataClearScopeSharedMemory, titleKey: "data_clear_memory_title", descKey: "data_clear_memory_desc"},
 	{scope: dataClearScopeLogs, titleKey: "data_clear_logs_title", descKey: "data_clear_logs_desc"},
+	{scope: dataClearScopeMeetingNotes, titleKey: "data_clear_notes_title", descKey: "data_clear_notes_desc"},
+}
+
+func dataClearRowText(lang Language, key string) string {
+	if _, ok := v092I18nDict[key]; ok {
+		return v092Label(lang, key)
+	}
+	return v0120Text(lang, key)
 }
 
 // DataClearCardState holds reactive UI signals for the lightweight inline-confirmed
@@ -46,7 +55,7 @@ type DataClearCardState struct {
 	OnPruneCompletedCheckpoints func(ctx context.Context) error
 }
 
-// NewDataClearCardState initializes isolated signals for the 3 allowlisted cleanup rows.
+// NewDataClearCardState initializes isolated signals for the 4 allowlisted cleanup rows.
 func NewDataClearCardState() *DataClearCardState {
 	statusMap := make(map[string]*ui.Signal[string], len(dataClearRows))
 	errMap := make(map[string]*ui.Signal[bool], len(dataClearRows))
@@ -89,11 +98,7 @@ func formatDataClearError(lang Language, err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := strings.TrimSpace(err.Error())
-	if msg == "" {
-		msg = "error"
-	}
-	return fmt.Sprintf(v092Label(lang, "data_clear_failed_fmt"), msg)
+	return fmt.Sprintf(v092Label(lang, "data_clear_failed_fmt"), v0120Text(lang, "data_clear_generic_reason"))
 }
 
 // HandleRowClick advances the inline two-step confirmation flow for scope:
@@ -158,6 +163,7 @@ func (st *DataClearCardState) handleRowClickWithLangFn(scope string, langFn func
 				st.BusyScope.Set("")
 			}
 			if err != nil {
+				st.PendingScope.Set("")
 				st.setRowStatus(targetScope, formatDataClearError(liveLang, err), true)
 				return
 			}
@@ -229,8 +235,8 @@ func renderDataClearPrivacyCardWithPost(state *SettingsState, post func(func()))
 				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Text(v092Label(curLang, spec.titleKey)).Style(styleBodyLabel)
-							ui.Text(v092Label(curLang, spec.descKey)).Style(styleMutedCaption)
+							ui.Text(dataClearRowText(curLang, spec.titleKey)).Style(styleBodyLabel)
+							ui.Text(dataClearRowText(curLang, spec.descKey)).Style(styleMutedCaption)
 						})
 
 						if pending && !busy {

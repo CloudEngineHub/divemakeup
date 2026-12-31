@@ -151,8 +151,15 @@ func TestV0713ParseRetryAfterHeaderAndProviderPropagation(t *testing.T) {
 		t.Fatalf("expected 3s, got %v", got)
 	}
 	h.Set("Retry-After", "99")
-	if got := parseRetryAfterHeader(h); got != maxRetryAfterCap {
-		t.Fatalf("expected cap %v, got %v", maxRetryAfterCap, got)
+	if got := parseRetryAfterHeader(h); got != 99*time.Second {
+		t.Fatalf("expected 99s cooldown Retry-After, got %v", got)
+	}
+	h.Set("Retry-After", "9999")
+	if got := parseRetryAfterHeader(h); got != maxCooldownRetryAfter {
+		t.Fatalf("expected cooldown cap %v, got %v", maxCooldownRetryAfter, got)
+	}
+	if sleepDelay := computeRetryBackoff(0, &PlannerHTTPError{Provider: "openai", StatusCode: 429, RetryAfter: 99 * time.Second}); sleepDelay != maxRetryAfterCap {
+		t.Fatalf("expected inline sleep cap %v, got %v", maxRetryAfterCap, sleepDelay)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "2")

@@ -215,9 +215,36 @@ func (e *Engine) runInternal(
 			handleTargetSwitch(meta.Target)
 		}
 	}
-	lastSideEffectFailed := false
-	lastSideEffectErrSummary := ""
+	var unresolvedFailure *UnresolvedSideEffectFailure
 	sideEffectDoneRejections := 0
+	if resumeState != nil && resumeState.unresolvedSideEffectFailure != nil {
+		unresolvedFailure = cloneUnresolvedSideEffectFailure(resumeState.unresolvedSideEffectFailure)
+	}
+	recordUnresolvedFailureWithMode := func(act domain.Action, prop domain.ActionProposal, winID string, stepSeq int, reason, recoveryMode string) {
+		if !isSideEffectActionKind(act.Kind) {
+			return
+		}
+		unresolvedFailure = &UnresolvedSideEffectFailure{
+			ActionKind:        string(act.Kind),
+			TargetFingerprint: actionTargetFingerprint(act, prop, winID),
+			Reason:            sanitizeSideEffectErrSummary(reason),
+			FailedAtStep:      stepSeq,
+			RecoveryMode:      recoveryMode,
+		}
+		sideEffectDoneRejections = 0
+	}
+	recordUnresolvedFailure := func(act domain.Action, prop domain.ActionProposal, winID string, stepSeq int, reason string) {
+		recordUnresolvedFailureWithMode(act, prop, winID, stepSeq, reason, "")
+	}
+	clearUnresolvedFailureIfMatched := func(act domain.Action, prop domain.ActionProposal, winID string) {
+		if unresolvedFailure == nil || act.Kind == domain.ActionWait {
+			return
+		}
+		if actionMatchesUnresolvedFailure(*unresolvedFailure, act, prop, winID) {
+			unresolvedFailure = nil
+			sideEffectDoneRejections = 0
+		}
+	}
 	syncGoalUpdateSnapshot := func(snapPrompt string, snapGoalVer int) (changed bool, curPrompt string, curGoalVer int) {
 		curPrompt = snapPrompt
 		if curPrompt == "" {
@@ -231,8 +258,7 @@ func (e *Engine) runInternal(
 				syncMetrics()
 			}
 			doneRejections = 0
-			lastSideEffectFailed = false
-			lastSideEffectErrSummary = ""
+			unresolvedFailure = nil
 			sideEffectDoneRejections = 0
 			lastSeenGoalVer = curGoalVer
 			lastPromptSeen = curPrompt
@@ -324,6 +350,7 @@ func (e *Engine) runInternal(
 			UniqueImagesSent:             metrics.UniqueImagesSent,
 			ConversationMode:             conversationMode,
 			ReflectMode:                  reflectMode,
+			UnresolvedSideEffectFailure:  cloneUnresolvedSideEffectFailure(unresolvedFailure),
 		}
 	}
 
@@ -334,16 +361,13 @@ func (e *Engine) runInternal(
 	stepCeiling := e.cfg.MaxSteps
 	if len(priorTranscript) == 0 && startSeq == 1 {
 		if microAct, doneSummary, ok := MatchDesktopMicroCommand(prompt, runtime.GOOS); ok {
-			microRes, fallbackToPlanner, microErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, startSeq, microAct, doneSummary, &res, &nextSeq, buildCheckpoint, commitOpenedBrowser)
+			microRes, fallbackToPlanner, microErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, startSeq, microAct, doneSummary, resolvedAXTargetMeta{}, &res, &nextSeq, buildCheckpoint, commitOpenedBrowser)
 			if !fallbackToPlanner {
 				return microRes, microErr
 			}
 			startSeq = nextSeq
 			stepCeiling = e.cfg.MaxSteps + res.StepsRun
-			if isSideEffectActionKind(microAct.Kind) {
-				lastSideEffectFailed = true
-				lastSideEffectErrSummary = sanitizeSideEffectErrSummary(fmt.Sprintf("%s %q not found", microAct.Kind, microAct.Text))
-			}
+			recordUnresolvedFailureWithMode(microAct, domain.ActionProposal{Action: microAct}, "", max(nextSeq-1, 1), fmt.Sprintf("%s %q not found", microAct.Kind, microAct.Text), "missing_local_app")
 			advisoryHint = fmt.Sprintf(
 				"Local desktop application %q is not installed on this computer; fulfill the user's goal via open_url (if %q is a website or web service) or another appropriate desktop action instead of open_app.",
 				microAct.Text,
@@ -1189,14 +1213,15 @@ func (e *Engine) runInternal(
 			reqSkillGuidance = ""
 			syncMetrics()
 		}
-		resolveActionTarget := func(bi int, rawAct domain.Action, elemID int, stepBefore domain.ObservationSnapshot, planSummary string) (domain.Action, bool, error) {
+		resolveActionTarget := func(bi int, rawAct domain.Action, elemID int, stepBefore domain.ObservationSnapshot, planSummary string) (domain.Action, resolvedAXTargetMeta, bool, error) {
 			act := rawAct
+			var targetMeta resolvedAXTargetMeta
 			isPointerAction := act.Kind == domain.ActionClick || act.Kind == domain.ActionDoubleClick || act.Kind == domain.ActionRightClick || act.Kind == domain.ActionMove
 			canResolveElementID := isPointerAction || act.Kind == domain.ActionScroll
 			resolvedByElementID := false
 			if canResolveElementID && elemID != 0 {
 				if elemID < 1 || elemID > len(topAX) {
-					return domain.Action{}, false, fmt.Errorf("classic: planner returned out-of-range element_id %d", elemID)
+					return domain.Action{}, resolvedAXTargetMeta{}, false, fmt.Errorf("classic: planner returned out-of-range element_id %d", elemID)
 				}
 				if bi > 0 {
 					// Codex P1-3: Re-verify element_id against a fresh AX snapshot before executing
@@ -1205,26 +1230,52 @@ func (e *Engine) runInternal(
 					if stepBefore.ActiveWindow.WindowID != before.ActiveWindow.WindowID ||
 						stepBefore.ActiveWindow.PID != before.ActiveWindow.PID ||
 						e.cfg.AXSnapshotFn == nil {
-						return domain.Action{}, true, nil
+						return domain.Action{}, resolvedAXTargetMeta{}, true, nil
 					}
 					origEl := topAX[elemID-1]
+					origNeighborFP := ""
+					if idx := findElementIndex(rawAXEls, origEl); idx >= 0 {
+						origNeighborFP = computeNeighborFingerprint(rawAXEls, idx)
+					} else {
+						origNeighborFP = computeNeighborFingerprint(topAX, elemID-1)
+					}
 					freshEls, _ := e.cfg.AXSnapshotFn(ctx, before.ActiveWindow.PID)
-					matchedEl, ok := findFreshMatchingAXElement(freshEls, origEl, maxBatchAXDriftPx)
+					matchedEl, matchedIdx, ok := findFreshMatchingAXElement(freshEls, origEl, origNeighborFP, maxBatchAXDriftPx)
 					if !ok {
-						return domain.Action{}, true, nil
+						return domain.Action{}, resolvedAXTargetMeta{}, true, nil
 					}
 					act.TargetPoint = matchedEl.Center()
 					if act.Summary == "" && matchedEl.Name != "" {
 						act.Summary = sanitizePlannerText(matchedEl.Name)
 					}
+					if !matchedEl.Sensitive {
+						targetMeta = resolvedAXTargetMeta{
+							Role:                matchedEl.Role,
+							Name:                matchedEl.Name,
+							NeighborFingerprint: computeNeighborFingerprint(freshEls, matchedIdx),
+						}
+					}
 				} else {
 					if stepBefore.ActiveWindow.WindowID != before.ActiveWindow.WindowID {
-						return domain.Action{}, false, fmt.Errorf("classic: planner returned stale element_id %d", elemID)
+						return domain.Action{}, resolvedAXTargetMeta{}, false, fmt.Errorf("classic: planner returned stale element_id %d", elemID)
 					}
 					el := topAX[elemID-1]
 					act.TargetPoint = el.Center()
 					if act.Summary == "" && el.Name != "" {
 						act.Summary = sanitizePlannerText(el.Name)
+					}
+					if !el.Sensitive {
+						fp := ""
+						if idx := findElementIndex(rawAXEls, el); idx >= 0 {
+							fp = computeNeighborFingerprint(rawAXEls, idx)
+						} else {
+							fp = computeNeighborFingerprint(topAX, elemID-1)
+						}
+						targetMeta = resolvedAXTargetMeta{
+							Role:                el.Role,
+							Name:                el.Name,
+							NeighborFingerprint: fp,
+						}
 					}
 				}
 				resolvedByElementID = true
@@ -1233,10 +1284,10 @@ func (e *Engine) runInternal(
 			// on a 2x inspect zoom image (Codex B P1-2, ZCode B P1-1, Issue #43).
 			if bi == 0 && inspectTransform != nil && !resolvedByElementID {
 				if err := mapActionCropToFull(&act, *inspectTransform); err != nil {
-					return domain.Action{}, false, fmt.Errorf("classic: map inspect crop coordinates to full frame failed: %w", err)
+					return domain.Action{}, resolvedAXTargetMeta{}, false, fmt.Errorf("classic: map inspect crop coordinates to full frame failed: %w", err)
 				}
 				if err := mapActionFrameToDesktopForOS(&act, stepBefore, runtime.GOOS); err != nil {
-					return domain.Action{}, false, fmt.Errorf("classic: map inspect full-frame coordinates to desktop failed: %w", err)
+					return domain.Action{}, resolvedAXTargetMeta{}, false, fmt.Errorf("classic: map inspect full-frame coordinates to desktop failed: %w", err)
 				}
 			}
 			if act.TargetWindowID == "" && act.Kind != domain.ActionOpenURL && act.Kind != domain.ActionOpenApp {
@@ -1263,6 +1314,20 @@ func (e *Engine) runInternal(
 					els = e.cfg.AXElementsFn(ctx, stepBefore.ActiveWindow.PID)
 				}
 				preferWeb := IsBrowserWindow(stepBefore.ActiveWindow) && !isAddressBarNavigationIntent(curPrompt, act)
+				populateMeta := func(el *grounding.Element, idx int) {
+					if el == nil || el.Sensitive {
+						return
+					}
+					fp := ""
+					if idx >= 0 && idx < len(els) {
+						fp = computeNeighborFingerprint(els, idx)
+					}
+					targetMeta = resolvedAXTargetMeta{
+						Role:                el.Role,
+						Name:                el.Name,
+						NeighborFingerprint: fp,
+					}
+				}
 				if e.cfg.GroundingMode != "" {
 					groundObs := stepBefore
 					if seq == 1 && len(turn1RedInkJPEG) > 0 &&
@@ -1271,7 +1336,7 @@ func (e *Engine) runInternal(
 						groundObs.EncodedJPEG = turn1RedInkJPEG
 					}
 					tGround := time.Now()
-					desktopPt, dispID, source, gErr := resolveGroundedActionPointWithWebPref(
+					desktopPt, dispID, source, matchedEl, matchedIdx, gErr := resolveGroundedActionPointWithAX(
 						ctx,
 						e.cfg.VLMGrounder,
 						e.cfg.GroundingMode,
@@ -1285,30 +1350,38 @@ func (e *Engine) runInternal(
 					)
 					telemetry.DefaultActionStageRecorder().Record(telemetry.StageGrounding, time.Since(tGround))
 					if gErr != nil {
-						return domain.Action{}, false, gErr
+						return domain.Action{}, resolvedAXTargetMeta{}, false, gErr
 					}
 					act.TargetPoint = desktopPt
 					if dispID != "" {
 						act.DisplayID = dispID
 					}
-					if e.cfg.GroundingMode != grounding.ModeAXOnly && source == "raw" && len(els) > 0 && act.TargetPoint.Valid() {
-						if snappedPt, snapDispID, ok := snapActionPointToUniqueLocalAX(act.TargetPoint, act.Summary, els, stepBefore, runtime.GOOS, preferWeb); ok {
+					if (source == "ax_exact" || source == "ax_spatial") && matchedEl != nil {
+						populateMeta(matchedEl, matchedIdx)
+					} else if e.cfg.GroundingMode != grounding.ModeAXOnly && source == "raw" && len(els) > 0 && act.TargetPoint.Valid() {
+						if snappedPt, snapDispID, snapEl, snapIdx, ok := snapActionPointToUniqueLocalAXWithElem(act.TargetPoint, act.Summary, els, stepBefore, runtime.GOOS, preferWeb); ok {
 							act.TargetPoint = snappedPt
 							if snapDispID != "" {
 								act.DisplayID = snapDispID
 							}
+							populateMeta(snapEl, snapIdx)
+						} else if hitEl, hitIdx := resolveHitAXElementWithIndex(els, act.TargetPoint, stepBefore); hitEl != nil && hasDuplicateRoleName(els, *hitEl) {
+							populateMeta(hitEl, hitIdx)
 						}
 					}
 				} else if len(els) > 0 && act.TargetPoint.Valid() {
-					if snappedPt, snapDispID, ok := snapActionPointToUniqueLocalAX(act.TargetPoint, act.Summary, els, stepBefore, runtime.GOOS, preferWeb); ok {
+					if snappedPt, snapDispID, snapEl, snapIdx, ok := snapActionPointToUniqueLocalAXWithElem(act.TargetPoint, act.Summary, els, stepBefore, runtime.GOOS, preferWeb); ok {
 						act.TargetPoint = snappedPt
 						if snapDispID != "" {
 							act.DisplayID = snapDispID
 						}
+						populateMeta(snapEl, snapIdx)
+					} else if hitEl, hitIdx := resolveHitAXElementWithIndex(els, act.TargetPoint, stepBefore); hitEl != nil && hasDuplicateRoleName(els, *hitEl) {
+						populateMeta(hitEl, hitIdx)
 					}
 				}
 			}
-			return act, false, nil
+			return act, targetMeta, false, nil
 		}
 
 		// Zero-prefix-cache-pollution per-turn dynamic app playbook hint (appended to volatile advisory).
@@ -1322,12 +1395,13 @@ func (e *Engine) runInternal(
 
 		e.emitProgress("planning", seq, fmt.Sprintf("step %d", seq))
 		var (
-			plan          PlanDecision
-			batchActions  []domain.Action
-			batchElemIDs  []int
-			resolvedFirst domain.Action
-			hasFirst      bool
-			repairHint    = stepAdvisory
+			plan              PlanDecision
+			batchActions      []domain.Action
+			batchElemIDs      []int
+			resolvedFirst     domain.Action
+			resolvedFirstMeta resolvedAXTargetMeta
+			hasFirst          bool
+			repairHint        = stepAdvisory
 		)
 		planTerminal := false
 		planRefused := false
@@ -1681,8 +1755,10 @@ func (e *Engine) runInternal(
 			}
 			consecutiveRefusals = 0
 			if plan.Done {
-				if len(plan.Actions) == 0 && plan.Action == nil && lastSideEffectFailed {
-					errSummary := sanitizeSideEffectErrSummary(lastSideEffectErrSummary)
+				// Enforce unresolved side-effect failure guard BEFORE checking PlannerReflectOff,
+				// regardless of whether plan.Actions is empty or mixed with done:true.
+				if unresolvedFailure != nil {
+					errSummary := sanitizeSideEffectErrSummary(unresolvedFailure.Reason)
 					if errSummary == "" {
 						errSummary = "unknown error"
 					}
@@ -1738,6 +1814,19 @@ func (e *Engine) runInternal(
 						advisoryHint = "User revised the task goal; preserve already verified steps and continue toward the updated goal."
 						break
 					case reflectStatusDegraded:
+						if unresolvedFailure != nil {
+							errSummary := sanitizeSideEffectErrSummary(unresolvedFailure.Reason)
+							if errSummary == "" {
+								errSummary = "unknown error"
+							}
+							cq := fmt.Sprintf("Completion check could not verify task while previous side-effect action remained unresolved (%s)", errSummary)
+							res.Status = RunPausedClarification
+							res.ClarifyQuestion = sanitizePlannerText(cq)
+							res.Summary = sanitizePlannerText(plan.Summary)
+							res.Detail = res.ClarifyQuestion
+							res.Checkpoint = buildCheckpoint(false, true)
+							return res, nil
+						}
 						res.Status = RunCompleted
 						res.Summary = plan.Summary
 						res.Detail = "done unverified by reflector (degraded)"
@@ -1875,7 +1964,7 @@ func (e *Engine) runInternal(
 				}
 			}
 			if softUnchangedAntiRepeatActive && consecutiveUnchanged > 0 && strings.TrimSpace(lastUnchangedActionKey) != "" && batchActions[0].Kind != domain.ActionWait {
-				candFirst, _, rErr := resolveActionTarget(0, batchActions[0], batchElemIDs[0], before, plan.Summary)
+				candFirst, candMeta, _, rErr := resolveActionTarget(0, batchActions[0], batchElemIDs[0], before, plan.Summary)
 				if rErr != nil {
 					res.Status = RunPausedRejected
 					res.Detail = rErr.Error()
@@ -1883,11 +1972,13 @@ func (e *Engine) runInternal(
 					return res, rErr
 				}
 				resolvedFirst = candFirst
+				resolvedFirstMeta = candMeta
 				hasFirst = true
 				if isDiscretePointerClick(resolvedFirst.Kind) && actionBucketKey(resolvedFirst) == lastUnchangedActionKey {
 					if !antiRepeatRetried {
 						antiRepeatRetried = true
 						hasFirst = false
+						resolvedFirstMeta = resolvedAXTargetMeta{}
 						repairHint = fmt.Sprintf("Coordinate (%.0f,%.0f) is blocked because the previous click there produced no UI change; pick a different target, scroll, or finish", resolvedFirst.TargetPoint.X, resolvedFirst.TargetPoint.Y)
 						continue
 					}
@@ -2119,6 +2210,7 @@ func (e *Engine) runInternal(
 		batchBefore := before
 		stepBefore := before
 		var prevSubActionKind domain.ActionKind
+		var pendingFocusClickWinID string
 		var lastBatchActionKey string
 		var lastNonWaitActionKey string
 		batchHasNonWait := false
@@ -2312,12 +2404,14 @@ func (e *Engine) runInternal(
 
 			// 3. Resolve element_id, crop unprojection, AX/VLM grounding, and local risk pre-evaluation.
 			var act domain.Action
+			var targetMeta resolvedAXTargetMeta
 			if bi == 0 && hasFirst {
 				act = resolvedFirst
+				targetMeta = resolvedFirstMeta
 			} else {
 				var stopBatch bool
 				var rErr error
-				act, stopBatch, rErr = resolveActionTarget(bi, rawAct, batchElemIDs[bi], stepBefore, plan.Summary)
+				act, targetMeta, stopBatch, rErr = resolveActionTarget(bi, rawAct, batchElemIDs[bi], stepBefore, plan.Summary)
 				if rErr != nil {
 					res.Status = RunPausedRejected
 					res.Detail = rErr.Error()
@@ -2491,6 +2585,12 @@ func (e *Engine) runInternal(
 				ObservationID: stepBefore.ObservationID,
 				Action:        act,
 			}
+			if (isDiscretePointerClick(act.Kind) || act.Kind == domain.ActionMove) &&
+				(targetMeta.Role != "" || targetMeta.Name != "" || targetMeta.NeighborFingerprint != "") {
+				prop.TargetRole = targetMeta.Role
+				prop.TargetName = targetMeta.Name
+				prop.NeighborFingerprint = targetMeta.NeighborFingerprint
+			}
 			if bi == 0 && plannerSawLiveCurrentFrame && !isSensObs && !stepBefore.CapturedAt.IsZero() &&
 				len(stepBefore.EncodedJPEG) > 0 && isRepeatClickGuardActionKind(act.Kind) {
 				if grid := computeClassicObservedTargetGrid(act, stepBefore); grid != "" {
@@ -2566,11 +2666,7 @@ func (e *Engine) runInternal(
 						return res, fErr
 					}
 					consecutiveDriftRetries++
-					if isSideEffectActionKind(act.Kind) {
-						lastSideEffectFailed = true
-						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(propErr.Error())
-						sideEffectDoneRejections = 0
-					}
+					recordUnresolvedFailure(act, prop, stepBefore.ActiveWindow.WindowID, seq, propErr.Error())
 					batchTurnOutcome = "rejected"
 					batchTurnVerified = false
 					batchHadRejectedOrFailed = true
@@ -2607,11 +2703,7 @@ func (e *Engine) runInternal(
 						res.Checkpoint = buildCheckpoint(true, false)
 						return res, fErr
 					}
-					if isSideEffectActionKind(act.Kind) {
-						lastSideEffectFailed = true
-						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(propErr.Error())
-						sideEffectDoneRejections = 0
-					}
+					recordUnresolvedFailure(act, prop, stepBefore.ActiveWindow.WindowID, seq, propErr.Error())
 					batchTurnOutcome = "rejected"
 					batchTurnVerified = false
 					batchHadRejectedOrFailed = true
@@ -2624,6 +2716,7 @@ func (e *Engine) runInternal(
 					break batchLoop
 				}
 				if outcome == domain.OutcomeRejected || outcome == domain.OutcomeFailed {
+					recordUnresolvedFailure(act, prop, stepBefore.ActiveWindow.WindowID, seq, propErr.Error())
 					if !turnCommitted {
 						commitTurnPair(seq, curGoalVer, turnReqUserText, turnHistImg, isSensObs, turnUsedZoomCrop, turnCallTarget, plan, turnCallMeta, firstNonEmpty(act.Summary, plan.Summary), outcomeLabel(outcome), false)
 						turnCommitted = true
@@ -2731,11 +2824,7 @@ func (e *Engine) runInternal(
 						res.Checkpoint = buildCheckpoint(true, false)
 						return res, fErr
 					}
-					if isSideEffectActionKind(act.Kind) {
-						lastSideEffectFailed = true
-						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(waited.Reason)
-						sideEffectDoneRejections = 0
-					}
+					recordUnresolvedFailure(act, prop, stepBefore.ActiveWindow.WindowID, seq, waited.Reason)
 					batchTurnOutcome = "rejected"
 					batchTurnVerified = false
 					batchHadRejectedOrFailed = true
@@ -2777,11 +2866,13 @@ func (e *Engine) runInternal(
 					return res, fErr
 				}
 				consecutiveDriftRetries = 0
-				if act.Kind != domain.ActionWait {
-					lastSideEffectFailed = false
-					lastSideEffectErrSummary = ""
+				if pendingFocusClickWinID != "" && act.Kind == domain.ActionText && stepBefore.ActiveWindow.WindowID == pendingFocusClickWinID &&
+					unresolvedFailure != nil && unresolvedFailure.RecoveryMode == "no_visual_delta_click" {
+					unresolvedFailure = nil
 					sideEffectDoneRejections = 0
 				}
+				pendingFocusClickWinID = ""
+				clearUnresolvedFailureIfMatched(act, prop, stepBefore.ActiveWindow.WindowID)
 				if isVerifiedOSMutatingStep(act.Kind, "verified", true) {
 					metrics.VerifiedMutatingSteps++
 				}
@@ -2980,10 +3071,11 @@ func (e *Engine) runInternal(
 						softUnchangedAntiRepeatActive = true
 						lastStepWasVerifiedProgress = false
 						lastActionUnconfirmedHighRisk = false
-						if isSideEffectActionKind(act.Kind) {
-							lastSideEffectFailed = true
-							lastSideEffectErrSummary = sanitizeSideEffectErrSummary(firstNonEmpty(detail, "no visible UI change"))
-							sideEffectDoneRejections = 0
+						recordUnresolvedFailureWithMode(act, prop, stepBefore.ActiveWindow.WindowID, seq, firstNonEmpty(detail, "no visible UI change"), "no_visual_delta_click")
+						if isSameWindowFollowupInput {
+							pendingFocusClickWinID = after.ActiveWindow.WindowID
+						} else {
+							pendingFocusClickWinID = ""
 						}
 						consecutiveWaits = 0
 						pendingWaitBaseline = nil
@@ -3110,11 +3202,7 @@ func (e *Engine) runInternal(
 					softUnchangedAntiRepeatActive = true
 					lastStepWasVerifiedProgress = false
 					lastActionUnconfirmedHighRisk = false
-					if isSideEffectActionKind(act.Kind) {
-						lastSideEffectFailed = true
-						lastSideEffectErrSummary = sanitizeSideEffectErrSummary(firstNonEmpty(detail, "no confirmed directional change"))
-						sideEffectDoneRejections = 0
-					}
+					recordUnresolvedFailure(act, prop, stepBefore.ActiveWindow.WindowID, seq, firstNonEmpty(detail, "no confirmed directional change"))
 					consecutiveWaits = 0
 					pendingWaitBaseline = nil
 					batchHasNonWait = true
@@ -3174,11 +3262,13 @@ func (e *Engine) runInternal(
 					return res, nil
 				}
 				consecutiveDriftRetries = 0
-				if act.Kind != domain.ActionWait {
-					lastSideEffectFailed = false
-					lastSideEffectErrSummary = ""
+				if pendingFocusClickWinID != "" && act.Kind == domain.ActionText && stepBefore.ActiveWindow.WindowID == pendingFocusClickWinID &&
+					unresolvedFailure != nil && unresolvedFailure.RecoveryMode == "no_visual_delta_click" {
+					unresolvedFailure = nil
 					sideEffectDoneRejections = 0
 				}
+				pendingFocusClickWinID = ""
+				clearUnresolvedFailureIfMatched(act, prop, stepBefore.ActiveWindow.WindowID)
 				if isVerifiedOSMutatingStep(act.Kind, "submitted", ok) {
 					metrics.VerifiedMutatingSteps++
 				}
@@ -3291,6 +3381,7 @@ func (e *Engine) runInternal(
 				return res, nil
 
 			default:
+				recordUnresolvedFailure(act, prop, stepBefore.ActiveWindow.WindowID, seq, propRes.Reason)
 				if fErr := finalize(propRes.Outcome, false, textInterruptNote); fErr != nil {
 					res.Status = RunPausedUnknown
 					res.Detail = fmt.Sprintf("finalize rejected/failed step failed: %v", fErr)
@@ -3482,7 +3573,7 @@ func (e *Engine) tryRunAXHoverFastPath(
 		Summary:        summary,
 		BaseRisk:       domain.RiskL1LowImpact,
 	}
-	hoverRes, _, hoverErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq, moveAct, summary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
+	hoverRes, _, hoverErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq, moveAct, summary, resolvedAXTargetMeta{}, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
 	return hoverRes, true, hoverErr
 }
 
@@ -3524,6 +3615,7 @@ func (e *Engine) tryRunAXNamedClickFastPath(
 	visibleBounds := visibleAXFilterBounds(obs)
 
 	var match *grounding.Element
+	matchIdx := -1
 	for i := range axEls {
 		el := &axEls[i]
 		if !el.Enabled || isPasswordLikeAXElement(*el) || !isInteractiveAXRole(el.Role) {
@@ -3548,6 +3640,7 @@ func (e *Engine) tryRunAXNamedClickFastPath(
 			return RunResult{}, false, nil
 		}
 		match = el
+		matchIdx = i
 	}
 	if match == nil {
 		return RunResult{}, false, nil
@@ -3568,7 +3661,15 @@ func (e *Engine) tryRunAXNamedClickFastPath(
 		Summary:        summary,
 		BaseRisk:       domain.RiskL1LowImpact,
 	}
-	clickRes, _, clickErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq, clickAct, summary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
+	targetMeta := resolvedAXTargetMeta{}
+	if !match.Sensitive {
+		targetMeta = resolvedAXTargetMeta{
+			Role:                match.Role,
+			Name:                match.Name,
+			NeighborFingerprint: computeNeighborFingerprint(axEls, matchIdx),
+		}
+	}
+	clickRes, _, clickErr := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq, clickAct, summary, targetMeta, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
 	return clickRes, true, clickErr
 }
 
@@ -3580,6 +3681,7 @@ func (e *Engine) runMicroCommandFastPath(
 	seq int,
 	microAct domain.Action,
 	doneSummary string,
+	targetMeta resolvedAXTargetMeta,
 	res *RunResult,
 	nextSeq *int,
 	buildCheckpoint func(ambiguous bool, safe bool) CheckpointState,
@@ -3666,6 +3768,12 @@ func (e *Engine) runMicroCommandFastPath(
 		ObservationID: obs.ObservationID,
 		Action:        act,
 	}
+	if (isDiscretePointerClick(act.Kind) || act.Kind == domain.ActionMove) &&
+		(targetMeta.Role != "" || targetMeta.Name != "" || targetMeta.NeighborFingerprint != "") {
+		prop.TargetRole = targetMeta.Role
+		prop.TargetName = targetMeta.Name
+		prop.NeighborFingerprint = targetMeta.NeighborFingerprint
+	}
 	propRes, propErr := e.cfg.Proposer.Propose(ctx, prop)
 	dispDur := time.Since(t0)
 	if e.cfg.Clocks != nil {
@@ -3708,7 +3816,7 @@ func (e *Engine) runMicroCommandFastPath(
 				Summary:  urlSum,
 				BaseRisk: domain.RiskL1LowImpact,
 			}
-			r2, fb2, err2 := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, urlAct, urlSum, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
+			r2, fb2, err2 := e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, urlAct, urlSum, resolvedAXTargetMeta{}, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
 			return r2, fb2, true, err2
 		}
 		if e.cfg.Planner != nil {
@@ -3752,7 +3860,7 @@ func (e *Engine) runMicroCommandFastPath(
 			if !yielded {
 				e.emitProgress("yielding", seq+1, "human_input_yield")
 			}
-			return e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, microAct, doneSummary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
+			return e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, microAct, doneSummary, targetMeta, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
 		}
 		outcome := propRes.Outcome
 		if outcome == domain.OutcomeNotStarted {
@@ -3842,7 +3950,7 @@ func (e *Engine) runMicroCommandFastPath(
 			if !yielded {
 				e.emitProgress("yielding", seq+1, "human_input_yield")
 			}
-			return e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, microAct, doneSummary, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
+			return e.runMicroCommandFastPath(ctx, taskID, prompt, startEpoch, seq+1, microAct, doneSummary, targetMeta, res, nextSeq, buildCheckpoint, commitOpenedBrowser)
 		}
 		propRes.Outcome = waited.Outcome
 		propRes.Reason = waited.Reason

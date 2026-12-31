@@ -16,6 +16,7 @@
    - `./internal/config/...`
    - `./internal/media/...`
    - `./internal/skills/...`
+   - `./internal/notes/...`
    - `./internal/eval/...`
    - `./internal/engine/...`
    - `./internal/adapters/realtime/...`
@@ -35,9 +36,9 @@
    - `./internal/platform/...`
 2. **Store Read-Only Isolation & Direct Unified Binary (per `docs/adr/0007-v0110-unified-single-binary-and-ux-first-safety.md`)**:
    - Direct & MSStore builds ship the single unified binary `./cmd/dive-launcher` (`dive-launcher` / `dive-launcher.exe`). The retired standalone `cmd/dive-{broker,runtime,approval,supervisor,mcp}` binaries live in reusable internal packages (`internal/brokerhost`, `internal/runtimehost`, `internal/approvalui`, `internal/supervisorhost`, `internal/mcphost`).
-   - Mac App Store builds (`-tags="mygo_appstore,mas"`) and default `./cmd/dive` verification retain strict M1 Read-Only isolation: `./cmd/dive` must NOT link `./internal/broker`, `./internal/platform/takeover`, `./internal/input`, `./internal/executor`, `./internal/store`, `./internal/mcpserver`, `./internal/launcher`, or `modernc.org/sqlite`, and must NOT directly import `./internal/ipc` (all `RoleUI` IPC routes through AST-verified `./internal/uiclient`). Allowed internal packages: `buildflags`, `domain`, `dsl`, `control`, `decision`, `config`, `media`, `skills`, `ui`, `uiclient`, `ipc`, `telemetry`, `ports`, `privacy`, `platform/observe`, `engine/tutor`, `engine/realtime`, `adapters/realtime/{qwen,gemini,openai,doubao,custom,mock}`, `adapters/mygo`.
+   - Mac App Store builds (`-tags="mygo_appstore,mas"`) and default `./cmd/dive` verification retain strict M1 Read-Only isolation: `./cmd/dive` must NOT link `./internal/broker`, `./internal/platform/takeover`, `./internal/input`, `./internal/executor`, `./internal/store`, `./internal/mcpserver`, `./internal/launcher`, or `modernc.org/sqlite`, and must NOT directly import `./internal/ipc` (all `RoleUI` IPC routes through AST-verified `./internal/uiclient`). Allowed internal packages: `buildflags`, `domain`, `dsl`, `control`, `decision`, `config`, `media`, `skills`, `notes`, `ui`, `uiclient`, `ipc`, `telemetry`, `ports`, `privacy`, `platform/observe`, `engine/tutor`, `engine/realtime`, `adapters/realtime/{qwen,gemini,openai,doubao,custom,mock}`, `adapters/mygo`.
    - `internal/platform/observe` and `internal/privacy` MUST contain zero OS write/focus injection symbols (AST Gate 2b).
-   - Pure-Go core packages (`buildflags`, `config`, `media`, `decision`, `dsl`, `control`, `skills`, `eval`, `engine/...`, `adapters/realtime/...`) MUST NOT import `os/exec`, `unsafe`, `syscall`, `purego`, or `golang.org/x/sys` (AST Gate 2c).
+   - Pure-Go core packages (`buildflags`, `config`, `media`, `decision`, `dsl`, `control`, `skills`, `notes`, `eval`, `engine/...`, `adapters/realtime/...`) MUST NOT import `os/exec`, `unsafe`, `syscall`, `purego`, or `golang.org/x/sys` (AST Gate 2c).
    - Store builds (`-tags=mas` / `-tags=msstore`) keep `SystemAudio: false` and forbid `KindSystem` (AST Gate 2d `-store=true`), and compile zero `os/exec` inside `internal/runtimehost` CLI bridge stubs. Direct builds allow opt-in `AudioConfig.SystemAudioEnabled` (`SystemAudio: true`).
 3. **Approval Separation**: `internal/approvalui` is a minimal approval UI reusable both in-process inside `dive-launcher` and via `--internal-approval` for headless `--mcp-stdio` sessions; it must never import model DSL parsers, Overlay renderers, or `ActionProposer` paths.
 4. **MyGo 1.0 Signals API Only**:

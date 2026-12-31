@@ -27,11 +27,13 @@ export default function sitemap(): MetadataRoute.Sitemap {
     };
   });
 
+  const downloadLanguages: Record<string, string> = {};
   const privacyLanguages: Record<string, string> = {};
   const supportLanguages: Record<string, string> = {};
   const skillsLanguages: Record<string, string> = {};
   for (const code of SITE_LOCALES) {
     const m = SITE_LOCALE_META[code];
+    downloadLanguages[m.bcp47] = `${siteUrl}${m.downloadHref}`;
     privacyLanguages[m.bcp47] = `${siteUrl}${m.privacyHref}`;
     supportLanguages[m.bcp47] = `${siteUrl}${m.supportHref}`;
     skillsLanguages[m.bcp47] = `${siteUrl}${m.skillsHref}`;
@@ -39,6 +41,15 @@ export default function sitemap(): MetadataRoute.Sitemap {
 
   for (const code of SITE_LOCALES) {
     const m = SITE_LOCALE_META[code];
+    entries.push({
+      url: `${siteUrl}${m.downloadHref}`,
+      lastModified: now,
+      changeFrequency: 'weekly',
+      priority: code === 'en' ? 0.95 : 0.85,
+      alternates: {
+        languages: downloadLanguages,
+      },
+    });
     entries.push({
       url: `${siteUrl}${m.privacyHref}`,
       lastModified: now,

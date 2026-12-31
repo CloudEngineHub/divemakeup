@@ -134,8 +134,12 @@ func (c *SessionCore) PrecheckPTT() error {
 		return ErrReauthInProgress
 	}
 	cfg := c.cfg.Clone()
+	pol := c.activePolicy
 	c.opMu.Unlock()
 
+	if c.isPrivacyPaused(pol) {
+		return ErrPTTBlockedSafety
+	}
 	if cfg.Provider.Active == config.ProviderCustom && !cfg.Speech.CanTranscribeAudio() {
 		c.emitIssue(control.NewLocalizedIssue(control.IssueCustomHTTPTextOnly, c.nowFn()))
 		return tutor.ErrAudioInputNotSupported
@@ -203,6 +207,9 @@ func (c *SessionCore) BeginPTT(source PTTSource) (uint64, error) {
 	}
 	if sandbox == "" && pol.ScreenSharingAllowed() && c.exclHealth.Snapshot().State == privacy.HealthBlocked {
 		c.emitIssue(control.NewIssue(control.IssueSelfPollutionDetected))
+		return 0, ErrPTTBlockedSafety
+	}
+	if c.isPrivacyPaused(pol) {
 		return 0, ErrPTTBlockedSafety
 	}
 	if !c.queryPermissions().MicGranted() {
@@ -407,6 +414,7 @@ func (c *SessionCore) CommitPTT(ctx context.Context, source PTTSource, token uin
 
 	if trans || eng == nil || pol == nil || eng.CurrentEpoch() != lease.Epoch || pol.SessionID() != lease.SessionID ||
 		eng.Phase() == control.SessionPhaseStopped || eng.Phase() == control.SessionPhaseStoppedForSafety ||
+		c.isPrivacyPaused(pol) ||
 		(sandbox == "" && pol.ScreenSharingAllowed() && !c.exclHealth.CanUpload()) {
 		if c.mic != nil {
 			c.mic.Abort()
@@ -872,6 +880,150 @@ func (c *SessionCore) startIdlePowerWatcher(sessionID string) {
 }
 
 const defaultHandsFreeSilencePause = 5 * time.Minute
+
+// silenceAutoPauseTracker tracks continuous silence using monotonic clock deltas and fires
+// exactly once per continuous silence window after reaching threshold (default 5m).
+type silenceAutoPauseTracker struct {
+	mu        sync.Mutex
+	threshold time.Duration
+	nowFn     func() time.Time
+	since     time.Time
+	paused    bool
+}
+
+func newSilenceAutoPauseTracker(threshold time.Duration, nowFn func() time.Time) *silenceAutoPauseTracker {
+	if threshold <= 0 {
+		threshold = defaultHandsFreeSilencePause
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &silenceAutoPauseTracker{
+		threshold: threshold,
+		nowFn:     nowFn,
+	}
+}
+
+// Observe records whether the latest audio interval was silent and returns true exactly once
+// when continuous silence reaches or exceeds the configured threshold.
+func (t *silenceAutoPauseTracker) Observe(isSilent bool) bool {
+	if t == nil {
+		return false
+	}
+	now := t.nowFn()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !isSilent {
+		t.since = time.Time{}
+		t.paused = false
+		return false
+	}
+	if t.paused {
+		return false
+	}
+	if t.since.IsZero() || now.Before(t.since) {
+		t.since = now
+		return false
+	}
+	if now.Sub(t.since) >= t.threshold {
+		t.paused = true
+		return true
+	}
+	return false
+}
+
+// Reset clears any accumulated silence duration and paused latch.
+func (t *silenceAutoPauseTracker) Reset() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.since = time.Time{}
+	t.paused = false
+	t.mu.Unlock()
+}
+
+// Paused reports whether the tracker has triggered auto-pause for the current silence window.
+func (t *silenceAutoPauseTracker) Paused() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.paused
+}
+
+// Elapsed returns the current continuous silence duration (0 when active speech or reset).
+func (t *silenceAutoPauseTracker) Elapsed() time.Duration {
+	if t == nil {
+		return 0
+	}
+	now := t.nowFn()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.since.IsZero() || now.Before(t.since) {
+		return 0
+	}
+	return now.Sub(t.since)
+}
+
+// Threshold returns the configured continuous silence auto-pause threshold.
+func (t *silenceAutoPauseTracker) Threshold() time.Duration {
+	if t == nil {
+		return defaultHandsFreeSilencePause
+	}
+	return t.threshold
+}
+
+// HandleSystemLockOrSleep safely pauses active continuous microphone streaming (Hands-Free)
+// when the OS locks or enters sleep, while keeping the session alive so unlocking does not
+// destroy in-flight work. Returns true if an active continuous mic stream was paused.
+func (c *SessionCore) HandleSystemLockOrSleep() bool {
+	if c == nil {
+		return false
+	}
+	c.opMu.Lock()
+	eng := c.activeEngine
+	var ep uint64
+	if eng != nil {
+		ep = eng.CurrentEpoch()
+	}
+	c.opMu.Unlock()
+
+	var hfCancel context.CancelFunc
+	c.pttMu.Lock()
+	paused := c.pttLease.Active && c.pttLease.Source == PTTSourceHandsFree
+	if paused {
+		hfCancel = c.hfCancel
+		c.hfCancel = nil
+		c.pttLease = PTTLease{}
+		c.captureGenSeq++
+	}
+	c.pttMu.Unlock()
+	if !paused {
+		return false
+	}
+	if hfCancel != nil {
+		hfCancel()
+	}
+	if c.mic != nil {
+		c.mic.Abort()
+	}
+	c.resetHandsFreeBuffers(ep)
+	if eng != nil {
+		eng.SetMicMutedHint(context.Background(), true)
+	}
+	if c.state != nil {
+		c.state.SetMedia(control.MediaMuted)
+	}
+	if c.cb.OnPTTChanged != nil {
+		c.cb.OnPTTChanged(false, PTTSourceHandsFree)
+	}
+	if c.cb.OnHandsFreeAutoPaused != nil {
+		c.cb.OnHandsFreeAutoPaused()
+	}
+	return true
+}
 
 // CheckIdlePowerState evaluates three-tier idle token protection for the active session:
 //   - Tier 1 (IdleSleepSeconds): transitions SleepWakeController -> VoiceSleeping (local wake only, zero cloud calls).

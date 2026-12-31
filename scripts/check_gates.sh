@@ -380,7 +380,7 @@ check_forbidden_deps() {
 
 # Positive allowlist check for ADR-0002 / ADR-0004 read-only cmd/dive internal packages.
 # internal/ipc is permitted transitively ONLY via AST-audited internal/uiclient (direct imports of internal/ipc by cmd/dive or internal/ui are strictly forbidden below).
-M1_DIVE_ALLOWLIST_RE='^github\.com/web-casa/divemakeup/internal/(buildflags|domain|dsl|control|decision|config|media|skills|ui|uiclient|ipc|telemetry|ports|privacy|platform/observe|engine/tutor|engine/realtime|adapters/realtime/(qwen|gemini|openai|doubao|custom|mock)|adapters/mygo)($|/)'
+M1_DIVE_ALLOWLIST_RE='^github\.com/web-casa/divemakeup/internal/(buildflags|domain|dsl|control|decision|config|media|skills|notes|ui|uiclient|ipc|telemetry|ports|privacy|platform/observe|engine/tutor|engine/realtime|adapters/realtime/(qwen|gemini|openai|doubao|custom|mock)|adapters/mygo)($|/)'
 
 check_dive_allowlist_selftest() {
   local bad_pkgs=(
@@ -440,6 +440,7 @@ ZERO_MYGO_PKGS=(
   ./internal/decision/...
   ./internal/control/...
   ./internal/skills/...
+  ./internal/notes/...
   ./internal/ipc/...
   ./internal/uiclient/...
   ./internal/eval/...
@@ -509,6 +510,7 @@ PURE_CORE_PATTERNS=(
   ./internal/control/...
   ./internal/decision/...
   ./internal/skills/...
+  ./internal/notes/...
   ./internal/eval/...
 )
 for opt_dir in ./internal/config ./internal/media ./internal/engine ./internal/adapters/realtime; do
@@ -545,7 +547,7 @@ run_target_isolation_and_build() {
   # ADR-0004 (Codex P2-14) + ADR-0006 (Pi P1-5): Verify across the ENTIRE transitive dependency graph of ./cmd/dive that:
   # (a) ZERO project packages under github.com/web-casa/divemakeup/ directly import os/exec;
   # (b) the ONLY package with a direct import of internal/ipc is the AST-audited internal/uiclient gateway!
-  local dive_graph_edges project_exec_importers ipc_importers dive_imports direct_mygo ui_go_files out_dir ext cmd built_count
+  local dive_graph_edges project_exec_importers third_party_exec_importers exec_allowlist_re unexpected_exec_importers exec_rc ipc_importers dive_imports direct_mygo ui_go_files out_dir ext cmd built_count
   if ! dive_graph_edges="$("$GO_BIN" list -deps -f '{{.ImportPath}} -> {{range .Imports}}{{.}} {{end}}' ./cmd/dive)"; then
     echo "FAIL [Gate2-ADR0004:${target}]: go list dependency edges for ./cmd/dive failed" >&2
     exit 1
@@ -559,6 +561,24 @@ run_target_isolation_and_build() {
     echo "FAIL [Gate2-NoExec:${target}]: Dive Makeup packages linked into ./cmd/dive MUST NEVER import os/exec:" >&2
     echo "$project_exec_importers" >&2
     exit 1
+  fi
+  third_party_exec_importers="$(awk '$0 ~ / -> .* os\/exec( |$)/ && $1 !~ /^github\.com\/web-casa\/divemakeup\// { print $1 }' <<<"$dive_graph_edges" | sort -u)"
+  # Only MyGo internals (plus godbus/dbus/v5 on Linux, pulled in by MyGo's DBus integration) may directly import os/exec in ./cmd/dive.
+  exec_allowlist_re='^github\.com/egoist/mygo($|/)'
+  if [[ "$target_os" == "linux" ]]; then
+    exec_allowlist_re='^(github\.com/egoist/mygo($|/)|github\.com/godbus/dbus/v5$)'
+  fi
+  if [[ -n "$third_party_exec_importers" ]]; then
+    exec_rc=0
+    unexpected_exec_importers="$(grep -Ev "$exec_allowlist_re" <<<"$third_party_exec_importers")" || exec_rc=$?
+    if [[ "$exec_rc" -eq 0 ]]; then
+      echo "FAIL [Gate2-ThirdPartyExec:${target}]: unallowlisted non-project os/exec importer(s) linked into ./cmd/dive:" >&2
+      echo "$unexpected_exec_importers" >&2
+      exit 1
+    elif [[ "$exec_rc" -ne 1 ]]; then
+      echo "FAIL [Gate2-ThirdPartyExec:${target}]: grep exited with unexpected code $exec_rc" >&2
+      exit 1
+    fi
   fi
   ipc_importers="$(awk '/ -> .*github\.com\/web-casa\/divemakeup\/internal\/ipc(\/|[[:space:]]|$)/ { print $1 }' <<<"$dive_graph_edges" | sort -u)"
   if [[ "$ipc_importers" != "github.com/web-casa/divemakeup/internal/uiclient" ]]; then
@@ -686,7 +706,14 @@ fi
 run_mas_gate7_arch() {
   local mas_arch="$1"
   local mas_out="${BUILD_DIR}/mas-darwin-${mas_arch}"
-  local ui_mygo_out
+  local pure_core_out ui_mygo_out
+  pure_core_out="$(GOOS=darwin GOARCH="$mas_arch" CGO_ENABLED=0 "$GO_BIN" list -tags="mygo_appstore,mas" -f '{{.Dir}}' "${PURE_CORE_PATTERNS[@]}")"
+  mapfile -t pure_core_dirs <<<"$pure_core_out"
+  if [[ -z "$pure_core_out" || "${#pure_core_dirs[@]}" -eq 0 ]]; then
+    echo "FAIL [Gate7-MAS-Gate2c:darwin/${mas_arch}]: empty pure-core package list" >&2
+    exit 1
+  fi
+  "$GO_BIN" run ./scripts/check_readonly_ast.go -mode pure-core -tags="mygo_appstore,mas" -goos darwin -goarch "$mas_arch" "${pure_core_dirs[@]}"
   ui_mygo_out="$(GOOS=darwin GOARCH="$mas_arch" CGO_ENABLED=0 "$GO_BIN" list -tags="mygo_appstore,mas" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
   mapfile -t ui_mygo_dirs <<<"$ui_mygo_out"
   if [[ -z "$ui_mygo_out" || "${#ui_mygo_dirs[@]}" -eq 0 ]]; then
@@ -722,7 +749,14 @@ PY
 run_msstore_gate7_arch() {
   local ms_arch="$1"
   local ms_out="${BUILD_DIR}/msstore-windows-${ms_arch}"
-  local ui_mygo_out
+  local pure_core_out ui_mygo_out
+  pure_core_out="$(GOOS=windows GOARCH="$ms_arch" CGO_ENABLED=0 "$GO_BIN" list -tags="msstore" -f '{{.Dir}}' "${PURE_CORE_PATTERNS[@]}")"
+  mapfile -t pure_core_dirs <<<"$pure_core_out"
+  if [[ -z "$pure_core_out" || "${#pure_core_dirs[@]}" -eq 0 ]]; then
+    echo "FAIL [Gate7-MSStore-Gate2c:windows/${ms_arch}]: empty pure-core package list" >&2
+    exit 1
+  fi
+  "$GO_BIN" run ./scripts/check_readonly_ast.go -mode pure-core -tags="msstore" -goos windows -goarch "$ms_arch" "${pure_core_dirs[@]}"
   ui_mygo_out="$(GOOS=windows GOARCH="$ms_arch" CGO_ENABLED=0 "$GO_BIN" list -tags="msstore" -f '{{.Dir}}' ./internal/ui/... ./internal/adapters/mygo/... ./internal/approvalui/... ./cmd/dive)"
   mapfile -t ui_mygo_dirs <<<"$ui_mygo_out"
   if [[ -z "$ui_mygo_out" || "${#ui_mygo_dirs[@]}" -eq 0 ]]; then

@@ -199,15 +199,16 @@ func TestV0101RejectPrematureDoneAfterFailedSideEffect(t *testing.T) {
 		}}
 
 		eng, err := NewEngine(Config{
-			SessionID:            "sess-premature-done-1",
-			ShareMode:            domain.ShareFollowActive,
-			ConversationMode:     config.PlannerConversationSingleTurn,
-			ReflectMode:          config.PlannerReflectOff,
-			Observer:             &v078Obs{frames: [][]byte{{1}, {2}, {3}, {4}, {5}}},
-			Proposer:             prop,
-			Planner:              planner,
-			MaxSteps:             5,
-			UnchangedScreenLimit: 10,
+			SessionID:             "sess-premature-done-1",
+			ShareMode:             domain.ShareFollowActive,
+			ConversationMode:      config.PlannerConversationSingleTurn,
+			ReflectMode:           config.PlannerReflectOff,
+			Observer:              &v078Obs{frames: [][]byte{{1}, {2}, {3}, {4}, {5}}},
+			Proposer:              prop,
+			Planner:               planner,
+			MaxSteps:              5,
+			UnchangedScreenLimit:  10,
+			PostScrollSettleDelay: -1,
 		})
 		if err != nil {
 			t.Fatalf("NewEngine: %v", err)
@@ -324,15 +325,16 @@ func TestV0101RejectPrematureDoneAfterFailedSideEffect(t *testing.T) {
 			return PlanDecision{Done: true, Summary: fmt.Sprintf("premature done %d", call)}, nil
 		}}
 		eng, err := NewEngine(Config{
-			SessionID:            "sess-premature-done-3x",
-			ShareMode:            domain.ShareFollowActive,
-			ConversationMode:     config.PlannerConversationSingleTurn,
-			ReflectMode:          config.PlannerReflectOff,
-			Observer:             &v078Obs{frames: [][]byte{{1}, {2}, {3}, {4}, {5}}},
-			Proposer:             prop,
-			Planner:              planner,
-			MaxSteps:             5,
-			UnchangedScreenLimit: 10,
+			SessionID:             "sess-premature-done-3x",
+			ShareMode:             domain.ShareFollowActive,
+			ConversationMode:      config.PlannerConversationSingleTurn,
+			ReflectMode:           config.PlannerReflectOff,
+			Observer:              &v078Obs{frames: [][]byte{{1}, {2}, {3}, {4}, {5}}},
+			Proposer:              prop,
+			Planner:               planner,
+			MaxSteps:              5,
+			UnchangedScreenLimit:  10,
+			PostScrollSettleDelay: -1,
 		})
 		if err != nil {
 			t.Fatalf("NewEngine: %v", err)
@@ -381,31 +383,38 @@ func TestV0101RejectPrematureDoneAfterFailedSideEffect(t *testing.T) {
 				return PlanDecision{Done: true, Summary: "done after soft-unchanged scroll"}, nil
 			case 3:
 				return PlanDecision{
-					Summary: "click next",
+					Summary: "retry scroll down",
 					Action: &domain.Action{
-						Kind:        domain.ActionClick,
-						TargetPoint: domain.Point{X: 120, Y: 100},
-						Summary:     "Click Next",
-						BaseRisk:    domain.RiskL1LowImpact,
+						Kind:           domain.ActionScroll,
+						DeltaY:         -480,
+						CoordinateLess: true,
+						Summary:        "Retry scroll down",
+						BaseRisk:       domain.RiskL1LowImpact,
 					},
 				}, nil
 			default:
 				return PlanDecision{Done: true, Summary: "completed"}, nil
 			}
 		}}
+		scrollCalls := 0
 		eng, err := NewEngine(Config{
-			SessionID:            "sess-scroll-soft-unchanged",
-			ShareMode:            domain.ShareFollowActive,
-			ConversationMode:     config.PlannerConversationSingleTurn,
-			ReflectMode:          config.PlannerReflectOff,
-			Observer:             &v078Obs{frames: [][]byte{{1}, {2}, {3}, {4}, {5}}},
-			Proposer:             prop,
-			Planner:              planner,
-			MaxSteps:             5,
-			UnchangedScreenLimit: 10,
+			SessionID:             "sess-scroll-soft-unchanged",
+			ShareMode:             domain.ShareFollowActive,
+			ConversationMode:      config.PlannerConversationSingleTurn,
+			ReflectMode:           config.PlannerReflectOff,
+			Observer:              &v078Obs{frames: [][]byte{{1}, {2}, {3}, {4}, {5}}},
+			Proposer:              prop,
+			Planner:               planner,
+			MaxSteps:              5,
+			UnchangedScreenLimit:  10,
+			PostScrollSettleDelay: -1,
 			PostVerifierEx: func(_ context.Context, _, _ domain.ObservationSnapshot, act domain.Action) PostVerifyResult {
 				if act.Kind == domain.ActionScroll {
-					return PostVerifyResult{OK: true, SoftUnchanged: true, Detail: "scroll did not shift viewport"}
+					scrollCalls++
+					if scrollCalls == 1 {
+						return PostVerifyResult{OK: true, SoftUnchanged: true, Detail: "scroll did not shift viewport"}
+					}
+					return PostVerifyResult{OK: true, Detail: "scroll shifted viewport"}
 				}
 				return PostVerifyResult{OK: true}
 			},

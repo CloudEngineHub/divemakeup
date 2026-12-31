@@ -19,6 +19,7 @@ import (
 	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/executor"
 	"github.com/web-casa/divemakeup/internal/ipc"
+	"github.com/web-casa/divemakeup/internal/notes"
 	"github.com/web-casa/divemakeup/internal/platform"
 	"github.com/web-casa/divemakeup/internal/platform/observe"
 	"github.com/web-casa/divemakeup/internal/platform/takeover"
@@ -38,6 +39,7 @@ type InProcessApprovalBridge interface {
 type HostedConfig struct {
 	SocketPath                  string
 	DBPath                      string
+	NotesDataDir                string
 	SessionID                   string
 	LedgerSnapshotPath          string
 	ConfigPath                  string
@@ -58,10 +60,30 @@ type HostedConfig struct {
 	CurrentSafetyModeFn         func() string
 	MouseMode                   string
 	Observer                    *observe.Observer
+	ObserverFn                  func(ctx context.Context, includeImage bool, maxEdge int) (domain.ObservationSnapshot, error)
+	AXSnapshotFn                func(ctx context.Context, pid int) (observe.AXSnapshot, error)
 	Watcher                     *takeover.Watcher
 	Executor                    broker.Executor
 	Verifier                    broker.TargetVerifier
 	NowFn                       func() time.Time
+}
+
+func resolveNotesDataDir(cfg HostedConfig, dbPath string) string {
+	if d := strings.TrimSpace(cfg.NotesDataDir); d != "" {
+		return d
+	}
+	if cp := strings.TrimSpace(cfg.ConfigPath); cp != "" {
+		return filepath.Dir(cp)
+	}
+	dbClean := filepath.Clean(dbPath)
+	dbDir := filepath.Dir(dbClean)
+	if strings.EqualFold(filepath.Base(dbDir), "state") && strings.EqualFold(filepath.Base(dbClean), "divemakeup.db") {
+		parent := filepath.Dir(dbDir)
+		if parent != "" && parent != dbDir {
+			return parent
+		}
+	}
+	return dbDir
 }
 
 // HostedBroker owns the in-process SafetyBroker, durable SQLite WAL store, read-only observer,
@@ -72,6 +94,7 @@ type HostedBroker struct {
 	broker         *broker.SafetyBroker
 	daemon         *broker.Daemon
 	store          *store.Store
+	notesRepo      *notes.Repository
 	epochs         *domain.EpochController
 	watcher        *takeover.Watcher
 	obs            *observe.Observer
@@ -371,17 +394,20 @@ func Start(ctx context.Context, cfg HostedConfig) (*HostedBroker, error) {
 		}, nil
 	}
 
-	brokerObserver := func(oCtx context.Context, includeImage bool, _ int) (domain.ObservationSnapshot, error) {
-		syncSensitiveFromBroker()
-		capReq := ports.CaptureRequest{
-			SessionID: sessionID,
-			Epoch:     h.epochs.Current(),
-			ShareMode: domain.ShareFollowActive,
+	brokerObserver := cfg.ObserverFn
+	if brokerObserver == nil {
+		brokerObserver = func(oCtx context.Context, includeImage bool, _ int) (domain.ObservationSnapshot, error) {
+			syncSensitiveFromBroker()
+			capReq := ports.CaptureRequest{
+				SessionID: sessionID,
+				Epoch:     h.epochs.Current(),
+				ShareMode: domain.ShareFollowActive,
+			}
+			if !includeImage {
+				return h.obs.CaptureMetadata(oCtx, capReq)
+			}
+			return h.obs.Capture(oCtx, capReq)
 		}
-		if !includeImage {
-			return h.obs.CaptureMetadata(oCtx, capReq)
-		}
-		return h.obs.Capture(oCtx, capReq)
 	}
 
 	var initialAccessPolicy *broker.AppDomainPolicy
@@ -485,6 +511,7 @@ func Start(ctx context.Context, cfg HostedConfig) (*HostedBroker, error) {
 		WindowLockObserver:     windowLockObserver,
 		ObserverFn:             brokerObserver,
 		Observer:               h.obs,
+		AXSnapshotFn:           cfg.AXSnapshotFn,
 		AccessPolicy:           initialAccessPolicy,
 		PreDispatchSettleDelay: 35 * time.Millisecond,
 		PostApprovalFocusWait:  broker.DefaultPostApprovalFocusWait,
@@ -513,6 +540,12 @@ func Start(ctx context.Context, cfg HostedConfig) (*HostedBroker, error) {
 		if cfg.InProcessApproval != nil {
 			cfg.InProcessApproval.ClearChallenges()
 		}
+	}
+
+	if notesRepo, nErr := notes.NewRepository(resolveNotesDataDir(cfg, dbPath)); nErr == nil {
+		h.notesRepo = notesRepo
+	} else {
+		logger.Warn("meeting notes repository unavailable; meeting_notes data clear disabled", "err", nErr)
 	}
 
 	if cfg.DisableLocalIPC {
@@ -597,6 +630,9 @@ func Start(ctx context.Context, cfg HostedConfig) (*HostedBroker, error) {
 		})
 		if dErr != nil {
 			return nil, fmt.Errorf("brokerhost: start broker daemon: %w", dErr)
+		}
+		if h.notesRepo != nil {
+			daemon.SetNotesClearer(h.notesRepo)
 		}
 		h.daemon = daemon
 		h.liveDaemon.Store(daemon)
@@ -972,6 +1008,29 @@ func (h *HostedBroker) SubmitApprovalInProcess(ctx context.Context, sub broker.A
 		InstanceGen: 1,
 	}
 	return h.broker.SubmitApproval(ctx, approver, sub)
+}
+
+// ProlongApprovalInProcess notifies SafetyBroker that the in-process approval UI actually
+// rendered a pending challenge so the authoritative MarkShown expiry floor is applied.
+func (h *HostedBroker) ProlongApprovalInProcess(req ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error) {
+	if h == nil || h.broker == nil {
+		return ipc.ApprovalMarkShownResponse{}, errors.New("brokerhost: broker not initialized")
+	}
+	approver := ipc.VerifiedPrincipal{
+		PrincipalID: "inprocess-approval",
+		Role:        domain.RoleApproval,
+		Peer:        ipc.PeerIdentity{PID: os.Getpid()},
+		InstanceGen: 1,
+	}
+	return h.broker.ProlongChallengeForApproval(approver, req)
+}
+
+// ClearMeetingNotes removes all locally archived meeting/co-pilot notes under the hosted state dir.
+func (h *HostedBroker) ClearMeetingNotes() (int, error) {
+	if h == nil || h.notesRepo == nil {
+		return 0, errors.New("brokerhost: meeting notes repository unavailable")
+	}
+	return h.notesRepo.ClearAll()
 }
 
 // SetApprovalWindowLogicalBounds maps logical approval window bounds (screen DIPs) into the OS

@@ -129,3 +129,97 @@ func TestRunStandaloneCLIFlagErrors(t *testing.T) {
 		t.Fatalf("missing ticket file exit code = %d, want 1", code)
 	}
 }
+
+func TestCoordinatorNotifyChallengeShownSyncsAuthoritativeExpiry(t *testing.T) {
+	base := time.Now().Truncate(time.Millisecond)
+	authExp := base.Add(12 * time.Second)
+	var (
+		mu         sync.Mutex
+		markCalls  int
+		updatedExp time.Time
+	)
+	m := NewApprovalModel(Prompt{
+		ChallengeID:   "ch-ms-1",
+		ActionSummary: "Click continue",
+		ArmDelay:      120 * time.Millisecond,
+		ExpiresAt:     base.Add(5 * time.Second),
+	}, func() time.Time { return base })
+
+	done := make(chan struct{}, 1)
+	coord := &persistentApprovalCoordinator{
+		model: m,
+		markShown: func(_ context.Context, req ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error) {
+			mu.Lock()
+			markCalls++
+			mu.Unlock()
+			if req.ChallengeID != "ch-ms-1" || req.ChallengeNonce != "nonce-ms-1" || req.Epoch != 7 {
+				t.Errorf("unexpected MarkShown request: %+v", req)
+			}
+			return ipc.ApprovalMarkShownResponse{
+				ChallengeID:     req.ChallengeID,
+				ExpiresAtUnixMs: authExp.UnixMilli(),
+				Extended:        true,
+			}, nil
+		},
+		onExpiryUpdated: func(cid string, epoch uint64, expiresAt time.Time) {
+			if cid == "ch-ms-1" && epoch == 7 {
+				mu.Lock()
+				updatedExp = expiresAt
+				mu.Unlock()
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+
+	coord.setActive(ipc.ApprovalChallengePayload{
+		ChallengeID:    "ch-ms-1",
+		ChallengeNonce: "nonce-ms-1",
+		Epoch:          7,
+		ExpiresAtUnix:  base.Add(5 * time.Second).UnixMilli(),
+	})
+	coord.notifyChallengeShown(context.Background())
+	// Duplicate call for same challenge must be deduplicated.
+	coord.notifyChallengeShown(context.Background())
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for authoritative expiry update")
+	}
+
+	mu.Lock()
+	gotCalls := markCalls
+	gotExp := updatedExp
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("markCalls = %d, want 1", gotCalls)
+	}
+	if !gotExp.Equal(authExp) || !m.Prompt.ExpiresAt.Equal(authExp) {
+		t.Fatalf("expected authoritative expiry %v, got callback=%v model=%v", authExp, gotExp, m.Prompt.ExpiresAt)
+	}
+
+	// Ensure broker error never alters local expiry.
+	origExp := base.Add(4 * time.Second)
+	m.Prompt.ExpiresAt = origExp
+	coord.markShown = func(_ context.Context, _ ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error) {
+		return ipc.ApprovalMarkShownResponse{}, context.DeadlineExceeded
+	}
+	coord.setActive(ipc.ApprovalChallengePayload{
+		ChallengeID:    "ch-ms-2",
+		ChallengeNonce: "nonce-ms-2",
+		Epoch:          8,
+		ExpiresAtUnix:  origExp.UnixMilli(),
+	})
+	coord.notifyChallengeShownSync(context.Background(), ipc.ApprovalChallengePayload{
+		ChallengeID:    "ch-ms-2",
+		ChallengeNonce: "nonce-ms-2",
+		Epoch:          8,
+		ExpiresAtUnix:  origExp.UnixMilli(),
+	})
+	if !m.Prompt.ExpiresAt.Equal(origExp) {
+		t.Fatalf("local expiry mutated on mark_shown error: got %v want %v", m.Prompt.ExpiresAt, origExp)
+	}
+}

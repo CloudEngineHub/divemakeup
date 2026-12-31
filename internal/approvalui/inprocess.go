@@ -30,6 +30,7 @@ type InProcessDecision struct {
 // InProcessCallbacks connects an InProcessController to the host process's SafetyBroker.
 type InProcessCallbacks struct {
 	SubmitDecision               func(ctx context.Context, dec InProcessDecision) error
+	MarkShown                    func(ctx context.Context, req ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error)
 	ReportWindowBounds           func(challengeID string, epoch uint64, rect domain.Rect)
 	ReportPointerEdge            func(pressed bool)
 	ReportWindowFocused          func(focused bool)
@@ -66,6 +67,9 @@ type InProcessController struct {
 	pendingChallenge *ipc.ApprovalChallengePayload
 	pendingGen       uint64
 	expiryCancel     context.CancelFunc
+	activeExpCID     string
+	activeExpEpoch   uint64
+	activeExpGen     uint64
 
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -113,6 +117,46 @@ func (c *InProcessController) clearExpiryTimerLocked() {
 	if c.expiryCancel != nil {
 		c.expiryCancel()
 		c.expiryCancel = nil
+	}
+	c.activeExpCID = ""
+	c.activeExpEpoch = 0
+	c.activeExpGen = 0
+}
+
+func (c *InProcessController) scheduleExpiry(ctx context.Context, coord *persistentApprovalCoordinator, gen uint64, cid string, epoch uint64, expiresAt time.Time) {
+	if expiresAt.IsZero() {
+		return
+	}
+	if ttl := time.Until(expiresAt); ttl > 0 {
+		expCtx, expCancel := context.WithCancel(ctx)
+		c.mu.Lock()
+		if c.stateGen == gen && !c.shutdown.Load() {
+			c.clearExpiryTimerLocked()
+			c.expiryCancel = expCancel
+			c.activeExpCID = cid
+			c.activeExpEpoch = epoch
+			c.activeExpGen = gen
+			c.mu.Unlock()
+		} else {
+			c.mu.Unlock()
+			expCancel()
+			return
+		}
+		go func(waitCtx context.Context, g uint64, cID string, ep uint64, wait time.Duration) {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-waitCtx.Done():
+				return
+			case <-timer.C:
+				if c.shutdown.Load() || c.currentStateGen() != g {
+					return
+				}
+				coord.expireChallenge(ctx, cID, ep)
+			}
+		}(expCtx, gen, cid, epoch, ttl+25*time.Millisecond)
+	} else {
+		go coord.expireChallenge(ctx, cid, epoch)
 	}
 }
 
@@ -286,10 +330,20 @@ func (c *InProcessController) InitOnUIThread() {
 	}
 
 	coord = &persistentApprovalCoordinator{
-		model:    model,
-		logger:   c.logger,
-		send:     c.submitDecisionCallback,
-		sendFull: c.submitDecisionFullCallback,
+		model:     model,
+		logger:    c.logger,
+		send:      c.submitDecisionCallback,
+		sendFull:  c.submitDecisionFullCallback,
+		markShown: c.callbacks.MarkShown,
+		onExpiryUpdated: func(cid string, epoch uint64, expiresAt time.Time) {
+			c.mu.Lock()
+			match := !c.shutdown.Load() && c.activeExpCID == cid && c.activeExpEpoch == epoch
+			gen := c.activeExpGen
+			c.mu.Unlock()
+			if match && coord.matches(cid, epoch) {
+				c.scheduleExpiry(ctx, coord, gen, cid, epoch, expiresAt)
+			}
+		},
 		runOnUI: func(fn func()) {
 			if c.shutdown.Load() {
 				return
@@ -324,6 +378,7 @@ func (c *InProcessController) InitOnUIThread() {
 
 	w.OnShow(func() {
 		model.MarkShown()
+		coord.notifyChallengeShown(ctx)
 	})
 	w.OnMove(func() {
 		if chID, epoch, ok := coord.activeIdentity(); ok && w.IsVisible() {
@@ -496,7 +551,17 @@ func (c *InProcessController) runShowWorker(
 				continue
 			}
 
-			// 2. Synchronously report real outer window bounds BEFORE showing the window so the
+			// 2. Prime active expiry identity before Show() so an immediate MarkShown callback
+			// cannot be clobbered by the pre-show expiresAt value.
+			c.mu.Lock()
+			if c.stateGen == req.gen && !c.shutdown.Load() {
+				c.clearExpiryTimerLocked()
+				c.activeExpCID = chCopy.ChallengeID
+				c.activeExpEpoch = chCopy.Epoch
+				c.activeExpGen = req.gen
+			}
+			c.mu.Unlock()
+			// Synchronously report real outer window bounds BEFORE showing the window so the
 			// watcher covers the exact dialog rect from the first frame.
 			c.reportBoundsSync(chCopy.ChallengeID, chCopy.Epoch, preBounds)
 
@@ -521,34 +586,10 @@ func (c *InProcessController) runShowWorker(
 			})
 
 			// 4. Automatically expire challenge and notify broker fail-closed before clearing.
-			if ttl := time.Until(expiresAt); ttl > 0 {
-				expCtx, expCancel := context.WithCancel(ctx)
-				c.mu.Lock()
-				if c.stateGen == req.gen && !c.shutdown.Load() {
-					c.clearExpiryTimerLocked()
-					c.expiryCancel = expCancel
-					c.mu.Unlock()
-				} else {
-					c.mu.Unlock()
-					expCancel()
-					continue
-				}
-				go func(waitCtx context.Context, gen uint64, cid string, epoch uint64, wait time.Duration) {
-					timer := time.NewTimer(wait)
-					defer timer.Stop()
-					select {
-					case <-waitCtx.Done():
-						return
-					case <-timer.C:
-						if c.shutdown.Load() || c.currentStateGen() != gen {
-							return
-						}
-						coord.expireChallenge(ctx, cid, epoch)
-					}
-				}(expCtx, req.gen, chCopy.ChallengeID, chCopy.Epoch, ttl+25*time.Millisecond)
-			} else if !expiresAt.IsZero() {
-				go coord.expireChallenge(ctx, chCopy.ChallengeID, chCopy.Epoch)
+			if authExp, ok := coord.activeExpiry(chCopy.ChallengeID, chCopy.Epoch); ok {
+				expiresAt = authExp
 			}
+			c.scheduleExpiry(ctx, coord, req.gen, chCopy.ChallengeID, chCopy.Epoch, expiresAt)
 		}
 	}
 }

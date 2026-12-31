@@ -29,7 +29,7 @@ import (
 )
 
 // Version is stamped at release build time via -ldflags "-X github.com/web-casa/divemakeup/internal/launcher.Version=...".
-var Version = "0.11.2"
+var Version = "0.12.0"
 
 const (
 	defaultControlHeartbeat = 5 * time.Second
@@ -199,6 +199,7 @@ type Config struct {
 	BinDir                   string
 	LauncherBinary           string
 	ConfigPath               string
+	NotesDataDir             string
 	RuntimeDir               string
 	StateDir                 string
 	IsolateStateInRuntimeDir bool
@@ -210,6 +211,7 @@ type Config struct {
 	InProcessApproval        brokerhost.InProcessApprovalBridge
 	OnExecutionReady         func(hb *brokerhost.HostedBroker)
 	ApprovalFallbackBin      string
+	Secrets                  config.SecretStore
 }
 
 // ExecutionStatus reports the sanitized state of the controlled-execution plane.
@@ -308,6 +310,7 @@ type Orchestrator struct {
 	runtimeDir    string
 	ownRuntimeDir bool
 	stateDir      string
+	notesDataDir  string
 	controlSocket string
 	brokerSocket  string
 	dbPath        string
@@ -317,6 +320,7 @@ type Orchestrator struct {
 	controlSrv    *ipc.Server
 	localLLM      *LocalLLMManager
 	localSTT      *LocalSTTManager
+	pkce          *pkceHost
 	cliBridgeHostState
 	ticketSeq      atomic.Uint64
 	uiPrincipalSeq atomic.Uint64
@@ -355,6 +359,7 @@ type Orchestrator struct {
 	lastExecTask             execTaskSnapshot
 	lastErr                  string
 	lastErrCode              string
+	secrets                  config.SecretStore
 	tccResetRunner           func(ctx context.Context, args []string) error
 	durableUnfinishedTasksFn func(ctx context.Context) ([]string, error)
 	afterTaskSetupHook       func()
@@ -568,6 +573,17 @@ func New(cfg Config) (*Orchestrator, error) {
 		return nil, err
 	}
 
+	notesDataDir := strings.TrimSpace(cfg.NotesDataDir)
+	if notesDataDir == "" {
+		if cp := strings.TrimSpace(cfg.ConfigPath); cp != "" {
+			notesDataDir = filepath.Dir(cp)
+		} else if !cfg.IsolateStateInRuntimeDir && strings.TrimSpace(cfg.StateDir) == "" {
+			if defCfgPath, defErr := config.DefaultConfigPath(); defErr == nil && strings.TrimSpace(defCfgPath) != "" {
+				notesDataDir = filepath.Dir(defCfgPath)
+			}
+		}
+	}
+
 	o := &Orchestrator{
 		cfg:           cfg,
 		configPath:    strings.TrimSpace(cfg.ConfigPath),
@@ -576,6 +592,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		runtimeDir:    rtDir,
 		ownRuntimeDir: ownRT,
 		stateDir:      stateDir,
+		notesDataDir:  notesDataDir,
 		controlSocket: controlSock,
 		brokerSocket:  brokerSock,
 		dbPath:        filepath.Join(stateDir, "divemakeup.db"),
@@ -584,6 +601,8 @@ func New(cfg Config) (*Orchestrator, error) {
 		controlAuth:   ipc.NewAuthenticator(30 * time.Second),
 		localLLM:      NewLocalLLMManager(localLLMBinDir, filepath.Join(stateDir, "local-llm"), guard, logger),
 		localSTT:      NewLocalSTTManager(filepath.Join(stateDir, "local-stt"), guard, logger),
+		pkce:          newPKCEHost(logger),
+		secrets:       cfg.Secrets,
 		mode:          "tutor",
 		approvalTier:  string(config.ApprovalPolicyStandard),
 		mcpProcs:      make(map[*managedProc]struct{}),
@@ -640,6 +659,19 @@ func (o *Orchestrator) HostedBroker() *brokerhost.HostedBroker {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.hostedBroker
+}
+
+// SetSecretStore attaches or replaces the OS SecretStore used for zero-secret PKCE key persistence.
+func (o *Orchestrator) SetSecretStore(s config.SecretStore) {
+	o.mu.Lock()
+	o.secrets = s
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) secretStore() config.SecretStore {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.secrets
 }
 
 // SubmitApprovalInProcess submits an approval decision directly to the active in-process broker.

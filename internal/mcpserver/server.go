@@ -19,7 +19,7 @@ import (
 
 const (
 	ServerName    = "divemakeup-mcp"
-	ServerVersion = "0.11.2"
+	ServerVersion = "0.12.0"
 )
 
 // Backend abstracts the authenticated local IPC channel to the single login-session SafetyBroker.
@@ -721,8 +721,10 @@ func isRecoverableErrorCode(code string) bool {
 		domain.ErrCodeWriteLeaseBusy,
 		domain.ErrCodeApprovalDenied,
 		domain.ErrCodeApprovalExpired,
+		domain.ErrCodeApprovalTimeout,
 		domain.ErrCodeApprovalChannelUnavail,
 		domain.ErrCodeSensitiveSurfaceRedacted,
+		domain.ErrCodeDictationFallbackCard,
 		domain.ErrCodeLedgerDegraded,
 		domain.ErrCodeReadOnlyMode:
 		return true
@@ -756,10 +758,14 @@ func errorMetadataForCode(code string, retryAfterMs int64) (retryable bool, sugg
 		return false, "do not retry the denied action without updated user instruction; if the user approves a new attempt, re-propose with a fresh action_id"
 	case domain.ErrCodeApprovalExpired:
 		return true, "re-observe and re-propose the action with a fresh action_id if the user still wants it executed"
+	case domain.ErrCodeApprovalTimeout:
+		return true, "approval timed out waiting for user response; re-observe and re-propose with a fresh action_id if the user still wants it executed"
 	case domain.ErrCodeApprovalChannelUnavail:
 		return true, "ensure the Dive Makeup approval UI is running and connected, then retry"
 	case domain.ErrCodeSensitiveSurfaceRedacted:
 		return false, "wait for the user to leave the sensitive, password, or locked screen before observing or re-proposing with a fresh action_id"
+	case domain.ErrCodeDictationFallbackCard:
+		return false, "direct insertion is blocked on this surface; show the fallback result card for one-click copy"
 	case domain.ErrCodeLedgerDegraded:
 		return false, "stop issuing write actions and ask the user to inspect or recover input state"
 	case domain.ErrCodeReadOnlyMode:

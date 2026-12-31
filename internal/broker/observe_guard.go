@@ -1062,6 +1062,40 @@ func resolveVerifiedTargetFromElements(act domain.Action, elements []observe.UIE
 	return out
 }
 
+func (b *SafetyBroker) inspectVerifiedTargetStrict(ctx context.Context, act domain.Action, targetWin domain.WindowIdentity) (VerifiedTarget, bool, error) {
+	if targetWin.PID <= 0 {
+		return VerifiedTarget{}, false, errors.New("missing target window PID for AX focus verification")
+	}
+	if act.Kind != domain.ActionText {
+		return VerifiedTarget{}, false, errors.New("strict AX focus verification only supports text insertion")
+	}
+	var (
+		snap observe.AXSnapshot
+		err  error
+	)
+	axCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	if b.axSnapshotFn != nil {
+		snap, err = b.axSnapshotFn(axCtx, targetWin.PID)
+	} else {
+		snap, err = observe.SnapshotUIElements(axCtx, b.axRunner, targetWin.PID)
+	}
+	if err != nil {
+		return VerifiedTarget{}, false, err
+	}
+	if len(snap.Elements) == 0 {
+		return VerifiedTarget{}, false, errors.New("AX snapshot returned no elements")
+	}
+	anyFocused := false
+	for _, el := range snap.Elements {
+		if el.Focused {
+			anyFocused = true
+			break
+		}
+	}
+	return resolveVerifiedTargetFromElements(act, snap.Elements), anyFocused, nil
+}
+
 func (b *SafetyBroker) inspectVerifiedTarget(ctx context.Context, act domain.Action, targetWin domain.WindowIdentity) VerifiedTarget {
 	if targetWin.PID <= 0 {
 		return VerifiedTarget{}

@@ -695,3 +695,472 @@ func TestV0102_TripleHotkeySaveAndRollback(t *testing.T) {
 		t.Fatalf("unexpected island-only cross-swap result: p=%q s=%q c=%q", p, s, c)
 	}
 }
+
+type selectiveFailShortcutRegistrar struct {
+	fakeShortcutRegistrar
+	failAcc string
+	failErr error
+}
+
+func (r *selectiveFailShortcutRegistrar) Register(acc string, fn func()) error {
+	if r.failAcc != "" && config.SameHostHotkey(acc, r.failAcc) {
+		r.ops = append(r.ops, "fail:"+acc)
+		return r.failErr
+	}
+	return r.fakeShortcutRegistrar.Register(acc, fn)
+}
+
+func TestV0120_QuadrupleHotkeySaveDisableFallbackAndRollback(t *testing.T) {
+	prevCfg := config.DefaultConfig()
+	nextCfg := prevCfg.Clone()
+	nextCfg.UI.DictationHotkey = "CmdOrCtrl+Alt+D"
+
+	reg := &selectiveFailShortcutRegistrar{}
+	activePTT := config.DefaultTogglePTTHotkey
+	activeStop := config.DefaultEmergencyStopHotkey
+	activeCircle := config.DefaultCircleAskHotkey
+	activeDict := config.DefaultDictationHotkey
+	for _, acc := range []string{activePTT, activeStop, activeCircle, activeDict} {
+		if err := reg.Register(acc, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg.ops = nil
+
+	applyFn := func(wantPTT, wantStop, wantCircle, wantDict string) error {
+		p, s, c, d, err := rebindGlobalShortcutQuadrupleRespectingIslandOnly(
+			reg, false, false,
+			activePTT, activeStop, activeCircle, activeDict,
+			wantPTT, wantStop, wantCircle, wantDict,
+			func() {}, func() {}, func() {}, func() {},
+		)
+		if err != nil {
+			return err
+		}
+		activePTT, activeStop, activeCircle, activeDict = p, s, c, d
+		return nil
+	}
+	rollbackFn := func(prevPTT, prevStop, prevCircle, prevDict string) {
+		p, s, c, d, err := RebindGlobalShortcutQuadrupleAtomically(
+			reg,
+			activePTT, activeStop, activeCircle, activeDict,
+			prevPTT, prevStop, prevCircle, prevDict,
+			func() {}, func() {}, func() {}, func() {},
+		)
+		if err == nil {
+			activePTT, activeStop, activeCircle, activeDict = p, s, c, d
+		}
+	}
+	readFn := func() (string, string, string, string) {
+		return activePTT, activeStop, activeCircle, activeDict
+	}
+
+	// 1. Persistence failure rolls back all 4 bindings.
+	diskErr := errors.New("disk full")
+	err := saveConfigWithGlobalShortcutQuadruple(prevCfg, nextCfg, false, readFn, applyFn, rollbackFn, func(config.Config) error {
+		return diskErr
+	})
+	if !errors.Is(err, diskErr) {
+		t.Fatalf("expected diskErr, got %v", err)
+	}
+	if activePTT != config.DefaultTogglePTTHotkey || activeStop != config.DefaultEmergencyStopHotkey ||
+		activeCircle != config.DefaultCircleAskHotkey || activeDict != config.DefaultDictationHotkey {
+		t.Fatalf("expected rollback to 4 defaults, got ptt=%q stop=%q circle=%q dict=%q", activePTT, activeStop, activeCircle, activeDict)
+	}
+
+	// 2. Disabling DictationHotkey unregisters dictation while retaining PTT, Stop, and Circle.
+	disabledCfg := prevCfg.Clone()
+	disabledCfg.UI.DictationHotkeyDisabled = true
+	reg.ops = nil
+	if err := saveConfigWithGlobalShortcutQuadruple(prevCfg, disabledCfg, false, readFn, applyFn, rollbackFn, func(config.Config) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("disable dictation hotkey failed: %v", err)
+	}
+	if activeDict != "" || activePTT != config.DefaultTogglePTTHotkey || activeStop != config.DefaultEmergencyStopHotkey || activeCircle != config.DefaultCircleAskHotkey {
+		t.Fatalf("unexpected active state after disabling dictation: ptt=%q stop=%q circle=%q dict=%q", activePTT, activeStop, activeCircle, activeDict)
+	}
+	if !slices.Contains(reg.ops, "unreg:"+config.DefaultDictationHotkey) {
+		t.Fatalf("expected old dictation hotkey unregistered, ops=%v", reg.ops)
+	}
+
+	// 3. Non-fatal OS conflict fallback (e.g., Finder holding CmdOrCtrl+Alt+Space) keeps PTT/Stop/Circle bound.
+	conflictReg := &selectiveFailShortcutRegistrar{
+		failAcc: config.DefaultDictationHotkey,
+		failErr: errors.New("hotkey already registered by Finder"),
+	}
+	p, s, c, d, dictConflict, fbErr := applyQuadrupleHotkeysWithDictationFallback(
+		conflictReg, false, false,
+		"", "", "", "",
+		config.DefaultTogglePTTHotkey, config.DefaultEmergencyStopHotkey, config.DefaultCircleAskHotkey, config.DefaultDictationHotkey,
+		func() {}, func() {}, func() {}, func() {},
+	)
+	if fbErr != nil {
+		t.Fatalf("expected non-fatal fallback on dictation OS conflict, got err=%v", fbErr)
+	}
+	if !dictConflict {
+		t.Fatal("expected dictConflict=true on OS conflict fallback")
+	}
+	if d != "" || p != config.DefaultTogglePTTHotkey || s != config.DefaultEmergencyStopHotkey || c != config.DefaultCircleAskHotkey {
+		t.Fatalf("unexpected fallback bindings: p=%q s=%q c=%q d=%q", p, s, c, d)
+	}
+
+	// 4. Non-fatal Wayland portal denial allows saving config.
+	portalCfg := disabledCfg.Clone()
+	portalCfg.UI.DictationHotkeyDisabled = false
+	portalCfg.UI.DictationHotkey = "CmdOrCtrl+Alt+D"
+	portalSaved := false
+	if err := saveConfigWithGlobalShortcutQuadruple(disabledCfg, portalCfg, false, readFn, func(string, string, string, string) error {
+		return errors.New("wayland portal rejected global shortcut")
+	}, rollbackFn, func(config.Config) error {
+		portalSaved = true
+		return nil
+	}); err != nil {
+		t.Fatalf("expected non-fatal Wayland portal error to allow save, got %v", err)
+	}
+	if !portalSaved {
+		t.Fatal("expected config saved despite Wayland portal error")
+	}
+
+	// 5. Island-only mode unregisters PTT and cross-swaps Stop/Circle/Dictation atomically.
+	reg2 := &fakeShortcutRegistrar{}
+	p, s, c, d, err = rebindGlobalShortcutQuadrupleRespectingIslandOnly(
+		reg2, true, false,
+		"CmdOrCtrl+Shift+Space", "CmdOrCtrl+Alt+Shift+E", "CmdOrCtrl+Shift+C", "CmdOrCtrl+Alt+Space",
+		"CmdOrCtrl+Shift+Space", "CmdOrCtrl+Alt+Space", "CmdOrCtrl+Alt+Shift+E", "CmdOrCtrl+Shift+C",
+		func() {}, func() {}, func() {}, func() {},
+	)
+	if err != nil {
+		t.Fatalf("island-only 4-hotkey cross-swap failed: %v", err)
+	}
+	if p != "" || s != "CmdOrCtrl+Alt+Space" || c != "CmdOrCtrl+Alt+Shift+E" || d != "CmdOrCtrl+Shift+C" {
+		t.Fatalf("unexpected island-only cross-swap bindings: p=%q s=%q c=%q d=%q", p, s, c, d)
+	}
+}
+
+func TestV0120_DictationApprovalSuppressionAndFallbackCard(t *testing.T) {
+	app, disp := newV0102TestApp(t, &stubExecTaskClient{}, nil)
+	app.ResultCard = NewResultCardState(LangZH)
+	app.DoneToast = NewDoneToastState(LangZH)
+	t.Cleanup(func() {
+		app.ResultCard.Hide()
+		app.DoneToast.Hide()
+	})
+	cfg := app.Core.Config()
+	cfg.Audio.MicEnabled = true
+	cfg.UI.DictationPolishMode = config.DictationPolishOff
+	cfg.UI.Glossary = []config.GlossaryEntry{{Spoken: "dive makeup", Canonical: "Dive Makeup"}}
+	if err := app.Core.ApplyEphemeralConfig(cfg); err != nil {
+		t.Fatalf("ApplyEphemeralConfig: %v", err)
+	}
+
+	// 1. Direct approvalWindowOpen suppresses dictation trigger.
+	app.approvalWindowOpen.Store(true)
+	openedPrompt := false
+	app.handleDictationHotkey(func() { openedPrompt = true })
+	flushUIDispatcher(disp, WindowRoleLiveBar)
+	if openedPrompt || app.dictationOpening || app.dictationToken != 0 {
+		t.Fatal("expected dictation suppressed when approvalWindowOpen=true")
+	}
+	if got := app.LiveBar.TranscriptText.Get(); got != v092Label(LangZH, "dictation_suppressed_approval") {
+		t.Fatalf("unexpected suppression hint: %q", got)
+	}
+	app.approvalWindowOpen.Store(false)
+
+	// 2. Active exec task awaiting_approval also suppresses dictation trigger.
+	app.execTaskStatusMu.Lock()
+	app.execTaskRunning = true
+	app.execTaskLastStatus = uiclient.ExecTaskStatus{State: "awaiting_approval"}
+	app.execTaskStatusMu.Unlock()
+	if !app.isApprovalChallengeOpen() {
+		t.Fatal("expected isApprovalChallengeOpen=true during awaiting_approval")
+	}
+	app.handleDictationHotkey(func() { openedPrompt = true })
+	if openedPrompt || app.dictationOpening || app.dictationToken != 0 {
+		t.Fatal("expected dictation suppressed while awaiting_approval")
+	}
+	app.execTaskStatusMu.Lock()
+	app.execTaskRunning = false
+	app.execTaskLastStatus = uiclient.ExecTaskStatus{}
+	app.execTaskStatusMu.Unlock()
+
+	// 3. Finalized dictation text applies glossary and routes nil LauncherClient to ResultCard (CanInsert=true).
+	app.dictationMu.Lock()
+	app.dictationAwaiting = true
+	app.dictationMu.Unlock()
+	if !app.tryConsumeDictationTranscript("hello dive makeup") {
+		t.Fatal("expected tryConsumeDictationTranscript to consume dictation speech")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !app.ResultCard.IsVisible() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !app.ResultCard.IsVisible() {
+		t.Fatal("expected ResultCard visible for fallback dictation routing")
+	}
+	if got := app.ResultCard.BodyText(); got != "hello Dive Makeup" {
+		t.Fatalf("ResultCard body=%q, want %q", got, "hello Dive Makeup")
+	}
+	if !app.ResultCard.CanInsert.Peek() {
+		t.Fatal("expected ResultCard.CanInsert=true for dictation fallback card")
+	}
+}
+
+func TestV0120_VoiceSettingsDictationAndGlossaryPersistence(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.UI.DictationHotkey = "CmdOrCtrl+Alt+D"
+	cfg.UI.DictationHotkeyDisabled = true
+	cfg.UI.DictationPolishMode = config.DictationPolishStandard
+	cfg.UI.Glossary = []config.GlossaryEntry{
+		{Spoken: "dive makeup", Canonical: "Dive Makeup"},
+		{Spoken: "golang", Canonical: "Go"},
+	}
+
+	st := NewSettingsState(mygoui.NewSignal(LangEN), cfg, false, nil)
+	if !st.DictationHotkeyDisabled.Get() {
+		t.Fatal("expected DictationHotkeyDisabled=true from initial config")
+	}
+	if st.DictationPolishMode.Get() != config.DictationPolishStandard {
+		t.Fatalf("expected standard polish mode, got %q", st.DictationPolishMode.Get())
+	}
+	if !strings.Contains(st.GlossaryText.Get(), "dive makeup -> Dive Makeup") {
+		t.Fatalf("unexpected serialized glossary: %q", st.GlossaryText.Get())
+	}
+
+	st.DictationHotkeyDisabled.Set(false)
+	st.DictationPolishMode.Set(config.DictationPolishOff)
+	st.GlossaryText.Set("# comment\nk8s = Kubernetes\nmy go → Go\n\nbadline\ndive makeup -> Dive Makeup\n")
+	built, err := st.BuildConfig()
+	if err != nil {
+		t.Fatalf("BuildConfig failed: %v", err)
+	}
+	if built.UI.DictationHotkeyDisabled {
+		t.Fatal("expected DictationHotkeyDisabled=false in built config")
+	}
+	if built.UI.DictationPolishMode != config.DictationPolishOff {
+		t.Fatalf("expected off polish mode, got %q", built.UI.DictationPolishMode)
+	}
+	if len(built.UI.Glossary) != 3 {
+		t.Fatalf("expected 3 normalized glossary entries, got %+v", built.UI.Glossary)
+	}
+	if built.UI.Glossary[0].Spoken != "k8s" || built.UI.Glossary[0].Canonical != "Kubernetes" {
+		t.Fatalf("unexpected glossary[0]: %+v", built.UI.Glossary[0])
+	}
+	if built.UI.Glossary[1].Spoken != "my go" || built.UI.Glossary[1].Canonical != "Go" {
+		t.Fatalf("unexpected glossary[1]: %+v", built.UI.Glossary[1])
+	}
+
+	// SyncFromConfig resets edited fields cleanly from persisted config.
+	st.SyncFromConfig(cfg, false)
+	if !st.DictationHotkeyDisabled.Get() || st.DictationPolishMode.Get() != config.DictationPolishStandard {
+		t.Fatal("SyncFromConfig failed to restore dictation fields")
+	}
+}
+
+func TestV0120_QuickInputFileDropChipsBlockUnconfirmedSensitive(t *testing.T) {
+	qi := NewQuickInputState(LangEN)
+	qi.Draft.Set("summarize this")
+	qi.SetDroppedAttachments([]DroppedAttachment{
+		{ID: "s1", Basename: ".env", Kind: "text", TextContent: "SECRET=1", SizeBytes: 8, Sensitive: true, RiskConfirmed: false},
+	})
+
+	submitted := ""
+	qi.OnSubmit = func(text string) {
+		submitted = text
+	}
+
+	tt := mygoui.NewTester(func() { RenderQuickInput(qi) }, 560, 260)
+	defer tt.Close()
+	tt.Frame()
+
+	// Unconfirmed sensitive chip blocks submit without clearing Draft.
+	if err := tt.Click("Send"); err != nil {
+		// Fall back to Enter key shortcut when button label differs.
+		tt.Key(0, mygoui.KeyEnter)
+	}
+	tt.Frame()
+	if submitted != "" {
+		t.Fatalf("expected submit blocked by unconfirmed sensitive chip, got %q", submitted)
+	}
+	if qi.Draft.Get() != "summarize this" {
+		t.Fatalf("expected Draft preserved when blocked, got %q", qi.Draft.Get())
+	}
+	if qi.ErrorText.Get() != v092Label(LangEN, "file_drop_sensitive_block") {
+		t.Fatalf("expected sensitive block error, got %q", qi.ErrorText.Get())
+	}
+
+	// Confirming risk clears block and allows submit while keeping chip staged until host clears on success.
+	if err := tt.Click("Confirm send .env"); err != nil {
+		t.Fatalf("click Confirm send .env: %v", err)
+	}
+	tt.Frame()
+	if qi.ErrorText.Get() != "" {
+		t.Fatalf("expected error cleared after risk confirmation, got %q", qi.ErrorText.Get())
+	}
+	tt.Key(0, mygoui.KeyEnter)
+	tt.Frame()
+	if submitted != "summarize this" {
+		t.Fatalf("expected submit after risk confirmation, got %q", submitted)
+	}
+	if len(qi.DroppedAttachmentsSnapshot()) != 1 {
+		t.Fatal("expected staged chip retained until host explicitly clears on dispatch success")
+	}
+}
+
+func TestV0120_IslandOnlyInvalidEditPreservesOldPTT(t *testing.T) {
+	// Triple rebind: invalid emergency stop in island-only mode must NOT unregister or return "".
+	reg3 := &fakeShortcutRegistrar{}
+	oldPTT := "CmdOrCtrl+Shift+Space"
+	oldStop := "CmdOrCtrl+Alt+Shift+E"
+	oldCircle := "CmdOrCtrl+Shift+C"
+	for _, acc := range []string{oldPTT, oldStop, oldCircle} {
+		if err := reg3.Register(acc, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg3.ops = nil
+
+	p, s, c, err := rebindGlobalShortcutTripleRespectingIslandOnly(
+		reg3, true, false,
+		oldPTT, oldStop, oldCircle,
+		oldPTT, "Enter", oldCircle,
+		func() {}, func() {}, func() {},
+	)
+	if err == nil {
+		t.Fatal("expected validation error for invalid emergency stop hotkey")
+	}
+	if p != oldPTT || s != oldStop || c != oldCircle {
+		t.Fatalf("expected original triple preserved on validation error, got p=%q s=%q c=%q", p, s, c)
+	}
+	if slices.Contains(reg3.ops, "unreg:"+oldPTT) {
+		t.Fatalf("must NOT unregister oldPTT on validation failure, ops=%v", reg3.ops)
+	}
+
+	// Quadruple rebind: invalid emergency stop in island-only mode must NOT unregister or return "".
+	reg4 := &fakeShortcutRegistrar{}
+	oldDict := "CmdOrCtrl+Alt+Space"
+	for _, acc := range []string{oldPTT, oldStop, oldCircle, oldDict} {
+		if err := reg4.Register(acc, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg4.ops = nil
+
+	p4, s4, c4, d4, err4 := rebindGlobalShortcutQuadrupleRespectingIslandOnly(
+		reg4, true, false,
+		oldPTT, oldStop, oldCircle, oldDict,
+		oldPTT, "Enter", oldCircle, oldDict,
+		func() {}, func() {}, func() {}, func() {},
+	)
+	if err4 == nil {
+		t.Fatal("expected validation error for invalid emergency stop hotkey in quadruple rebind")
+	}
+	if p4 != oldPTT || s4 != oldStop || c4 != oldCircle || d4 != oldDict {
+		t.Fatalf("expected original quadruple preserved on validation error, got p=%q s=%q c=%q d=%q", p4, s4, c4, d4)
+	}
+	if slices.Contains(reg4.ops, "unreg:"+oldPTT) {
+		t.Fatalf("must NOT unregister oldPTT on quadruple validation failure, ops=%v", reg4.ops)
+	}
+
+	// Cross-swap failure when new stop equals oldPTT restores oldPTT and returns oldPTT.
+	failReg := &selectiveFailShortcutRegistrar{
+		failErr: errors.New("os register failed"),
+	}
+	for _, acc := range []string{oldPTT, oldStop, oldCircle, oldDict} {
+		if err := failReg.Register(acc, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failReg.failAcc = oldPTT
+	failReg.ops = nil
+	p4, s4, c4, d4, err4 = rebindGlobalShortcutQuadrupleRespectingIslandOnly(
+		failReg, true, false,
+		oldPTT, oldStop, oldCircle, oldDict,
+		oldPTT, oldPTT, oldCircle, oldDict,
+		func() {}, func() {}, func() {}, func() {},
+	)
+	if err4 == nil {
+		t.Fatal("expected registration error on cross-swap failure")
+	}
+	if p4 != oldPTT || s4 != oldStop || c4 != oldCircle || d4 != oldDict {
+		t.Fatalf("expected rollback to original quadruple on cross-swap failure, got p=%q s=%q c=%q d=%q", p4, s4, c4, d4)
+	}
+}
+
+func TestV0120_DictationAndPTTPrivacyPauseGates(t *testing.T) {
+	app, _ := newV0102TestApp(t, &stubExecTaskClient{}, nil)
+	app.ResultCard = NewResultCardState(LangEN)
+	app.DoneToast = NewDoneToastState(LangEN)
+	t.Cleanup(func() {
+		app.ResultCard.Hide()
+		app.DoneToast.Hide()
+	})
+	cfg := app.Core.Config()
+	cfg.Audio.MicEnabled = true
+	cfg.UI.DictationPolishMode = config.DictationPolishStandard
+	cfg.UI.Glossary = []config.GlossaryEntry{{Spoken: "dive makeup", Canonical: "Dive Makeup"}}
+	if err := app.Core.ApplyEphemeralConfig(cfg); err != nil {
+		t.Fatalf("ApplyEphemeralConfig: %v", err)
+	}
+
+	// 1. PrecheckPTT, BeginPTT, and CommitPTT all fail closed on privacy pause.
+	if err := app.Core.StartLiveSession(context.Background()); err != nil {
+		t.Fatalf("StartLiveSession: %v", err)
+	}
+	app.Core.SetPrivacyPaused(true)
+	if err := app.Core.PrecheckPTT(); !errors.Is(err, ErrPTTBlockedSafety) {
+		t.Fatalf("PrecheckPTT while privacy paused = %v, want ErrPTTBlockedSafety", err)
+	}
+	if _, err := app.Core.BeginPTT(PTTSourceGlobalToggle); !errors.Is(err, ErrPTTBlockedSafety) {
+		t.Fatalf("BeginPTT while privacy paused = %v, want ErrPTTBlockedSafety", err)
+	}
+	app.Core.SetPrivacyPaused(false)
+	tok, err := app.Core.BeginPTT(PTTSourceGlobalToggle)
+	if err != nil {
+		t.Fatalf("BeginPTT after unpause: %v", err)
+	}
+	app.Core.SetPrivacyPaused(true)
+	if _, submitted, cErr := app.Core.CommitPTT(context.Background(), PTTSourceGlobalToggle, tok); submitted || !errors.Is(cErr, ErrPTTBlockedSafety) {
+		t.Fatalf("CommitPTT while privacy paused = (submitted=%v err=%v), want (false, ErrPTTBlockedSafety)", submitted, cErr)
+	}
+
+	// 2. finishDictationAsync skips LLM polish while privacy paused and returns glossary-corrected raw text.
+	var polishCalled atomic.Bool
+	app.finishDictationAsync("hello dive makeup", "Mail", "Inbox", func(context.Context, string) (string, error) {
+		polishCalled.Store(true)
+		return "POLISHED SHOULD NOT RUN", nil
+	})
+	if polishCalled.Load() {
+		t.Fatal("finishDictationAsync must skip polishFn when privacy paused")
+	}
+	if got := app.ResultCard.BodyText(); got != "hello Dive Makeup" {
+		t.Fatalf("expected glossary-corrected raw text, got %q", got)
+	}
+
+	// 3. Engaging privacy pause cancels an in-flight dictation polish context.
+	app.bindPrivacyPauseCallback()
+	app.Core.SetPrivacyPaused(false)
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		app.finishDictationAsync("ping dive makeup", "Mail", "Inbox", func(ctx context.Context, _ string) (string, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return "", ctx.Err()
+		})
+	}()
+	<-started
+	app.Core.SetPrivacyPaused(true)
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected SetPrivacyPaused(true) to cancel in-flight dictation polish context")
+	}
+	<-done
+	if got := app.ResultCard.BodyText(); got != "ping Dive Makeup" {
+		t.Fatalf("expected raw glossary fallback after polish cancel, got %q", got)
+	}
+}

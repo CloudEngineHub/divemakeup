@@ -292,7 +292,7 @@ func (b *SafetyBroker) onPrincipalDisconnectInternal(principalID string, instGen
 	}
 	clearedChallenges := false
 	for id, ch := range b.challenges {
-		if ch.principalID == principalID && (!matchInst || ch.principalInstGen == 0 || ch.principalInstGen == instGen) {
+		if ch.principalID == principalID && (!matchInst || ch.principalInstGen == instGen) {
 			b.finishPendingActionWithReasonLocked(ch.actionID, domain.OutcomeRejected, "principal disconnected")
 			b.recordActionVisualDeniedLocked(ch.epoch, ch.proposal, &ch.target.Window, ch.target.Layout)
 			delete(b.challenges, id)
@@ -331,10 +331,13 @@ func (b *SafetyBroker) onPrincipalDisconnectInternal(principalID string, instGen
 // ActionStatusForPrincipal returns the broker-authoritative outcome for actionID strictly
 // when actionID was proposed by principalID (Pi P1-4).
 func (b *SafetyBroker) ActionStatusForPrincipal(principalID, actionID string) (domain.Outcome, bool) {
+	if strings.TrimSpace(principalID) == "" || strings.TrimSpace(actionID) == "" {
+		return domain.OutcomeNotStarted, false
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	rec, ok := b.actions[actionID]
-	if !ok || (rec.principalID != "" && rec.principalID != principalID) {
+	if !ok || rec.principalID == "" || rec.principalID != principalID || !validWriterRole(rec.principalRole) {
 		return domain.OutcomeNotStarted, false
 	}
 	return rec.outcome, true

@@ -30,12 +30,13 @@ func newCLIBridgeRequestTag() string {
 }
 
 const (
-	defaultHeartbeatInterval  = 5 * time.Second
-	defaultStandardIPCTimeout = 10 * time.Second
-	defaultHeavyIPCTimeout    = 120 * time.Second
-	maxReplayAnnotationsStep  = 32
-	maxActionVisualBadgeRunes = 24
-	maxActionVisualDispRunes  = 128
+	defaultHeartbeatInterval     = 5 * time.Second
+	defaultStandardIPCTimeout    = 10 * time.Second
+	defaultCLIBridgeProbeTimeout = 8 * time.Second
+	defaultHeavyIPCTimeout       = 120 * time.Second
+	maxReplayAnnotationsStep     = 32
+	maxActionVisualBadgeRunes    = 24
+	maxActionVisualDispRunes     = 128
 )
 
 // ensureContextTimeout applies fallback ONLY when ctx has no existing deadline,
@@ -190,6 +191,8 @@ type LauncherState struct {
 	LocalSTT          *LocalSTTStatus
 	ExecTask          *ExecTaskStatus
 	UndoResult        *UndoResult
+	PKCE              *ipc.PKCEStatusPayload
+	DictationInsert   *ipc.DictationInsertResultPayload
 }
 
 // ActionVisualFeedback is the sanitized, zero-secret action visual state mirrored from
@@ -664,6 +667,77 @@ func (lc *LauncherClient) PracticeApproval(ctx context.Context) (LauncherState, 
 	})
 }
 
+// InsertTextAtCursor requests dive-launcher to perform a broker-gated dictation text insertion
+// at the active cursor via MsgUserIntent. When controlled execution is inactive or the broker
+// cannot safely insert, it returns Status "fallback_card" for 1-click copy fallback.
+func (lc *LauncherClient) InsertTextAtCursor(ctx context.Context, text string, allowMultiline bool) (ipc.DictationInsertResultPayload, error) {
+	if strings.TrimSpace(text) == "" {
+		return ipc.DictationInsertResultPayload{
+			Status:    "failed",
+			ErrorCode: domain.ErrCodeDictationFallbackCard,
+			Detail:    "text must not be empty",
+		}, errors.New("uiclient: insert text must not be empty")
+	}
+	st, err := lc.sendIntent(ctx, ipc.UserIntentRequest{
+		Action:         "insert_text_at_cursor",
+		InsertText:     text,
+		AllowMultiline: allowMultiline,
+	})
+	if err != nil {
+		return ipc.DictationInsertResultPayload{}, err
+	}
+	if st.DictationInsert != nil {
+		return *st.DictationInsert, nil
+	}
+	return ipc.DictationInsertResultPayload{
+		Status:    "fallback_card",
+		ErrorCode: domain.ErrCodeDictationFallbackCard,
+		Detail:    "missing dictation insert payload",
+	}, nil
+}
+
+// StartOpenRouterPKCE starts a single loopback OpenRouter OAuth PKCE session inside dive-launcher.
+func (lc *LauncherClient) StartOpenRouterPKCE(ctx context.Context) (ipc.PKCEStatusPayload, error) {
+	st, err := lc.sendIntent(ctx, ipc.UserIntentRequest{
+		Action: "openrouter_pkce_start",
+	})
+	if err != nil {
+		return ipc.PKCEStatusPayload{}, err
+	}
+	if st.PKCE != nil {
+		return *st.PKCE, nil
+	}
+	return ipc.PKCEStatusPayload{Status: "idle"}, nil
+}
+
+// PollOpenRouterPKCE polls sanitized OpenRouter OAuth PKCE status without exposing secrets.
+func (lc *LauncherClient) PollOpenRouterPKCE(ctx context.Context) (ipc.PKCEStatusPayload, error) {
+	st, err := lc.sendIntent(ctx, ipc.UserIntentRequest{
+		Action: "openrouter_pkce_poll",
+	})
+	if err != nil {
+		return ipc.PKCEStatusPayload{}, err
+	}
+	if st.PKCE != nil {
+		return *st.PKCE, nil
+	}
+	return ipc.PKCEStatusPayload{Status: "idle"}, nil
+}
+
+// CancelOpenRouterPKCE cancels any active OpenRouter OAuth PKCE session inside dive-launcher.
+func (lc *LauncherClient) CancelOpenRouterPKCE(ctx context.Context) (ipc.PKCEStatusPayload, error) {
+	st, err := lc.sendIntent(ctx, ipc.UserIntentRequest{
+		Action: "openrouter_pkce_cancel",
+	})
+	if err != nil {
+		return ipc.PKCEStatusPayload{}, err
+	}
+	if st.PKCE != nil {
+		return *st.PKCE, nil
+	}
+	return ipc.PKCEStatusPayload{Status: "cancelled"}, nil
+}
+
 func (lc *LauncherClient) activeClient() (*ipc.Client, error) {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
@@ -720,7 +794,7 @@ func (lc *LauncherClient) CLIBridgeProbe(ctx context.Context, agentID string, al
 	if agentID == "" {
 		return CLIBridgeAgentInfo{}, errors.New("uiclient: cli bridge agentID required")
 	}
-	ctx, cancel := ensureContextTimeout(ctx, defaultHeavyIPCTimeout)
+	ctx, cancel := ensureContextTimeout(ctx, defaultCLIBridgeProbeTimeout)
 	defer cancel()
 	c, err := lc.activeClient()
 	if err != nil {
@@ -906,6 +980,23 @@ func (lc *LauncherClient) sendIntent(ctx context.Context, req ipc.UserIntentRequ
 			UndoneKind:    sanitizeVisualText(resp.UndoResult.UndoneKind, 32),
 			UndoneSummary: sanitizeVisualText(resp.UndoResult.UndoneSummary, 160),
 			Detail:        sanitizeVisualText(resp.UndoResult.Detail, 240),
+		}
+	}
+	if resp.PKCE != nil {
+		out.PKCE = &ipc.PKCEStatusPayload{
+			Status:    sanitizeVisualText(resp.PKCE.Status, 32),
+			AuthURL:   sanitizeVisualText(resp.PKCE.AuthURL, 1024),
+			ErrorCode: sanitizeVisualText(resp.PKCE.ErrorCode, 64),
+			Detail:    sanitizeVisualText(resp.PKCE.Detail, 240),
+		}
+	}
+	if resp.DictationInsert != nil {
+		out.DictationInsert = &ipc.DictationInsertResultPayload{
+			Status:        sanitizeVisualText(resp.DictationInsert.Status, 32),
+			ErrorCode:     sanitizeVisualText(resp.DictationInsert.ErrorCode, 64),
+			Detail:        sanitizeVisualText(resp.DictationInsert.Detail, 240),
+			ActionID:      sanitizeVisualText(resp.DictationInsert.ActionID, 128),
+			InsertedRunes: resp.DictationInsert.InsertedRunes,
 		}
 	}
 	return out, nil
@@ -1236,14 +1327,14 @@ func (bc *BrokerReadClient) Done() <-chan struct{} {
 }
 
 // ClearDataScope requests SafetyBroker to clear one strictly allowlisted user data scope
-// (shared_memory, permanent_memory, task_notes, session_history, logs) ONLY when userConfirmed is true (ADR-0004 v0.3.2).
+// (shared_memory, permanent_memory, task_notes, session_history, logs, meeting_notes) ONLY when userConfirmed is true (ADR-0004 v0.3.2).
 func (bc *BrokerReadClient) ClearDataScope(ctx context.Context, scope string, userConfirmed bool) (int64, error) {
 	if !userConfirmed {
 		return 0, errors.New("uiclient: explicit user confirmation required to clear data")
 	}
 	scope = strings.TrimSpace(scope)
 	switch scope {
-	case "shared_memory", "permanent_memory", "task_notes", "session_history", "logs":
+	case "shared_memory", "permanent_memory", "task_notes", "session_history", "logs", "meeting_notes":
 	default:
 		return 0, fmt.Errorf("uiclient: invalid data clear scope %q", scope)
 	}

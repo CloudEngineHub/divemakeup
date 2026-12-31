@@ -120,84 +120,88 @@ type SettingsState struct {
 	DecisionConnError       *ui.Signal[bool]
 
 	// Tier 3: L3 General Planner LLM (DeepSeek / Claude / GPT / OpenRouter / Ollama)
-	PlannerEnabled         *ui.Signal[bool]
-	PlannerProtocol        *ui.Signal[string]
-	PlannerBaseURL         *ui.Signal[string]
-	PlannerModel           *ui.Signal[string]
-	PlannerKeyDraft        *ui.Signal[string]
-	PlannerKeyConfigured   *ui.Signal[bool]
-	PlannerTesting         *ui.Signal[bool]
-	PlannerConnText        *ui.Signal[string]
-	PlannerConnError       *ui.Signal[bool]
-	GroundingTesting       *ui.Signal[bool]
-	GroundingConnText      *ui.Signal[string]
-	GroundingConnError     *ui.Signal[bool]
-	STTTesting             *ui.Signal[bool]
-	STTConnText            *ui.Signal[string]
-	STTConnError           *ui.Signal[bool]
-	TTSTesting             *ui.Signal[bool]
-	TTSConnText            *ui.Signal[string]
-	TTSConnError           *ui.Signal[bool]
-	V030                   *V030ModelSection
-	V041                   *V041ControlSection
-	KeyVault               *V042KeyVault
-	LocalLLM               *LocalLLMUISection
-	LocalSTT               *LocalSTTUISection
-	Skills                 *SkillsPanelState
-	SelfCheckReport        *ui.Signal[*SelfCheckReport]
-	SelfCheckRunning       *ui.Signal[bool]
-	SelfCheckExtra         *SelfCheckExtra
-	SessionCostText        *ui.Signal[string]
-	MCPHostSelected        *ui.Signal[string]
-	MCPCopyStatus          *ui.Signal[string]
-	MCPCopyError           *ui.Signal[bool]
-	MCPLauncherPath        string
-	MCPLauncherPathSig     *ui.Signal[string]
-	OnRunSelfCheck         func()
-	OnCopyMCPConfig        func(snippet string) error
-	Displays               *ui.Signal[*[]DisplayChoice]
-	ShareConfig            *ui.Signal[*config.ShareConfig]
-	MicEnabled             *ui.Signal[bool]
-	SystemAudioEnabled     *ui.Signal[bool]
-	MicDeviceID            *ui.Signal[string]
-	MicDevices             *ui.Signal[*[]MicDeviceChoice]
-	MicTestRunning         *ui.Signal[bool]
-	MicTestLevel           *ui.Signal[float32]
-	MicTestStatus          *ui.Signal[string]
-	MicTestTone            *ui.Signal[string] // "ok" | "warn" | "err" | ""
-	ShowMacOSTCCReset      bool
-	OnRefreshMicDevices    func()
-	OnTestMicrophone       func()
-	OnResetMacOSTCC        func(target string)
-	HandsFree              *ui.Signal[bool]
-	VoiceAckCue            *ui.Signal[bool]
-	LauncherConnected      *ui.Signal[bool]
-	ExecMode               *ui.Signal[bool]
-	ExecStartupMode        *ui.Signal[config.ExecutionStartupMode]
-	ExecApprovalTier       *ui.Signal[config.ApprovalPolicyTier]
-	ConfirmingFullAuto     *ui.Signal[bool]
-	MouseTakeoverMode      *ui.Signal[string]
-	ExecPermNeeded         *ui.Signal[string]
-	fullAutoGesture        fullAutoConfirmGesture
-	OutputRoute            *ui.Signal[string]
-	ToggleMaxSecs          *ui.Signal[string]
-	ProtectTerminal        *ui.Signal[bool]
-	HideFromScreenShare    *ui.Signal[bool]
-	AllowLANPlaintextHTTP  *ui.Signal[bool]
-	UserInstructions       *ui.Signal[string]
-	UserInstructionsStatus *ui.Signal[string]
-	UserInstructionsError  *ui.Signal[bool]
-	UserInstructionsPath   string
-	OnOpenFolder           func(dir string)
-	ConsentedAIProviders   *ui.Signal[*[]string]
-	AIConsentRevokeMsg     *ui.Signal[string]
-	DataClear              *DataClearCardState
-	MaxSessionMin          *ui.Signal[string]
-	SoftCostUSD            *ui.Signal[string]
-	HardCostUSD            *ui.Signal[string]
-	FeedbackText           *ui.Signal[string]
-	FeedbackError          *ui.Signal[bool]
-	Saving                 *ui.Signal[bool]
+	PlannerEnabled          *ui.Signal[bool]
+	PlannerProtocol         *ui.Signal[string]
+	PlannerBaseURL          *ui.Signal[string]
+	PlannerModel            *ui.Signal[string]
+	PlannerKeyDraft         *ui.Signal[string]
+	PlannerKeyConfigured    *ui.Signal[bool]
+	PlannerTesting          *ui.Signal[bool]
+	PlannerConnText         *ui.Signal[string]
+	PlannerConnError        *ui.Signal[bool]
+	GroundingTesting        *ui.Signal[bool]
+	GroundingConnText       *ui.Signal[string]
+	GroundingConnError      *ui.Signal[bool]
+	STTTesting              *ui.Signal[bool]
+	STTConnText             *ui.Signal[string]
+	STTConnError            *ui.Signal[bool]
+	TTSTesting              *ui.Signal[bool]
+	TTSConnText             *ui.Signal[string]
+	TTSConnError            *ui.Signal[bool]
+	V030                    *V030ModelSection
+	V041                    *V041ControlSection
+	KeyVault                *V042KeyVault
+	LocalLLM                *LocalLLMUISection
+	LocalSTT                *LocalSTTUISection
+	Skills                  *SkillsPanelState
+	SelfCheckReport         *ui.Signal[*SelfCheckReport]
+	SelfCheckRunning        *ui.Signal[bool]
+	SelfCheckExtra          *SelfCheckExtra
+	SessionCostText         *ui.Signal[string]
+	MCPHostSelected         *ui.Signal[string]
+	MCPCopyStatus           *ui.Signal[string]
+	MCPCopyError            *ui.Signal[bool]
+	MCPLauncherPath         string
+	MCPLauncherPathSig      *ui.Signal[string]
+	OnRunSelfCheck          func()
+	OnCopyMCPConfig         func(snippet string) error
+	Displays                *ui.Signal[*[]DisplayChoice]
+	ShareConfig             *ui.Signal[*config.ShareConfig]
+	MicEnabled              *ui.Signal[bool]
+	SystemAudioEnabled      *ui.Signal[bool]
+	MicDeviceID             *ui.Signal[string]
+	MicDevices              *ui.Signal[*[]MicDeviceChoice]
+	MicTestRunning          *ui.Signal[bool]
+	MicTestLevel            *ui.Signal[float32]
+	MicTestStatus           *ui.Signal[string]
+	MicTestTone             *ui.Signal[string] // "ok" | "warn" | "err" | ""
+	ShowMacOSTCCReset       bool
+	OnRefreshMicDevices     func()
+	OnTestMicrophone        func()
+	OnResetMacOSTCC         func(target string)
+	HandsFree               *ui.Signal[bool]
+	VoiceAckCue             *ui.Signal[bool]
+	DictationHotkey         *ui.Signal[ui.KeyShortcut]
+	DictationHotkeyDisabled *ui.Signal[bool]
+	DictationPolishMode     *ui.Signal[string]
+	GlossaryText            *ui.Signal[string]
+	LauncherConnected       *ui.Signal[bool]
+	ExecMode                *ui.Signal[bool]
+	ExecStartupMode         *ui.Signal[config.ExecutionStartupMode]
+	ExecApprovalTier        *ui.Signal[config.ApprovalPolicyTier]
+	ConfirmingFullAuto      *ui.Signal[bool]
+	MouseTakeoverMode       *ui.Signal[string]
+	ExecPermNeeded          *ui.Signal[string]
+	fullAutoGesture         fullAutoConfirmGesture
+	OutputRoute             *ui.Signal[string]
+	ToggleMaxSecs           *ui.Signal[string]
+	ProtectTerminal         *ui.Signal[bool]
+	HideFromScreenShare     *ui.Signal[bool]
+	AllowLANPlaintextHTTP   *ui.Signal[bool]
+	UserInstructions        *ui.Signal[string]
+	UserInstructionsStatus  *ui.Signal[string]
+	UserInstructionsError   *ui.Signal[bool]
+	UserInstructionsPath    string
+	OnOpenFolder            func(dir string)
+	ConsentedAIProviders    *ui.Signal[*[]string]
+	AIConsentRevokeMsg      *ui.Signal[string]
+	DataClear               *DataClearCardState
+	MaxSessionMin           *ui.Signal[string]
+	SoftCostUSD             *ui.Signal[string]
+	HardCostUSD             *ui.Signal[string]
+	FeedbackText            *ui.Signal[string]
+	FeedbackError           *ui.Signal[bool]
+	Saving                  *ui.Signal[bool]
 
 	// Live permissions & sandbox completion state surfaced cleanly inside Control Center tabs.
 	ScreenPermStatus     *ui.Signal[string]
@@ -451,6 +455,10 @@ func NewSettingsState(langSig *ui.Signal[Language], initialCfg config.Config, ke
 		ShowMacOSTCCReset:             runtime.GOOS == "darwin",
 		HandsFree:                     ui.NewSignal(cfg.Audio.HandsFreeEnabled),
 		VoiceAckCue:                   ui.NewSignal(cfg.UI.VoiceAckCue),
+		DictationHotkey:               ui.NewSignal(parseShortcutOrDefault(cfg.UI.DictationHotkey, config.DefaultDictationHotkey)),
+		DictationHotkeyDisabled:       ui.NewSignal(cfg.UI.DictationHotkeyDisabled),
+		DictationPolishMode:           ui.NewSignal(cfg.UI.EffectiveDictationPolishMode()),
+		GlossaryText:                  ui.NewSignal(formatGlossaryEntries(cfg.UI.EffectiveGlossary())),
 		LauncherConnected:             ui.NewSignal(false),
 		ExecMode:                      ui.NewSignal(false),
 		ExecStartupMode:               ui.NewSignal(execStartupMode),
@@ -968,6 +976,18 @@ func (st *SettingsState) syncFromConfigCore(cfg config.Config, keyConfigured boo
 	if st.VoiceAckCue != nil {
 		st.VoiceAckCue.Set(clean.UI.VoiceAckCue)
 	}
+	if st.DictationHotkey != nil {
+		st.DictationHotkey.Set(parseShortcutOrDefault(clean.UI.DictationHotkey, config.DefaultDictationHotkey))
+	}
+	if st.DictationHotkeyDisabled != nil {
+		st.DictationHotkeyDisabled.Set(clean.UI.DictationHotkeyDisabled)
+	}
+	if st.DictationPolishMode != nil {
+		st.DictationPolishMode.Set(clean.UI.EffectiveDictationPolishMode())
+	}
+	if st.GlossaryText != nil {
+		st.GlossaryText.Set(formatGlossaryEntries(clean.UI.EffectiveGlossary()))
+	}
 	if st.ExecStartupMode != nil {
 		st.ExecStartupMode.Set(clean.Execution.EffectiveStartupMode())
 	}
@@ -1347,6 +1367,30 @@ func (st *SettingsState) BuildConfig() (config.Config, error) {
 	if st.VoiceAckCue != nil {
 		cfg.UI.VoiceAckCue = st.VoiceAckCue.Get()
 	}
+	if st.DictationHotkeyDisabled != nil {
+		cfg.UI.DictationHotkeyDisabled = st.DictationHotkeyDisabled.Get()
+	}
+	if st.DictationHotkey != nil {
+		dk := st.DictationHotkey.Get()
+		if !dk.IsZero() {
+			acc := dk.Accelerator()
+			switch {
+			case config.SameHostHotkey(acc, cfg.UI.DictationHotkey) && strings.TrimSpace(cfg.UI.DictationHotkey) != "":
+			case config.SameHostHotkey(acc, config.DefaultDictationHotkey):
+				cfg.UI.DictationHotkey = config.DefaultDictationHotkey
+			default:
+				cfg.UI.DictationHotkey = acc
+			}
+		} else {
+			cfg.UI.DictationHotkey = config.DefaultDictationHotkey
+		}
+	}
+	if st.DictationPolishMode != nil {
+		cfg.UI.DictationPolishMode = config.NormalizeDictationPolishMode(st.DictationPolishMode.Get())
+	}
+	if st.GlossaryText != nil {
+		cfg.UI.Glossary = config.NormalizeGlossary(parseGlossaryText(st.GlossaryText.Get()))
+	}
 	if st.ActionFeedbackMotion != nil {
 		cfg.UI.ActionFeedbackMotion = st.ActionFeedbackMotion.Get()
 	}
@@ -1489,6 +1533,7 @@ var (
 	ccContentScroll = s.Of(
 		s.Width(s.Fill),
 		s.Grow(1),
+		s.MinHeight(0),
 		s.Background(tokCanvas),
 	)
 	ccContentInner = s.Of(
@@ -1500,6 +1545,7 @@ var (
 	)
 	ccFooter = s.Of(
 		s.Width(s.Fill),
+		s.NoShrink(true),
 		s.Justify(s.Center),
 		s.Background(tokCanvas),
 		s.BorderWidth(1, 0, 0, 0),
@@ -1992,7 +2038,7 @@ func RenderSettings(state *SettingsState) {
 		})
 
 		// 2. Right Workspace Column (Scrollable Content + Sticky Footer).
-		ui.Column().Style(s.Grow(1), s.Height(s.Fill), s.Background(tokCanvas)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Clip), s.Background(tokCanvas)).Children(func() {
 			ui.ScrollView().Style(ccContentScroll).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center)).Children(func() {
 					ui.Column().Style(ccContentInner).Children(func() {

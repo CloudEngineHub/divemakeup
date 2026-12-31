@@ -15,6 +15,7 @@ import (
 const (
 	defaultCooldownBase     = 30 * time.Second
 	maxCooldownCap          = 5 * time.Minute
+	maxCooldownRetryAfter   = 10 * time.Minute
 	defaultRetryBaseBackoff = 400 * time.Millisecond
 	maxRetryAfterCap        = 5 * time.Second
 	maxPlannerRetriesCap    = 5
@@ -33,6 +34,10 @@ func (e *PlannerHTTPError) Error() string {
 }
 
 func parseRetryAfterHeader(h http.Header) time.Duration {
+	return parseRetryAfterHeaderAt(h, time.Now())
+}
+
+func parseRetryAfterHeaderAt(h http.Header, now time.Time) time.Duration {
 	if h == nil {
 		return 0
 	}
@@ -40,15 +45,43 @@ func parseRetryAfterHeader(h http.Header) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	secs, err := strconv.Atoi(raw)
-	if err != nil || secs <= 0 {
-		return 0
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		maxSecs := int64(maxCooldownRetryAfter / time.Second)
+		if secs > maxSecs {
+			return maxCooldownRetryAfter
+		}
+		return time.Duration(secs) * time.Second
 	}
-	d := time.Duration(secs) * time.Second
-	if d > maxRetryAfterCap {
-		return maxRetryAfterCap
+	if when, err := http.ParseTime(raw); err == nil {
+		d := when.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxCooldownRetryAfter {
+			return maxCooldownRetryAfter
+		}
+		return d
 	}
-	return d
+	return 0
+}
+
+func extractRetryAfterDuration(err error) time.Duration {
+	var httpErr *PlannerHTTPError
+	if errors.As(err, &httpErr) && httpErr.RetryAfter > 0 {
+		if httpErr.RetryAfter > maxCooldownRetryAfter {
+			return maxCooldownRetryAfter
+		}
+		return httpErr.RetryAfter
+	}
+	return 0
+}
+
+func isRateLimitError(err error) bool {
+	var httpErr *PlannerHTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusTooManyRequests
 }
 
 func defaultSleepWithContext(ctx context.Context, d time.Duration) error {
@@ -200,6 +233,12 @@ func (r *CooldownRegistry) InCooldown(key PlannerTargetKey) (bool, time.Duration
 // RecordFailure advances key's exponential cooldown (base -> 2x -> 4x -> ..., capped at 5m)
 // and returns the applied cooldown duration.
 func (r *CooldownRegistry) RecordFailure(key PlannerTargetKey) time.Duration {
+	return r.RecordFailureWithRetryAfter(key, 0)
+}
+
+// RecordFailureWithRetryAfter advances key's exponential cooldown and honors any upstream
+// Retry-After duration clamped to [0, maxCooldownRetryAfter] (10m) when longer than backoff.
+func (r *CooldownRegistry) RecordFailureWithRetryAfter(key PlannerTargetKey, retryAfter time.Duration) time.Duration {
 	if r == nil {
 		return 0
 	}
@@ -220,6 +259,14 @@ func (r *CooldownRegistry) RecordFailure(key PlannerTargetKey) time.Duration {
 	if dur > r.maxCap {
 		dur = r.maxCap
 	}
+	if retryAfter > 0 {
+		if retryAfter > maxCooldownRetryAfter {
+			retryAfter = maxCooldownRetryAfter
+		}
+		if retryAfter > dur {
+			dur = retryAfter
+		}
+	}
 	ent.until = now.Add(dur)
 	r.entries[nk] = ent
 	return dur
@@ -236,10 +283,53 @@ func (r *CooldownRegistry) RecordSuccess(key PlannerTargetKey) {
 	r.mu.Unlock()
 }
 
-// PlannerRoute binds a Planner instance to its normalized endpoint/model cooldown key.
+// RouteCapabilities describes optional planner route capabilities for fallback selection.
+type RouteCapabilities struct {
+	Vision     bool
+	Tools      bool
+	MaxContext int
+}
+
+// PlannerRoute binds a Planner instance to its normalized endpoint/model cooldown key and
+// optional capability metadata. When CapabilitiesKnown is false (default zero value), the
+// route is treated as capable of all requests for backwards compatibility.
 type PlannerRoute struct {
-	Key     PlannerTargetKey
-	Planner Planner
+	Key               PlannerTargetKey
+	Planner           Planner
+	Capabilities      RouteCapabilities
+	CapabilitiesKnown bool
+}
+
+func routeSupportsRequest(rt PlannerRoute, needVision, needTools bool) bool {
+	if !rt.CapabilitiesKnown {
+		return true
+	}
+	if needVision && !rt.Capabilities.Vision {
+		return false
+	}
+	if needTools && !rt.Capabilities.Tools {
+		return false
+	}
+	return true
+}
+
+func prefixTurnsHaveImages(turns []PrefixTurn) bool {
+	for i := range turns {
+		if len(turns[i].ImageJPEG) > 0 || len(turns[i].ExtraImageJPEG) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRouteModel(rt PlannerRoute, rtKey PlannerTargetKey) string {
+	if m := strings.TrimSpace(rtKey.Model); m != "" {
+		return m
+	}
+	if rt.Planner != nil {
+		return strings.TrimSpace(rt.Planner.Name())
+	}
+	return ""
 }
 
 // CooldownRouterConfig configures a multi-model transient-error fallback router.
@@ -270,16 +360,20 @@ func NewCooldownRouter(cfg CooldownRouterConfig) (*CooldownRouter, error) {
 	}
 	routes := make([]PlannerRoute, 0, 1+len(cfg.Fallbacks))
 	routes = append(routes, PlannerRoute{
-		Key:     normalizePlannerTargetKey(cfg.Primary.Key),
-		Planner: cfg.Primary.Planner,
+		Key:               normalizePlannerTargetKey(cfg.Primary.Key),
+		Planner:           cfg.Primary.Planner,
+		Capabilities:      cfg.Primary.Capabilities,
+		CapabilitiesKnown: cfg.Primary.CapabilitiesKnown,
 	})
 	for _, fb := range cfg.Fallbacks {
 		if fb.Planner == nil {
 			continue
 		}
 		routes = append(routes, PlannerRoute{
-			Key:     normalizePlannerTargetKey(fb.Key),
-			Planner: fb.Planner,
+			Key:               normalizePlannerTargetKey(fb.Key),
+			Planner:           fb.Planner,
+			Capabilities:      fb.Capabilities,
+			CapabilitiesKnown: fb.CapabilitiesKnown,
 		})
 	}
 	reg := cfg.Registry
@@ -323,13 +417,40 @@ func (r *CooldownRouter) Registry() *CooldownRegistry {
 	return r.registry
 }
 
+func (r *CooldownRouter) hasEligibleFallback(fromIdx int, requirePrefix, needVision, needTools bool) bool {
+	for i := fromIdx + 1; i < len(r.routes); i++ {
+		rt := r.routes[i]
+		if requirePrefix {
+			if _, ok := rt.Planner.(PrefixPlanner); !ok {
+				continue
+			}
+		}
+		if !routeSupportsRequest(rt, needVision, needTools) {
+			continue
+		}
+		if cooling, _ := r.registry.InCooldown(routeTargetKey(rt)); cooling {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (r *CooldownRouter) Plan(ctx context.Context, req PlanRequest) (PlanDecision, error) {
 	var lastErr error
 	var minRemaining time.Duration
 	tried := 0
+	skippedForCap := 0
+	needVision := !req.OmitScreenshot && len(selectPlannerImageJPEG(req)) > 0
+	needTools := req.RequireTools
 
-	for _, rt := range r.routes {
-		if cooling, rem := r.registry.InCooldown(rt.Key); cooling {
+	for idx, rt := range r.routes {
+		if idx > 0 && !routeSupportsRequest(rt, needVision, needTools) {
+			skippedForCap++
+			continue
+		}
+		rtKey := routeTargetKey(rt)
+		if cooling, rem := r.registry.InCooldown(rtKey); cooling {
 			if minRemaining == 0 || rem < minRemaining {
 				minRemaining = rem
 			}
@@ -337,10 +458,15 @@ func (r *CooldownRouter) Plan(ctx context.Context, req PlanRequest) (PlanDecisio
 		}
 		tried++
 		var routeErr error
+		var routeRetryAfter time.Duration
+		rateLimitRetries := 0
 		for attempt := 0; attempt <= r.maxRetries; attempt++ {
 			dec, err := rt.Planner.Plan(ctx, req)
 			if err == nil {
-				r.registry.RecordSuccess(rt.Key)
+				r.registry.RecordSuccess(rtKey)
+				dec.FallbackUsed = idx > 0
+				dec.ActualTarget = rtKey
+				dec.ActualModel = resolveRouteModel(rt, rtKey)
 				return dec, nil
 			}
 			// Never retry or fall back when caller context was cancelled or when the error is non-transient (e.g. 401/403).
@@ -348,6 +474,20 @@ func (r *CooldownRouter) Plan(ctx context.Context, req PlanRequest) (PlanDecisio
 				return PlanDecision{}, err
 			}
 			routeErr = err
+			if ra := extractRetryAfterDuration(err); ra > routeRetryAfter {
+				routeRetryAfter = ra
+			}
+			if isRateLimitError(err) {
+				if r.hasEligibleFallback(idx, false, needVision, needTools) || rateLimitRetries >= 1 || attempt >= r.maxRetries {
+					break
+				}
+				rateLimitRetries++
+				delay := computeRetryBackoff(attempt, err)
+				if serr := r.sleep(ctx, delay); serr != nil {
+					return PlanDecision{}, serr
+				}
+				continue
+			}
 			if attempt < r.maxRetries {
 				delay := computeRetryBackoff(attempt, err)
 				if serr := r.sleep(ctx, delay); serr != nil {
@@ -355,11 +495,14 @@ func (r *CooldownRouter) Plan(ctx context.Context, req PlanRequest) (PlanDecisio
 				}
 			}
 		}
-		r.registry.RecordFailure(rt.Key)
+		r.registry.RecordFailureWithRetryAfter(rtKey, routeRetryAfter)
 		lastErr = routeErr
 	}
 
 	if tried == 0 {
+		if skippedForCap > 0 && minRemaining == 0 {
+			return PlanDecision{}, errors.New("classic cooldown router: no eligible planner route matches request capabilities")
+		}
 		return PlanDecision{}, fmt.Errorf("classic cooldown router: all planner targets in cooldown (next retry in %s)", minRemaining.Round(time.Millisecond))
 	}
 	return PlanDecision{}, lastErr
@@ -376,7 +519,13 @@ func routeTargetKey(rt PlannerRoute) PlannerTargetKey {
 			return k
 		}
 	}
-	return normalizePlannerTargetKey(rt.Key)
+	if k := normalizePlannerTargetKey(rt.Key); !k.IsZero() {
+		return k
+	}
+	if rt.Planner != nil {
+		return normalizePlannerTargetKey(PlannerTargetKey{Model: rt.Planner.Name()})
+	}
+	return PlannerTargetKey{}
 }
 
 func buildColdStartTurns(turns []PrefixTurn, goalVersion int) []PrefixTurn {
@@ -511,19 +660,31 @@ func (r *CooldownRouter) PlanWithPrefix(ctx context.Context, req PrefixPlanReque
 	var minRemaining time.Duration
 	var totalMeta PrefixCallMeta
 	tried := 0
+	skippedForCap := 0
 	remBytes := req.MaxRemainingImageBytes
+	needTools := req.RequireTools
 
-	for _, rt := range r.routes {
-		if cooling, rem := r.registry.InCooldown(rt.Key); cooling {
+	for idx, rt := range r.routes {
+		rtKey := routeTargetKey(rt)
+		pp, isPrefix := rt.Planner.(PrefixPlanner)
+		reqNeedVision := !req.OmitScreenshot && (len(selectPlannerImageJPEG(req.PlanRequest)) > 0 || (isPrefix && prefixTurnsHaveImages(req.PrefixTurns)))
+		if req.MaxRemainingImageBytes != 0 && remBytes < 0 {
+			reqNeedVision = false
+		}
+		if idx > 0 && !routeSupportsRequest(rt, reqNeedVision, needTools) {
+			skippedForCap++
+			continue
+		}
+		if cooling, rem := r.registry.InCooldown(rtKey); cooling {
 			if minRemaining == 0 || rem < minRemaining {
 				minRemaining = rem
 			}
 			continue
 		}
 		tried++
-		rtKey := routeTargetKey(rt)
-		pp, isPrefix := rt.Planner.(PrefixPlanner)
 		var routeErr error
+		var routeRetryAfter time.Duration
+		rateLimitRetries := 0
 
 		for attempt := 0; attempt <= r.maxRetries; attempt++ {
 			var (
@@ -576,7 +737,7 @@ func (r *CooldownRouter) PlanWithPrefix(ctx context.Context, req PrefixPlanReque
 			}
 			mergeAttemptMeta(&totalMeta, meta, rtKey)
 			if err == nil {
-				r.registry.RecordSuccess(rt.Key)
+				r.registry.RecordSuccess(rtKey)
 				meta.WireImageBytes = totalMeta.WireImageBytes
 				meta.PromptTokens = totalMeta.PromptTokens
 				meta.CacheKnownPromptTokens = totalMeta.CacheKnownPromptTokens
@@ -587,6 +748,14 @@ func (r *CooldownRouter) PlanWithPrefix(ctx context.Context, req PrefixPlanReque
 				if meta.Target.IsZero() {
 					meta.Target = rtKey
 				}
+				actualTarget := normalizePlannerTargetKey(meta.Target)
+				actualModel := resolveRouteModel(rt, actualTarget)
+				meta.FallbackUsed = idx > 0
+				meta.ActualTarget = actualTarget
+				meta.ActualModel = actualModel
+				dec.FallbackUsed = idx > 0
+				dec.ActualTarget = actualTarget
+				dec.ActualModel = actualModel
 				return dec, meta, nil
 			}
 			if req.MaxRemainingImageBytes != 0 && meta.WireImageBytes > 0 {
@@ -603,6 +772,24 @@ func (r *CooldownRouter) PlanWithPrefix(ctx context.Context, req PrefixPlanReque
 				return PlanDecision{}, totalMeta, err
 			}
 			routeErr = err
+			if ra := extractRetryAfterDuration(err); ra > routeRetryAfter {
+				routeRetryAfter = ra
+			}
+			if isRateLimitError(err) {
+				fbNeedVision := !req.OmitScreenshot && (len(selectPlannerImageJPEG(req.PlanRequest)) > 0 || prefixTurnsHaveImages(req.PrefixTurns))
+				if req.MaxRemainingImageBytes != 0 && remBytes < 0 {
+					fbNeedVision = false
+				}
+				if r.hasEligibleFallback(idx, false, fbNeedVision, needTools) || rateLimitRetries >= 1 || attempt >= r.maxRetries {
+					break
+				}
+				rateLimitRetries++
+				delay := computeRetryBackoff(attempt, err)
+				if serr := r.sleep(ctx, delay); serr != nil {
+					return PlanDecision{}, totalMeta, serr
+				}
+				continue
+			}
 			if attempt < r.maxRetries {
 				delay := computeRetryBackoff(attempt, err)
 				if serr := r.sleep(ctx, delay); serr != nil {
@@ -610,11 +797,14 @@ func (r *CooldownRouter) PlanWithPrefix(ctx context.Context, req PrefixPlanReque
 				}
 			}
 		}
-		r.registry.RecordFailure(rt.Key)
+		r.registry.RecordFailureWithRetryAfter(rtKey, routeRetryAfter)
 		lastErr = routeErr
 	}
 
 	if tried == 0 {
+		if skippedForCap > 0 && minRemaining == 0 {
+			return PlanDecision{}, totalMeta, errors.New("classic cooldown router: no eligible planner route matches request capabilities")
+		}
 		return PlanDecision{}, totalMeta, fmt.Errorf("classic cooldown router: all planner targets in cooldown (next retry in %s)", minRemaining.Round(time.Millisecond))
 	}
 	return PlanDecision{}, totalMeta, lastErr
@@ -628,21 +818,28 @@ func (r *CooldownRouter) ReflectWithPrefix(ctx context.Context, req PrefixReflec
 	var totalMeta PrefixCallMeta
 	tried := 0
 	supported := 0
+	skippedForCap := 0
+	needVision := !req.OmitScreenshot && (len(selectPlannerImageJPEG(PlanRequest{Observation: req.Observation, OmitScreenshot: req.OmitScreenshot})) > 0 || prefixTurnsHaveImages(req.PrefixTurns))
+	needTools := req.RequireTools
 
-	for _, rt := range r.routes {
+	for idx, rt := range r.routes {
 		pp, isPrefix := rt.Planner.(PrefixPlanner)
 		if !isPrefix {
 			continue
 		}
 		supported++
-		if cooling, rem := r.registry.InCooldown(rt.Key); cooling {
+		if idx > 0 && !routeSupportsRequest(rt, needVision, needTools) {
+			skippedForCap++
+			continue
+		}
+		rtKey := routeTargetKey(rt)
+		if cooling, rem := r.registry.InCooldown(rtKey); cooling {
 			if minRemaining == 0 || rem < minRemaining {
 				minRemaining = rem
 			}
 			continue
 		}
 		tried++
-		rtKey := routeTargetKey(rt)
 		effReq := req
 		if !req.TargetKey.IsZero() && !req.TargetKey.Equal(rtKey) {
 			effReq.PrefixTurns = buildColdStartTurns(req.PrefixTurns, req.GoalVersion)
@@ -653,11 +850,13 @@ func (r *CooldownRouter) ReflectWithPrefix(ctx context.Context, req PrefixReflec
 		}
 
 		var routeErr error
+		var routeRetryAfter time.Duration
+		rateLimitRetries := 0
 		for attempt := 0; attempt <= r.maxRetries; attempt++ {
 			dec, meta, err := pp.ReflectWithPrefix(ctx, effReq)
 			mergeAttemptMeta(&totalMeta, meta, rtKey)
 			if err == nil {
-				r.registry.RecordSuccess(rt.Key)
+				r.registry.RecordSuccess(rtKey)
 				meta.WireImageBytes = totalMeta.WireImageBytes
 				meta.PromptTokens = totalMeta.PromptTokens
 				meta.CacheKnownPromptTokens = totalMeta.CacheKnownPromptTokens
@@ -668,6 +867,10 @@ func (r *CooldownRouter) ReflectWithPrefix(ctx context.Context, req PrefixReflec
 				if meta.Target.IsZero() {
 					meta.Target = rtKey
 				}
+				actualTarget := normalizePlannerTargetKey(meta.Target)
+				meta.FallbackUsed = idx > 0
+				meta.ActualTarget = actualTarget
+				meta.ActualModel = resolveRouteModel(rt, actualTarget)
 				return dec, meta, nil
 			}
 			// Reflector timeout MUST NEVER mark a healthy primary route as failed/cooling down.
@@ -678,6 +881,20 @@ func (r *CooldownRouter) ReflectWithPrefix(ctx context.Context, req PrefixReflec
 				return ReflectDecision{}, totalMeta, err
 			}
 			routeErr = err
+			if ra := extractRetryAfterDuration(err); ra > routeRetryAfter {
+				routeRetryAfter = ra
+			}
+			if isRateLimitError(err) {
+				if r.hasEligibleFallback(idx, true, needVision, needTools) || rateLimitRetries >= 1 || attempt >= r.maxRetries {
+					break
+				}
+				rateLimitRetries++
+				delay := computeRetryBackoff(attempt, err)
+				if serr := r.sleep(ctx, delay); serr != nil {
+					return ReflectDecision{}, totalMeta, serr
+				}
+				continue
+			}
 			if attempt < r.maxRetries {
 				delay := computeRetryBackoff(attempt, err)
 				if serr := r.sleep(ctx, delay); serr != nil {
@@ -685,7 +902,7 @@ func (r *CooldownRouter) ReflectWithPrefix(ctx context.Context, req PrefixReflec
 				}
 			}
 		}
-		r.registry.RecordFailure(rt.Key)
+		r.registry.RecordFailureWithRetryAfter(rtKey, routeRetryAfter)
 		lastErr = routeErr
 	}
 
@@ -693,6 +910,9 @@ func (r *CooldownRouter) ReflectWithPrefix(ctx context.Context, req PrefixReflec
 		return ReflectDecision{}, totalMeta, errors.New("classic cooldown router: no planner route supports PrefixPlanner reflection")
 	}
 	if tried == 0 {
+		if skippedForCap > 0 && minRemaining == 0 {
+			return ReflectDecision{}, totalMeta, errors.New("classic cooldown router: no eligible reflector route matches request capabilities")
+		}
 		return ReflectDecision{}, totalMeta, fmt.Errorf("classic cooldown router: all reflector targets in cooldown (next retry in %s)", minRemaining.Round(time.Millisecond))
 	}
 	return ReflectDecision{}, totalMeta, lastErr

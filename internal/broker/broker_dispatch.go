@@ -2,23 +2,180 @@ package broker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
 	"math"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/web-casa/divemakeup/internal/decision"
 	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/ipc"
+	"github.com/web-casa/divemakeup/internal/platform/observe"
 	"github.com/web-casa/divemakeup/internal/privacy"
 	"github.com/web-casa/divemakeup/internal/telemetry"
 )
+
+func sanitizeDictationText(raw string) (string, bool) {
+	clean := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(clean))
+	prevCR := false
+	for _, r := range clean {
+		if r == '\r' {
+			b.WriteByte(' ')
+			prevCR = true
+			continue
+		}
+		if r == '\n' {
+			if !prevCR {
+				b.WriteByte(' ')
+			}
+			prevCR = false
+			continue
+		}
+		prevCR = false
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	if strings.TrimSpace(out) == "" {
+		return "", false
+	}
+	return out, true
+}
+
+func checkDictationSafeWindow(win domain.WindowIdentity, topModal *domain.WindowIdentity) error {
+	if isLockscreenWindow(win) {
+		return fmt.Errorf("%w: active target is OS lockscreen", ErrDictationFallbackCard)
+	}
+	if win.IsSecureInput {
+		return fmt.Errorf("%w: active target is using secure input", ErrDictationFallbackCard)
+	}
+	if win.SensitiveApp {
+		return fmt.Errorf("%w: active target is a sensitive app", ErrDictationFallbackCard)
+	}
+	if topModal != nil && topModal.IsModal {
+		return fmt.Errorf("%w: modal window is occluding target", ErrDictationFallbackCard)
+	}
+	if cls := privacy.DefaultPolicy().ClassifyWindow(win); cls.HardFloor || cls.Category == privacy.CategoryTerminal {
+		return fmt.Errorf("%w: active window blocked by non-downgradable privacy policy (%s)", ErrDictationFallbackCard, cls.ReasonCode)
+	}
+	winID := strings.TrimSpace(win.WindowID)
+	appID := strings.TrimSpace(win.AppID)
+	if winID == "" ||
+		isDesktopPseudoWindow(win) ||
+		isWaylandDesktopIdentity(win) ||
+		strings.EqualFold(winID, "wayland-desktop") ||
+		strings.EqualFold(appID, "wayland-compositor") ||
+		win.PID <= 0 ||
+		win.ProcessStartUnixNano <= 0 {
+		return fmt.Errorf("%w: target window identity is unknown or unsupported for direct dictation insert", ErrDictationFallbackCard)
+	}
+	if win.Integrity == domain.IntegrityUnknown || win.Integrity >= domain.IntegrityHigh {
+		return fmt.Errorf("%w: target window has unknown or elevated integrity", ErrDictationFallbackCard)
+	}
+	return nil
+}
+
+func computeElementNeighborFingerprint(target observe.UIElement, all []observe.UIElement) string {
+	neighbors := make([]string, 0, len(all))
+	for _, el := range all {
+		if el.ID != "" && el.ID == target.ID {
+			continue
+		}
+		if el.ID == "" && el.Role == target.Role && el.Name == target.Name && el.Bounds == target.Bounds && el.ParentTitle == target.ParentTitle {
+			continue
+		}
+		if target.ParentTitle != "" && el.ParentTitle != target.ParentTitle {
+			continue
+		}
+		neighbors = append(neighbors, strings.TrimSpace(el.Role)+"|"+strings.TrimSpace(el.Name))
+	}
+	sort.Strings(neighbors)
+	sum := sha256.Sum256([]byte(strings.Join(neighbors, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+func neighborFingerprintMatches(el observe.UIElement, all []observe.UIElement, want string) bool {
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return true
+	}
+	if el.ParentTitle != "" && strings.TrimSpace(el.ParentTitle) == want {
+		return true
+	}
+	if el.ID != "" && strings.TrimSpace(el.ID) == want {
+		return true
+	}
+	return strings.EqualFold(computeElementNeighborFingerprint(el, all), want)
+}
+
+func (b *SafetyBroker) verifyAXTargetIdentity(ctx context.Context, proposal domain.ActionProposal, targetWin domain.WindowIdentity) error {
+	wantRole := strings.TrimSpace(proposal.TargetRole)
+	wantName := strings.TrimSpace(proposal.TargetName)
+	wantFP := strings.TrimSpace(proposal.NeighborFingerprint)
+	if wantRole == "" && wantName == "" && wantFP == "" {
+		return nil
+	}
+	if targetWin.PID <= 0 {
+		return fmt.Errorf("%w: cannot verify AX target identity without valid PID", ErrTargetVerification)
+	}
+	axCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	var (
+		snap observe.AXSnapshot
+		err  error
+	)
+	if b.axSnapshotFn != nil {
+		snap, err = b.axSnapshotFn(axCtx, targetWin.PID)
+		if err != nil {
+			return fmt.Errorf("%w: AX identity snapshot failed: %v", ErrTargetVerification, err)
+		}
+	} else {
+		snap, err = observe.SnapshotUIElements(axCtx, b.axRunner, targetWin.PID)
+		if err != nil {
+			if errors.Is(err, observe.ErrAXUnsupported) {
+				return nil
+			}
+			return fmt.Errorf("%w: AX identity snapshot failed: %v", ErrTargetVerification, err)
+		}
+		if len(snap.Elements) == 0 {
+			return fmt.Errorf("%w: AX identity snapshot returned no elements", ErrTargetVerification)
+		}
+	}
+	matches := make([]observe.UIElement, 0, 2)
+	for _, el := range snap.Elements {
+		if wantRole != "" && !strings.EqualFold(strings.TrimSpace(el.Role), wantRole) {
+			continue
+		}
+		if wantName != "" && !strings.EqualFold(strings.TrimSpace(el.Name), wantName) {
+			continue
+		}
+		matches = append(matches, el)
+	}
+	if len(matches) == 0 {
+		return fmt.Errorf("%w: target AX element not found", ErrTargetVerification)
+	}
+	if len(matches) > 1 {
+		return fmt.Errorf("%w: ambiguous target AX elements (multiple identical Role/Name)", ErrTargetVerification)
+	}
+	if wantFP != "" && !neighborFingerprintMatches(matches[0], snap.Elements, wantFP) {
+		return fmt.Errorf("%w: target AX neighbor fingerprint mismatch", ErrTargetVerification)
+	}
+	return nil
+}
 
 // UndoLastAction pops and executes the top LIFO ActionJournal entry if and only if it belongs
 // to the current epoch, is deterministically reversible, passes fail-closed broker health checks,
@@ -109,26 +266,44 @@ func (b *SafetyBroker) UndoLastAction(ctx context.Context) ipc.UndoActionRespons
 			}
 		}
 		if obs.ActiveWindow.WindowID != inv.TargetWindowID ||
-			(inv.TargetPID > 0 && obs.ActiveWindow.PID > 0 && obs.ActiveWindow.PID != inv.TargetPID) {
+			(entry.DictationSafeInsert && (inv.TargetPID <= 0 || obs.ActiveWindow.PID != inv.TargetPID)) ||
+			(!entry.DictationSafeInsert && inv.TargetPID > 0 && obs.ActiveWindow.PID > 0 && obs.ActiveWindow.PID != inv.TargetPID) {
 			return ipc.UndoActionResponse{
 				Status:     "irreversible",
 				UndoneKind: string(entry.Kind),
 				Detail:     "active window changed since last action",
 			}
 		}
-		if isLockscreenWindow(obs.ActiveWindow) {
-			return ipc.UndoActionResponse{
-				Status:     "irreversible",
-				UndoneKind: string(entry.Kind),
-				Detail:     "active target is OS lockscreen",
+		if entry.DictationSafeInsert {
+			if err := checkDictationSafeWindow(obs.ActiveWindow, obs.TopModalWindow); err != nil {
+				return ipc.UndoActionResponse{
+					Status:     "irreversible",
+					UndoneKind: string(entry.Kind),
+					Detail:     sanitizeActionReason(err.Error()),
+				}
 			}
-		}
-		if b.ApprovalTier() != ApprovalTierFullAuto &&
-			(obs.ActiveWindow.IsSecureInput || obs.ActiveWindow.SensitiveApp || privacy.DefaultPolicy().ClassifyWindow(obs.ActiveWindow).HardFloor) {
-			return ipc.UndoActionResponse{
-				Status:     "irreversible",
-				UndoneKind: string(entry.Kind),
-				Detail:     "active window is sensitive; refusing automatic undo",
+			if entry.TargetRevision == 0 || obs.TargetRevision != entry.TargetRevision {
+				return ipc.UndoActionResponse{
+					Status:     "irreversible",
+					UndoneKind: string(entry.Kind),
+					Detail:     "target revision changed since dictation insert; refusing automatic undo",
+				}
+			}
+		} else {
+			if isLockscreenWindow(obs.ActiveWindow) {
+				return ipc.UndoActionResponse{
+					Status:     "irreversible",
+					UndoneKind: string(entry.Kind),
+					Detail:     "active target is OS lockscreen",
+				}
+			}
+			if b.ApprovalTier() != ApprovalTierFullAuto &&
+				(obs.ActiveWindow.IsSecureInput || obs.ActiveWindow.SensitiveApp || privacy.DefaultPolicy().ClassifyWindow(obs.ActiveWindow).HardFloor) {
+				return ipc.UndoActionResponse{
+					Status:     "irreversible",
+					UndoneKind: string(entry.Kind),
+					Detail:     "active window is sensitive; refusing automatic undo",
+				}
 			}
 		}
 		if lock := b.WindowLock(); lock.Enabled {
@@ -473,6 +648,18 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	if err := validateActionSyntax(proposal.Action); err != nil {
 		return b.rejected(proposal, err.Error()), err
 	}
+	if proposal.DictationSafeInsert {
+		if proposal.Action.Kind != domain.ActionText {
+			err := fmt.Errorf("%w: dictation_safe_insert only allows ActionText", ErrDictationFallbackCard)
+			return b.rejectedWithError(proposal, err.Error(), err), err
+		}
+		sanitized, ok := sanitizeDictationText(proposal.Action.Text)
+		if !ok {
+			err := fmt.Errorf("%w: dictation text is empty after control-character sanitization", ErrDictationFallbackCard)
+			return b.rejectedWithError(proposal, err.Error(), err), err
+		}
+		proposal.Action.Text = sanitized
+	}
 	serverRisk, serverIrrev, err := minimumRisk(proposal.Action)
 	if err != nil {
 		return b.rejected(proposal, err.Error()), err
@@ -574,6 +761,7 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 		epoch:                proposal.Epoch,
 		irreversible:         irreversible,
 		principalID:          proposal.PrincipalID,
+		principalRole:        proposal.PrincipalRole,
 		principalInstanceGen: recInstGen,
 		leaseGen:             leaseGen,
 		recordedAt:           b.nowFn(),
@@ -713,7 +901,23 @@ func (b *SafetyBroker) proposeInternal(ctx context.Context, rawProposal domain.A
 	}
 	webTainted := b.webTaint != nil && b.webTaint.IsTainted()
 	var verifiedTarget VerifiedTarget
-	if tier != ApprovalTierFullAuto {
+	if proposal.DictationSafeInsert {
+		var hasFocused bool
+		var axErr error
+		verifiedTarget, hasFocused, axErr = b.inspectVerifiedTargetStrict(ctx, proposal.Action, targetWin)
+		if axErr != nil {
+			err := fmt.Errorf("%w: focused target control could not be verified: %v", ErrDictationFallbackCard, axErr)
+			return failReserved(err.Error(), err)
+		}
+		if !hasFocused {
+			err := fmt.Errorf("%w: no confirmed focused target control", ErrDictationFallbackCard)
+			return failReserved(err.Error(), err)
+		}
+		if verifiedTarget.TargetControlSensitive {
+			err := fmt.Errorf("%w: focused target control is sensitive or password field", ErrDictationFallbackCard)
+			return failReserved(err.Error(), err)
+		}
+	} else if tier != ApprovalTierFullAuto {
 		verifiedTarget = b.inspectVerifiedTarget(ctx, proposal.Action, targetWin)
 	}
 	var userIntent UserIntentFlags
@@ -937,6 +1141,14 @@ func (b *SafetyBroker) verifyTargetWithOpts(
 	}
 	if obs.SelfPolluted {
 		return domain.ObservationSnapshot{}, fmt.Errorf("%w: capture self-polluted by own overlay", ErrTargetVerification)
+	}
+	if proposal.DictationSafeInsert {
+		if proposal.Action.Kind != domain.ActionText {
+			return domain.ObservationSnapshot{}, fmt.Errorf("%w: dictation_safe_insert only allows ActionText", ErrDictationFallbackCard)
+		}
+		if err := checkDictationSafeWindow(obs.ActiveWindow, obs.TopModalWindow); err != nil {
+			return domain.ObservationSnapshot{}, err
+		}
 	}
 	fullAuto := b.ApprovalTier() == ApprovalTierFullAuto
 	if isLockscreenWindow(obs.ActiveWindow) {
@@ -1192,6 +1404,21 @@ func (b *SafetyBroker) verifyTargetWithOpts(
 		}
 		if !deferPixelDigestToPatch && obs.TargetRegionDigest != expected.RegionDigest {
 			return domain.ObservationSnapshot{}, fmt.Errorf("%w: target display/revision/visual digest drifted before dispatch", ErrTargetVerification)
+		}
+	}
+	if err := b.verifyAXTargetIdentity(ctx, proposal, resolvedTargetWindow(proposal, obs)); err != nil {
+		return domain.ObservationSnapshot{}, err
+	}
+	if proposal.DictationSafeInsert && expected != nil {
+		vt, hasFocused, axErr := b.inspectVerifiedTargetStrict(ctx, proposal.Action, resolvedTargetWindow(proposal, obs))
+		if axErr != nil {
+			return domain.ObservationSnapshot{}, fmt.Errorf("%w: focused target control could not be verified: %v", ErrDictationFallbackCard, axErr)
+		}
+		if !hasFocused {
+			return domain.ObservationSnapshot{}, fmt.Errorf("%w: no confirmed focused target control", ErrDictationFallbackCard)
+		}
+		if vt.TargetControlSensitive {
+			return domain.ObservationSnapshot{}, fmt.Errorf("%w: focused target control is sensitive or password field", ErrDictationFallbackCard)
 		}
 	}
 	return obs, nil
@@ -1544,6 +1771,7 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 			epoch:                proposal.Epoch,
 			irreversible:         irreversible,
 			principalID:          proposal.PrincipalID,
+			principalRole:        proposal.PrincipalRole,
 			principalInstanceGen: recInstGen,
 			leaseGen:             leaseGen,
 			recordedAt:           b.nowFn(),
@@ -1771,7 +1999,36 @@ func (b *SafetyBroker) dispatch(ctx context.Context, proposal domain.ActionPropo
 				proposal.Action.MouseButton == "" &&
 				len(proposal.Action.Keys) == 0
 			if !isPureHoverMove {
-				b.journal.Record(buildJournalEntry(proposal, resolvedWin, ctrlSensitive, runtime.GOOS, completedAtMono))
+				entry := buildJournalEntry(proposal, resolvedWin, ctrlSensitive, runtime.GOOS, completedAtMono)
+				if proposal.DictationSafeInsert && entry.Reversible {
+					entry.DictationSafeInsert = true
+					if b.draining.Load() || b.stopping.Load() || !b.epochs.IsValid(proposal.Epoch) {
+						entry.Reversible = false
+						entry.InverseAction = nil
+					} else {
+						postCtx, postCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+						postProbe := domain.ActionProposal{
+							SessionID:           b.sessionID,
+							Epoch:               proposal.Epoch,
+							ObservationID:       fmt.Sprintf("dictation-post-%d", b.nowFn().UnixNano()),
+							TargetRole:          proposal.TargetRole,
+							TargetName:          proposal.TargetName,
+							NeighborFingerprint: proposal.NeighborFingerprint,
+							Action:              proposal.Action,
+						}
+						postObs, postErr := b.verifier(postCtx, postProbe)
+						postCancel()
+						if postErr == nil && postObs.ActiveWindow.SameInstance(resolvedWin) && postObs.TargetRevision > 0 &&
+							checkDictationSafeWindow(postObs.ActiveWindow, postObs.TopModalWindow) == nil {
+							entry.TargetRevision = postObs.TargetRevision
+						} else {
+							entry.TargetRevision = 0
+							entry.Reversible = false
+							entry.InverseAction = nil
+						}
+					}
+				}
+				b.journal.Record(entry)
 			}
 		case domain.OutcomeUnknown:
 			// Uncertain dispatch may have partially delivered OS input; push an irreversible barrier

@@ -2462,14 +2462,20 @@ func sendDecisionWithRetry(parentCtx context.Context, timeout, retryDelay time.D
 	return attempt()
 }
 
+type markShownFn func(ctx context.Context, req ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error)
+
 type persistentApprovalCoordinator struct {
 	mu                 sync.Mutex
 	activeChallenge    *ipc.ApprovalChallengePayload
 	sendingChallengeID string
+	shownNotifiedID    string
+	shownNotifiedEpoch uint64
 	model              *ApprovalModel
 	logger             *slog.Logger
 	send               decisionSendFn
 	sendFull           decisionSendFullFn
+	markShown          markShownFn
+	onExpiryUpdated    func(challengeID string, epoch uint64, expiresAt time.Time)
 	runOnUI            func(func())
 	showWindow         func()
 	hideWindow         func()
@@ -2484,6 +2490,8 @@ func (c *persistentApprovalCoordinator) setActive(ch ipc.ApprovalChallengePayloa
 	c.mu.Lock()
 	c.activeChallenge = &chCopy
 	c.sendingChallengeID = ""
+	c.shownNotifiedID = ""
+	c.shownNotifiedEpoch = 0
 	c.mu.Unlock()
 }
 
@@ -2494,6 +2502,10 @@ func (c *persistentApprovalCoordinator) clearIfMatches(cid string, epoch uint64)
 		if c.sendingChallengeID == cid {
 			c.sendingChallengeID = ""
 		}
+		if c.shownNotifiedID == cid && c.shownNotifiedEpoch == epoch {
+			c.shownNotifiedID = ""
+			c.shownNotifiedEpoch = 0
+		}
 	}
 	c.mu.Unlock()
 }
@@ -2502,7 +2514,83 @@ func (c *persistentApprovalCoordinator) clearAll() {
 	c.mu.Lock()
 	c.activeChallenge = nil
 	c.sendingChallengeID = ""
+	c.shownNotifiedID = ""
+	c.shownNotifiedEpoch = 0
 	c.mu.Unlock()
+}
+
+func (c *persistentApprovalCoordinator) notifyChallengeShown(parentCtx context.Context) {
+	c.mu.Lock()
+	if c.markShown == nil || c.activeChallenge == nil || c.sendingChallengeID == c.activeChallenge.ChallengeID {
+		c.mu.Unlock()
+		return
+	}
+	if c.shownNotifiedID == c.activeChallenge.ChallengeID && c.shownNotifiedEpoch == c.activeChallenge.Epoch {
+		c.mu.Unlock()
+		return
+	}
+	ch := *c.activeChallenge
+	c.shownNotifiedID = ch.ChallengeID
+	c.shownNotifiedEpoch = ch.Epoch
+	c.mu.Unlock()
+
+	go c.notifyChallengeShownSync(parentCtx, ch)
+}
+
+func (c *persistentApprovalCoordinator) notifyChallengeShownSync(parentCtx context.Context, ch ipc.ApprovalChallengePayload) {
+	c.mu.Lock()
+	fn := c.markShown
+	c.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	callCtx, callCancel := context.WithTimeout(parentCtx, pointerEdgeCallTimeout)
+	resp, err := fn(callCtx, ipc.ApprovalMarkShownRequest{
+		ChallengeID:    ch.ChallengeID,
+		ChallengeNonce: ch.ChallengeNonce,
+		Epoch:          ch.Epoch,
+	})
+	callCancel()
+	if err != nil {
+		if !isTerminalApprovalError(err) && c.logger != nil {
+			c.logger.Warn("failed to notify broker of approval mark_shown", "challenge_id", ch.ChallengeID, "epoch", ch.Epoch, "err", err)
+		}
+		return
+	}
+	if resp.ChallengeID != ch.ChallengeID || resp.ExpiresAtUnixMs <= 0 {
+		return
+	}
+	c.applyAuthoritativeExpiry(ch.ChallengeID, ch.Epoch, resp.ExpiresAtUnixMs)
+}
+
+func (c *persistentApprovalCoordinator) applyAuthoritativeExpiry(cid string, epoch uint64, expiresAtUnixMs int64) {
+	c.mu.Lock()
+	if c.activeChallenge == nil || c.activeChallenge.ChallengeID != cid || c.activeChallenge.Epoch != epoch {
+		c.mu.Unlock()
+		return
+	}
+	c.activeChallenge.ExpiresAtUnix = expiresAtUnixMs
+	runOnUI := c.runOnUI
+	onExp := c.onExpiryUpdated
+	model := c.model
+	c.mu.Unlock()
+
+	authExp := time.UnixMilli(expiresAtUnixMs)
+	if runOnUI != nil {
+		runOnUI(func() {
+			if c.matches(cid, epoch) && model != nil {
+				model.Prompt.ExpiresAt = authExp
+			}
+		})
+	} else if model != nil && c.matches(cid, epoch) {
+		model.Prompt.ExpiresAt = authExp
+	}
+	if onExp != nil {
+		onExp(cid, epoch, authExp)
+	}
 }
 
 func (c *persistentApprovalCoordinator) hasActive() bool {
@@ -2518,6 +2606,18 @@ func (c *persistentApprovalCoordinator) activeIdentity() (string, uint64, bool) 
 		return "", 0, false
 	}
 	return c.activeChallenge.ChallengeID, c.activeChallenge.Epoch, true
+}
+
+func (c *persistentApprovalCoordinator) activeExpiry(cid string, epoch uint64) (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeChallenge == nil || c.activeChallenge.ChallengeID != cid || c.activeChallenge.Epoch != epoch {
+		return time.Time{}, false
+	}
+	if c.activeChallenge.ExpiresAtUnix <= 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(c.activeChallenge.ExpiresAtUnix), true
 }
 
 func (c *persistentApprovalCoordinator) matches(cid string, epoch uint64) bool {
@@ -2847,11 +2947,65 @@ func runPersistentApprovalUI(client *ipc.Client, logger *slog.Logger) error {
 				}
 			}
 		}
+		var (
+			expMu     sync.Mutex
+			expCancel context.CancelFunc
+			expCID    string
+			expEpoch  uint64
+		)
+		scheduleExpiry := func(cid string, epoch uint64, expiresAt time.Time) {
+			expMu.Lock()
+			if expCancel != nil {
+				expCancel()
+				expCancel = nil
+			}
+			expCID = cid
+			expEpoch = epoch
+			if expiresAt.IsZero() {
+				expMu.Unlock()
+				return
+			}
+			waitCtx, waitCancel := context.WithCancel(context.Background())
+			expCancel = waitCancel
+			expMu.Unlock()
+			if ttl := time.Until(expiresAt); ttl > 0 {
+				go func(wctx context.Context, cID string, ep uint64, wait time.Duration) {
+					timer := time.NewTimer(wait)
+					defer timer.Stop()
+					select {
+					case <-client.Done():
+						return
+					case <-wctx.Done():
+						return
+					case <-timer.C:
+						coord.expireChallenge(context.Background(), cID, ep)
+					}
+				}(waitCtx, cid, epoch, ttl+25*time.Millisecond)
+			} else {
+				waitCancel()
+				go coord.expireChallenge(context.Background(), cid, epoch)
+			}
+		}
 		coord = &persistentApprovalCoordinator{
 			model:  model,
 			logger: logger,
 			send: func(ctx context.Context, payload ipc.ApprovalDecisionPayload) error {
 				return client.Call(ctx, ipc.MsgApprovalDecision, payload, nil)
+			},
+			markShown: func(ctx context.Context, req ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error) {
+				var resp ipc.ApprovalMarkShownResponse
+				if err := client.Call(ctx, ipc.MsgApprovalMarkShown, req, &resp); err != nil {
+					return ipc.ApprovalMarkShownResponse{}, err
+				}
+				return resp, nil
+			},
+			onExpiryUpdated: func(cid string, epoch uint64, expiresAt time.Time) {
+				expMu.Lock()
+				match := expCID == cid && expEpoch == epoch
+				expMu.Unlock()
+				if match && coord.matches(cid, epoch) {
+					scheduleExpiry(cid, epoch, expiresAt)
+				}
 			},
 			runOnUI: w.Update,
 			showWindow: func() {
@@ -2940,6 +3094,7 @@ func runPersistentApprovalUI(client *ipc.Client, logger *slog.Logger) error {
 		}()
 		w.OnShow(func() {
 			model.MarkShown()
+			coord.notifyChallengeShown(context.Background())
 		})
 		w.OnMove(func() {
 			if chID, epoch, ok := coord.activeIdentity(); ok && w.IsVisible() {
@@ -3048,7 +3203,17 @@ func runPersistentApprovalUI(client *ipc.Client, logger *slog.Logger) error {
 						})
 						return
 					}
-					// 2. Synchronously send real outer window bounds to broker BEFORE showing the window
+					// 2. Initialize authoritative expiry tracking BEFORE Show() so an immediate mark_shown
+					// response is never overwritten by the initial payload timestamp.
+					expMu.Lock()
+					if expCancel != nil {
+						expCancel()
+						expCancel = nil
+					}
+					expCID = chCopy.ChallengeID
+					expEpoch = chCopy.Epoch
+					expMu.Unlock()
+					// 3. Synchronously send real outer window bounds to broker BEFORE showing the window
 					// so watcher.SetApprovalWindowRect covers the exact dialog rect from the first frame.
 					if err := reportApprovalWindowBounds(context.Background(), sendBounds, chCopy.ChallengeID, chCopy.Epoch, preBounds); err != nil && !isTerminalApprovalError(err) {
 						logger.Warn("failed to report approval window bounds before show", "challenge_id", chCopy.ChallengeID, "epoch", chCopy.Epoch, "err", err)
@@ -3069,20 +3234,10 @@ func runPersistentApprovalUI(client *ipc.Client, logger *slog.Logger) error {
 						}
 					})
 					// Automatically expire challenge and notify broker fail-closed before clearing.
-					if ttl := time.Until(expiresAt); ttl > 0 {
-						go func(cid string, epoch uint64, wait time.Duration) {
-							timer := time.NewTimer(wait)
-							defer timer.Stop()
-							select {
-							case <-client.Done():
-								return
-							case <-timer.C:
-								coord.expireChallenge(context.Background(), cid, epoch)
-							}
-						}(chCopy.ChallengeID, chCopy.Epoch, ttl+25*time.Millisecond)
-					} else if !expiresAt.IsZero() {
-						go coord.expireChallenge(context.Background(), chCopy.ChallengeID, chCopy.Epoch)
+					if authExp, ok := coord.activeExpiry(chCopy.ChallengeID, chCopy.Epoch); ok {
+						expiresAt = authExp
 					}
+					scheduleExpiry(chCopy.ChallengeID, chCopy.Epoch, expiresAt)
 				case <-client.Done():
 					quitting.Store(true)
 					w.Update(func() {

@@ -8,7 +8,7 @@ import (
 
 const (
 	// OnboardingSchemaVersion is the persisted schema version for onboarding.json.
-	OnboardingSchemaVersion = 1
+	OnboardingSchemaVersion = 2
 
 	// MaxAutoTCCRestarts caps automatic macOS Screen Recording relaunches to 1 so an ungranted
 	// or denied TCC state can NEVER enter an infinite relaunch loop (Pi P1-4).
@@ -18,15 +18,41 @@ const (
 	DefaultTCCRestartExpiry = 15 * time.Minute
 )
 
-// OnboardingStep represents the 5-step M1 read-only onboarding wizard flow.
+// OnboardingStep represents the 5-step v2 onboarding wizard flow.
 type OnboardingStep string
 
 const (
-	OnboardingStepWelcome       OnboardingStep = "welcome"
-	OnboardingStepPermissions   OnboardingStep = "permissions"
-	OnboardingStepProviderSetup OnboardingStep = "provider_setup"
-	OnboardingStepPractice      OnboardingStep = "practice"
-	OnboardingStepComplete      OnboardingStep = "complete"
+	OnboardingStepWelcome     OnboardingStep = "welcome"
+	OnboardingStepConnectAI   OnboardingStep = "connect_ai"
+	OnboardingStepPermissions OnboardingStep = "permissions"
+	OnboardingStepLiveTry     OnboardingStep = "live_try"
+	OnboardingStepComplete    OnboardingStep = "complete"
+
+	// OnboardingStepProviderSetup and OnboardingStepPractice preserve existing Go symbol names
+	// across UI/config callers while resolving to the v2 step identifiers.
+	OnboardingStepProviderSetup = OnboardingStepConnectAI
+	OnboardingStepPractice      = OnboardingStepLiveTry
+
+	v1StepProviderSetup OnboardingStep = "provider_setup"
+	v1StepPractice      OnboardingStep = "practice"
+)
+
+// onboardingStepOrder is the single source of truth for v2 onboarding step progression.
+var onboardingStepOrder = []OnboardingStep{
+	OnboardingStepWelcome,
+	OnboardingStepConnectAI,
+	OnboardingStepPermissions,
+	OnboardingStepLiveTry,
+	OnboardingStepComplete,
+}
+
+// OnboardingCapability identifies the user-selected capability scope for minimal permissions.
+type OnboardingCapability string
+
+const (
+	CapabilityVoiceCard   OnboardingCapability = "voice_card"
+	CapabilityScreenGuide OnboardingCapability = "screen_guide"
+	CapabilityOperate     OnboardingCapability = "operate"
 )
 
 // PermissionSnapshot carries normalized M1-only permission statuses (Screen Recording + optional Mic).
@@ -95,17 +121,56 @@ func (s OnboardingState) Clone() OnboardingState {
 	return out
 }
 
-// ValidStep reports whether step is one of the 5 known M1 onboarding steps.
+// ValidOnboardingStep reports whether step is one of the 5 known v2 onboarding steps.
 func ValidOnboardingStep(step OnboardingStep) bool {
+	return slices.Contains(onboardingStepOrder, step)
+}
+
+// ValidOnboardingV1Step reports whether step is one of the 5 legacy v1 onboarding step values.
+func ValidOnboardingV1Step(step OnboardingStep) bool {
 	switch step {
-	case OnboardingStepWelcome, OnboardingStepPermissions, OnboardingStepProviderSetup, OnboardingStepPractice, OnboardingStepComplete:
+	case OnboardingStepWelcome, OnboardingStepPermissions, v1StepProviderSetup, v1StepPractice, OnboardingStepComplete:
 		return true
 	default:
 		return false
 	}
 }
 
-// OnboardingMachine is a pure-Go state machine governing M1 onboarding steps, bounded macOS TCC
+func onboardingStepIndex(step OnboardingStep) int {
+	return slices.Index(onboardingStepOrder, step)
+}
+
+// MigrateOnboardingV1ToV2 losslessly converts a persisted v1 OnboardingState to v2.
+// Completed states always map to Complete; in-progress states preserve TCC restart state,
+// sandboxes, provider_skipped, and cumulative funnel counters while mapping v1 step IDs.
+func MigrateOnboardingV1ToV2(v1 OnboardingState) OnboardingState {
+	out := v1.Clone()
+	out.SchemaVersion = OnboardingSchemaVersion
+	if out.TCCRestartCount < 0 {
+		out.TCCRestartCount = 0
+	}
+	if out.Completed {
+		out.Step = OnboardingStepComplete
+		return out
+	}
+	switch v1.Step {
+	case OnboardingStepWelcome:
+		out.Step = OnboardingStepWelcome
+	case OnboardingStepPermissions:
+		out.Step = OnboardingStepPermissions
+	case v1StepProviderSetup, OnboardingStepConnectAI:
+		out.Step = OnboardingStepConnectAI
+	case v1StepPractice, OnboardingStepLiveTry:
+		out.Step = OnboardingStepLiveTry
+	case OnboardingStepComplete:
+		out.Step = OnboardingStepComplete
+	default:
+		out.Step = OnboardingStepWelcome
+	}
+	return out
+}
+
+// OnboardingMachine is a pure-Go state machine governing onboarding steps, bounded macOS TCC
 // restart recovery, and offline sandbox completion tracking.
 type OnboardingMachine struct {
 	state  OnboardingState
@@ -113,13 +178,16 @@ type OnboardingMachine struct {
 	nowFn  func() time.Time
 }
 
-// NewOnboardingMachine creates a pure-Go OnboardingMachine from initial state (normalized safely).
+// NewOnboardingMachine creates a pure-Go OnboardingMachine from initial state (migrating valid v1
+// states to v2 and normalizing invalid states safely).
 func NewOnboardingMachine(initial OnboardingState, nowFn func() time.Time) *OnboardingMachine {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	st := initial.Clone()
-	if st.SchemaVersion != OnboardingSchemaVersion || !ValidOnboardingStep(st.Step) {
+	if st.SchemaVersion == 1 && ValidOnboardingV1Step(st.Step) {
+		st = MigrateOnboardingV1ToV2(st)
+	} else if st.SchemaVersion != OnboardingSchemaVersion || !ValidOnboardingStep(st.Step) {
 		st = DefaultOnboardingState()
 	}
 	if st.TCCRestartCount < 0 {
@@ -142,10 +210,10 @@ func (m *OnboardingMachine) MarkShown() {
 	m.state.Funnel.ShownCount++
 }
 
-// AdvanceFromWelcome moves from Welcome to Permissions.
+// AdvanceFromWelcome moves from Welcome to ConnectAI (OnboardingStepProviderSetup).
 func (m *OnboardingMachine) AdvanceFromWelcome() OnboardingStep {
 	if m.state.Step == OnboardingStepWelcome {
-		m.state.Step = OnboardingStepPermissions
+		m.state.Step = OnboardingStepConnectAI
 		m.state.Funnel.StepTransitions++
 	}
 	return m.state.Step
@@ -199,20 +267,10 @@ func (m *OnboardingMachine) BeginManualTCCRestart(goos string) bool {
 	return true
 }
 
-// GoBack transitions cleanly to the previous onboarding step when possible (Audit P1-6).
+// GoBack transitions cleanly to the previous onboarding step in onboardingStepOrder when possible (Audit P1-6).
 func (m *OnboardingMachine) GoBack() OnboardingStep {
-	switch m.state.Step {
-	case OnboardingStepPermissions:
-		m.state.Step = OnboardingStepWelcome
-		m.state.Funnel.StepTransitions++
-	case OnboardingStepProviderSetup:
-		m.state.Step = OnboardingStepPermissions
-		m.state.Funnel.StepTransitions++
-	case OnboardingStepPractice:
-		m.state.Step = OnboardingStepProviderSetup
-		m.state.Funnel.StepTransitions++
-	case OnboardingStepComplete:
-		m.state.Step = OnboardingStepPractice
+	if idx := onboardingStepIndex(m.state.Step); idx > 0 {
+		m.state.Step = onboardingStepOrder[idx-1]
 		m.state.Funnel.StepTransitions++
 	}
 	return m.state.Step
@@ -228,7 +286,8 @@ func (m *OnboardingMachine) RollbackState(prev OnboardingState) {
 // Hard security invariants (Pi P1-4):
 //   - Non-darwin platforms strictly ignore afterTCCFlag and clear any stale PendingTCCRestart.
 //   - afterTCCFlag ONLY selects UI resume positioning; it NEVER grants or infers Screen Recording access.
-//   - PendingTCCRestart is consumed (cleared) immediately on startup so stale flags cannot replay.
+//   - PendingTCCRestart is consumed (cleared) immediately on startup so stale flags cannot replay,
+//     while TCCRestartCount and TCCRestartRequestedAtUnix are preserved for retry-cap and audit state.
 //   - Expired markers (> DefaultTCCRestartExpiry) are cleared cleanly without granting anything.
 func (m *OnboardingMachine) ApplyStartupResume(goos string, afterTCCFlag bool, perms PermissionSnapshot) (resumed bool, issue *Issue) {
 	isDarwin := strings.ToLower(strings.TrimSpace(goos)) == "darwin"
@@ -237,7 +296,6 @@ func (m *OnboardingMachine) ApplyStartupResume(goos string, afterTCCFlag bool, p
 
 	// Always consume pending restart marker on startup (idempotent consumption).
 	m.state.PendingTCCRestart = false
-	m.state.TCCRestartRequestedAtUnix = 0
 
 	if !isDarwin {
 		return false, nil
@@ -247,20 +305,24 @@ func (m *OnboardingMachine) ApplyStartupResume(goos string, afterTCCFlag bool, p
 		return false, nil
 	}
 
-	// Reject expired pending restart markers cleanly.
-	if wasPending && reqUnix > 0 {
+	// Reject missing-timestamp or expired pending restart markers cleanly even if afterTCCFlag is set.
+	if wasPending {
+		if reqUnix <= 0 {
+			return false, nil
+		}
 		age := m.nowFn().UTC().Sub(time.Unix(reqUnix, 0).UTC())
 		if age < 0 || age > m.expiry {
-			if !afterTCCFlag {
-				return false, nil
-			}
+			return false, nil
 		}
 	}
 
 	// Sole authority for permission status is perms (from CheckM1Permission), NEVER afterTCCFlag!
 	if perms.ScreenGranted() {
-		if m.state.Step == OnboardingStepWelcome || m.state.Step == OnboardingStepPermissions {
-			m.state.Step = OnboardingStepProviderSetup
+		if m.state.Step == OnboardingStepPermissions {
+			m.state.Step = OnboardingStepLiveTry
+			m.state.Funnel.StepTransitions++
+		} else if m.state.Step == OnboardingStepWelcome {
+			m.state.Step = OnboardingStepConnectAI
 			m.state.Funnel.StepTransitions++
 		}
 		return true, nil
@@ -273,8 +335,34 @@ func (m *OnboardingMachine) ApplyStartupResume(goos string, afterTCCFlag bool, p
 	return true, &iss
 }
 
+// AdvanceFromPermissionsForCapability advances from Permissions to LiveTry when the minimum
+// permission required by cap is satisfied.
+//   - CapabilityVoiceCard requires Microphone access (never blocked by Screen Recording).
+//   - CapabilityScreenGuide and CapabilityOperate require Screen Recording access
+//     (execution permissions for Operate are managed separately via dive-launcher).
+func (m *OnboardingMachine) AdvanceFromPermissionsForCapability(perms PermissionSnapshot, cap OnboardingCapability) (OnboardingStep, bool) {
+	switch cap {
+	case CapabilityVoiceCard:
+		if perms.MicGranted() {
+			m.state.Step = OnboardingStepLiveTry
+			m.state.Funnel.StepTransitions++
+			return m.state.Step, true
+		}
+		return m.state.Step, false
+	case CapabilityScreenGuide, CapabilityOperate:
+		if perms.ScreenGranted() {
+			m.state.Step = OnboardingStepLiveTry
+			m.state.Funnel.StepTransitions++
+			return m.state.Step, true
+		}
+		return m.state.Step, false
+	default:
+		return m.state.Step, false
+	}
+}
+
 // AdvanceFromPermissions checks authoritative M1 permissions (Screen Recording + optional Mic).
-//   - If allowOfflineSkip is true, allows advancing straight to Practice without Screen Recording.
+//   - If allowOfflineSkip is true, allows advancing straight to LiveTry without Screen Recording.
 //   - If Screen Recording is denied/not_determined, stays on Permissions and returns IssueScreenPermissionRequired
 //     (or IssueScreenPermissionRestartNeeded on darwin when userGuidedToSettings && TCCRestartCount < MaxAutoTCCRestarts).
 //   - Microphone denial NEVER blocks onboarding; it returns ok=true with an advisory IssueMicPermissionDenied.
@@ -285,7 +373,7 @@ func (m *OnboardingMachine) AdvanceFromPermissions(
 	allowOfflineSkip bool,
 ) (ok bool, advisory *Issue) {
 	if allowOfflineSkip {
-		m.state.Step = OnboardingStepProviderSetup
+		m.state.Step = OnboardingStepLiveTry
 		m.state.Funnel.StepTransitions++
 		return true, nil
 	}
@@ -298,7 +386,7 @@ func (m *OnboardingMachine) AdvanceFromPermissions(
 		return false, &iss
 	}
 
-	m.state.Step = OnboardingStepProviderSetup
+	m.state.Step = OnboardingStepLiveTry
 	m.state.Funnel.StepTransitions++
 	if !perms.MicGranted() {
 		iss := NewIssue(IssueMicPermissionDenied)
@@ -307,13 +395,13 @@ func (m *OnboardingMachine) AdvanceFromPermissions(
 	return true, nil
 }
 
-// AdvanceFromProviderSetup progresses to Practice, recording whether the user skipped cloud BYOK setup.
+// AdvanceFromProviderSetup progresses from ConnectAI to Permissions, recording whether the user skipped cloud BYOK setup.
 func (m *OnboardingMachine) AdvanceFromProviderSetup(skipped bool) OnboardingStep {
 	m.state.ProviderSkipped = skipped
 	if skipped {
 		m.state.Funnel.ProviderSkippedCount++
 	}
-	m.state.Step = OnboardingStepPractice
+	m.state.Step = OnboardingStepPermissions
 	m.state.Funnel.StepTransitions++
 	return m.state.Step
 }

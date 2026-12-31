@@ -477,6 +477,13 @@ func axRectContainsWithMargin(r domain.Rect, x, y, margin float64) bool {
 		y >= r.Y-margin && y <= r.Y+r.Height+margin
 }
 
+const (
+	macPasteboardTransientType          = "org.nspasteboard.TransientType"
+	macPasteboardConcealedType          = "org.nspasteboard.ConcealedType"
+	winClipboardExcludeMonitorFormat    = "ExcludeClipboardContentFromMonitorProcessing"
+	winClipboardCanIncludeHistoryFormat = "CanIncludeInClipboardHistory"
+)
+
 func isPlainTextPasteboardType(ut string) bool {
 	switch strings.TrimSpace(ut) {
 	case "public.utf8-plain-text", "NSStringPboardType":

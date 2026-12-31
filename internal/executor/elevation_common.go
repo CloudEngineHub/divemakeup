@@ -41,6 +41,12 @@ type ElevationDiagnosis struct {
 	ProbeErr  error
 }
 
+// IntegrityInfo holds a read-only Windows TokenIntegrityLevel mandatory label RID probe result.
+type IntegrityInfo struct {
+	RID   uint32
+	Known bool
+}
+
 // ClassifyFocusFailure converts a failed focus_window attempt plus conservative elevation
 // diagnostics into a structured error. Wraps ErrTargetElevatedUIPI ONLY when the target is
 // confirmed elevated and the current process is confirmed non-elevated.

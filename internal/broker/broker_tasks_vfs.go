@@ -661,6 +661,8 @@ func classifyBrokerError(err error, quietRem time.Duration) (code string, retryA
 			return domain.ErrCodeObservationStale, 0
 		}
 		return domain.ErrCodeApprovalExpired, 0
+	case errors.Is(err, ErrDictationFallbackCard):
+		return domain.ErrCodeDictationFallbackCard, 0
 	case errors.Is(err, ErrObserveTokenRedacted),
 		errors.Is(err, privacy.ErrCaptureBlockedSensitive),
 		errors.Is(err, privacy.ErrSelfPollutedCapture):

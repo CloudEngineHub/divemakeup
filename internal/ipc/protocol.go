@@ -629,26 +629,64 @@ type UserIntentRequest struct {
 	PointerX            float64                  `json:"pointer_x,omitempty"`
 	PointerY            float64                  `json:"pointer_y,omitempty"`
 	RedInk              *domain.RedInkAnnotation `json:"red_ink,omitempty"`
+	InsertText          string                   `json:"insert_text,omitempty"`
+	AllowMultiline      bool                     `json:"allow_multiline,omitempty"`
+}
+
+// PKCEStatusPayload reports sanitized OpenRouter OAuth PKCE progress without ever exposing
+// authorization codes, PKCE verifiers, or exchanged API keys over RoleUI IPC.
+type PKCEStatusPayload struct {
+	Status    string `json:"status"` // "idle" | "waiting" | "authorized" | "failed" | "cancelled"
+	AuthURL   string `json:"auth_url,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// DictationInsertResultPayload reports the outcome of a controlled dictation text insertion.
+type DictationInsertResultPayload struct {
+	Status        string `json:"status"` // "inserted" | "fallback_card" | "failed"
+	ErrorCode     string `json:"error_code,omitempty"`
+	Detail        string `json:"detail,omitempty"`
+	ActionID      string `json:"action_id,omitempty"`
+	InsertedRunes int    `json:"inserted_runes,omitempty"`
+}
+
+// ApprovalMarkShownRequest notifies SafetyBroker (exclusively from RoleApproval) when an
+// approval challenge window actually becomes visible so the broker may apply a single
+// monotonic floor extension without exceeding proposal.Deadline.
+type ApprovalMarkShownRequest struct {
+	ChallengeID    string `json:"challenge_id"`
+	ChallengeNonce string `json:"challenge_nonce"`
+	Epoch          uint64 `json:"epoch"`
+}
+
+// ApprovalMarkShownResponse returns the broker-authoritative expiration timestamp.
+type ApprovalMarkShownResponse struct {
+	ChallengeID     string `json:"challenge_id"`
+	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
+	Extended        bool   `json:"extended"`
 }
 
 // UserIntentResponse reports launcher mode, optional freshly provisioned RoleUI broker ticket,
 // optional managed local LLM/STT engine status, window lock state, and optional controlled-execution task status.
 type UserIntentResponse struct {
-	Mode              string                 `json:"mode"` // "tutor" | "controlled_exec"
-	LauncherExePath   string                 `json:"launcher_exe_path,omitempty"`
-	BrokerTicketPath  string                 `json:"broker_ticket_path,omitempty"`
-	ApprovalPID       int                    `json:"approval_pid,omitempty"`
-	BrokerReady       bool                   `json:"broker_ready"`
-	ApprovalTier      string                 `json:"approval_tier,omitempty"`
-	WindowLockEnabled bool                   `json:"window_lock_enabled,omitempty"`
-	LockedWindowID    string                 `json:"locked_window_id,omitempty"`
-	LockedAppLabel    string                 `json:"locked_app_label,omitempty"`
-	LastErrorCode     string                 `json:"last_error_code,omitempty"`
-	Detail            string                 `json:"detail,omitempty"`
-	LocalLLM          *LocalLLMStatusPayload `json:"local_llm,omitempty"`
-	LocalSTT          *LocalSTTStatusPayload `json:"local_stt,omitempty"`
-	ExecTask          *ExecTaskStatusPayload `json:"exec_task,omitempty"`
-	UndoResult        *UndoActionResponse    `json:"undo_result,omitempty"`
+	Mode              string                        `json:"mode"` // "tutor" | "controlled_exec"
+	LauncherExePath   string                        `json:"launcher_exe_path,omitempty"`
+	BrokerTicketPath  string                        `json:"broker_ticket_path,omitempty"`
+	ApprovalPID       int                           `json:"approval_pid,omitempty"`
+	BrokerReady       bool                          `json:"broker_ready"`
+	ApprovalTier      string                        `json:"approval_tier,omitempty"`
+	WindowLockEnabled bool                          `json:"window_lock_enabled,omitempty"`
+	LockedWindowID    string                        `json:"locked_window_id,omitempty"`
+	LockedAppLabel    string                        `json:"locked_app_label,omitempty"`
+	LastErrorCode     string                        `json:"last_error_code,omitempty"`
+	Detail            string                        `json:"detail,omitempty"`
+	LocalLLM          *LocalLLMStatusPayload        `json:"local_llm,omitempty"`
+	LocalSTT          *LocalSTTStatusPayload        `json:"local_stt,omitempty"`
+	ExecTask          *ExecTaskStatusPayload        `json:"exec_task,omitempty"`
+	UndoResult        *UndoActionResponse           `json:"undo_result,omitempty"`
+	PKCE              *PKCEStatusPayload            `json:"pkce,omitempty"`
+	DictationInsert   *DictationInsertResultPayload `json:"dictation_insert,omitempty"`
 }
 
 // CLIBridgeRequest carries one bounded read-only CLI subscription bridge command (v0.7.0).

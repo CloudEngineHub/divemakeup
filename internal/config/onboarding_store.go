@@ -64,8 +64,11 @@ func NewOnboardingStore(path string) (*OnboardingStore, error) {
 // Path returns the resolved onboarding.json file path.
 func (s *OnboardingStore) Path() string { return s.path }
 
-// Load reads and strictly validates onboarding.json. Missing, oversized, or corrupted files
-// fail safely back to control.DefaultOnboardingState() (quarantining corrupt files without crashing).
+// Load reads and strictly validates onboarding.json. Missing files return defaults.
+// Legacy v1 files are losslessly migrated to v2 and persisted atomically best-effort.
+// Forward schema versions (> control.OnboardingSchemaVersion) return ErrUnsupportedSchemaVersion
+// without quarantining or modifying the file. Oversized, secret-leaking, or malformed files
+// quarantine safely and reset to control.DefaultOnboardingState().
 func (s *OnboardingStore) Load() (control.OnboardingState, bool, error) {
 	mu := lockForPath(s.path)
 	mu.Lock()
@@ -83,10 +86,17 @@ func (s *OnboardingStore) Load() (control.OnboardingState, bool, error) {
 		return control.DefaultOnboardingState(), false, fmt.Errorf("config: read onboarding state: %w", err)
 	}
 
-	st, parseErr := parseOnboardingJSON(raw)
+	st, migrated, parseErr := parseOnboardingJSON(raw)
 	if parseErr != nil {
+		if errors.Is(parseErr, ErrUnsupportedSchemaVersion) {
+			// Non-destructive forward-version read-only fallback.
+			return control.DefaultOnboardingState(), false, ErrUnsupportedSchemaVersion
+		}
 		s.quarantineCorruptOnboardingLocked(origInfo)
 		return control.DefaultOnboardingState(), true, nil
+	}
+	if migrated && s.sameFileLocked(origInfo) {
+		_ = s.saveLocked(st)
 	}
 	return st, false, nil
 }
@@ -107,6 +117,13 @@ func (s *OnboardingStore) Save(st control.OnboardingState) error {
 		return fmt.Errorf("%w: too many completed_sandboxes entries", ErrInvalidConfig)
 	}
 
+	mu := lockForPath(s.path)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.saveLocked(clean)
+}
+
+func (s *OnboardingStore) saveLocked(clean control.OnboardingState) error {
 	data, err := json.MarshalIndent(clean, "", "  ")
 	if err != nil {
 		return fmt.Errorf("config: marshal onboarding state: %w", err)
@@ -115,10 +132,6 @@ func (s *OnboardingStore) Save(st control.OnboardingState) error {
 	if len(data) > maxOnboardingBytes {
 		return fmt.Errorf("%w: onboarding state exceeds %d byte limit", ErrInvalidConfig, maxOnboardingBytes)
 	}
-
-	mu := lockForPath(s.path)
-	mu.Lock()
-	defer mu.Unlock()
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -161,44 +174,79 @@ func (s *OnboardingStore) Save(st control.OnboardingState) error {
 	return nil
 }
 
-func parseOnboardingJSON(raw []byte) (control.OnboardingState, error) {
+func parseOnboardingJSON(raw []byte) (st control.OnboardingState, migrated bool, err error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return control.OnboardingState{}, errors.New("empty onboarding json")
+		return control.OnboardingState{}, false, errors.New("empty onboarding json")
 	}
 	var generic any
 	if err := json.Unmarshal(raw, &generic); err != nil {
-		return control.OnboardingState{}, errors.New("malformed onboarding json")
+		return control.OnboardingState{}, false, errors.New("malformed onboarding json")
 	}
 	if hasForbiddenSecretKey(generic) {
-		return control.OnboardingState{}, ErrInlineSecretForbidden
+		return control.OnboardingState{}, false, ErrInlineSecretForbidden
 	}
 
-	st := control.DefaultOnboardingState()
+	// Probe schema_version without DisallowUnknownFields so forward schemas are preserved untouched.
+	var probe struct {
+		SchemaVersion *int `json:"schema_version"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil || probe.SchemaVersion == nil {
+		return control.OnboardingState{}, false, errors.New("missing onboarding schema_version")
+	}
+	if *probe.SchemaVersion > control.OnboardingSchemaVersion {
+		return control.OnboardingState{}, false, ErrUnsupportedSchemaVersion
+	}
+
+	if *probe.SchemaVersion == 1 {
+		v1 := control.DefaultOnboardingState()
+		v1.SchemaVersion = 0
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&v1); err != nil {
+			return control.OnboardingState{}, false, errors.New("onboarding v1 schema mismatch")
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return control.OnboardingState{}, false, errors.New("trailing onboarding json")
+		}
+		if v1.SchemaVersion != 1 || !control.ValidOnboardingV1Step(v1.Step) || v1.TCCRestartCount < 0 || len(v1.CompletedSandboxes) > 16 {
+			return control.OnboardingState{}, false, ErrInvalidConfig
+		}
+		return control.MigrateOnboardingV1ToV2(v1), true, nil
+	}
+
+	if *probe.SchemaVersion != control.OnboardingSchemaVersion {
+		return control.OnboardingState{}, false, errors.New("invalid onboarding schema_version")
+	}
+
+	st = control.DefaultOnboardingState()
 	st.SchemaVersion = 0
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&st); err != nil {
-		return control.OnboardingState{}, errors.New("onboarding schema mismatch")
+		return control.OnboardingState{}, false, errors.New("onboarding schema mismatch")
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return control.OnboardingState{}, errors.New("trailing onboarding json")
+		return control.OnboardingState{}, false, errors.New("trailing onboarding json")
 	}
-	if st.SchemaVersion != control.OnboardingSchemaVersion {
-		return control.OnboardingState{}, ErrUnsupportedSchemaVersion
+	if st.SchemaVersion != control.OnboardingSchemaVersion || !control.ValidOnboardingStep(st.Step) || st.TCCRestartCount < 0 || len(st.CompletedSandboxes) > 16 {
+		return control.OnboardingState{}, false, ErrInvalidConfig
 	}
-	if !control.ValidOnboardingStep(st.Step) || st.TCCRestartCount < 0 || len(st.CompletedSandboxes) > 16 {
-		return control.OnboardingState{}, ErrInvalidConfig
+	return st.Clone(), false, nil
+}
+
+func (s *OnboardingStore) sameFileLocked(origInfo os.FileInfo) bool {
+	if origInfo == nil {
+		return true
 	}
-	return st.Clone(), nil
+	curInfo, statErr := os.Stat(s.path)
+	return statErr == nil && os.SameFile(origInfo, curInfo)
 }
 
 func (s *OnboardingStore) quarantineCorruptOnboardingLocked(origInfo os.FileInfo) {
-	if origInfo != nil {
-		curInfo, statErr := os.Stat(s.path)
-		if statErr != nil || !os.SameFile(origInfo, curInfo) {
-			return
-		}
+	if !s.sameFileLocked(origInfo) {
+		return
 	}
 	backup := fmt.Sprintf("%s.corrupt.%d", s.path, s.nowFn().UTC().UnixNano())
 	if err := os.Rename(s.path, backup); err == nil {

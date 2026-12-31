@@ -450,6 +450,7 @@ func (o *Orchestrator) enableExecutionLocked(ctx context.Context, tier string) (
 	hb, err = brokerhost.Start(context.Background(), brokerhost.HostedConfig{
 		SocketPath:                  o.brokerSocket,
 		DBPath:                      o.dbPath,
+		NotesDataDir:                o.notesDataDir,
 		SessionID:                   sessionID,
 		LedgerSnapshotPath:          ledgerPath,
 		ConfigPath:                  brokerCustomCfg,
@@ -1115,6 +1116,9 @@ func (o *Orchestrator) Close(ctx context.Context) error {
 	o.mu.Unlock()
 
 	errExec := o.disableExecutionLocked(ctx, 0, "launcher shutdown")
+	if o.pkce != nil {
+		o.pkce.Close()
+	}
 	o.closeCLIBridge()
 	var errLocal error
 	if o.localLLM != nil {

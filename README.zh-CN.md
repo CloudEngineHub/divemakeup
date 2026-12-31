@@ -180,9 +180,9 @@ make bench
 make visual-offline
 
 # 本地复现安装包构建
-VERSION=0.11.2 ARCH=arm64 ./scripts/package_macos.sh
-VERSION=0.11.2 ARCH=amd64 ./scripts/package_windows.sh
-VERSION=0.11.2 ARCH=amd64 ./scripts/package_linux.sh
+VERSION=0.12.0 ARCH=arm64 ./scripts/package_macos.sh
+VERSION=0.12.0 ARCH=amd64 ./scripts/package_windows.sh
+VERSION=0.12.0 ARCH=amd64 ./scripts/package_linux.sh
 ```
 
 </details>

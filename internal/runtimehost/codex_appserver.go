@@ -688,7 +688,7 @@ func (s *codexSession) initialize(ctx context.Context, lineCh <-chan lineReadRes
 	if _, err := s.call(ctx, lineCh, "initialize", map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "dive-makeup",
-			"version": "0.11.2",
+			"version": "0.12.0",
 		},
 	}); err != nil {
 		return err

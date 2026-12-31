@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { appName, siteUrl } from './shared';
 import {
   SITE_LOCALE_META,
+  getDownloadAlternates,
   getPrivacyAlternates,
   getSkillDetailAlternates,
   getSkillDetailHref,
@@ -9,9 +10,53 @@ import {
   getSupportAlternates,
   type SiteLocale,
 } from './site-locales';
+import { DOWNLOAD_COPY } from './download-i18n';
 import { PRIVACY_POLICY_COPY } from './privacy-content';
 import { SUPPORT_PAGE_COPY } from './support-content';
 import { SKILLS_UI_COPY, getLocalizedSkillDetail } from './skills-registry';
+
+export function buildDownloadMetadata(locale: SiteLocale): Metadata {
+  const meta = SITE_LOCALE_META[locale];
+  const copy = DOWNLOAD_COPY[locale];
+  const canonicalPath = meta.downloadHref;
+  const canonicalUrl = `${siteUrl}${canonicalPath}`;
+  const ogLang = meta.docsLocale;
+
+  return {
+    metadataBase: new URL(siteUrl),
+    title: {
+      absolute: copy.metaTitle,
+    },
+    description: copy.metaDescription,
+    applicationName: appName,
+    openGraph: {
+      type: 'website',
+      siteName: appName,
+      locale: meta.bcp47.replace('-', '_'),
+      title: copy.metaTitle,
+      description: copy.metaDescription,
+      url: canonicalUrl,
+      images: [
+        {
+          url: `/og/site/${ogLang}/image.png`,
+          width: 1200,
+          height: 630,
+          alt: copy.metaTitle,
+        },
+      ],
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title: copy.metaTitle,
+      description: copy.metaDescription,
+      images: [`/og/site/${ogLang}/image.png`],
+    },
+    alternates: {
+      canonical: canonicalPath,
+      languages: getDownloadAlternates(),
+    },
+  };
+}
 
 export function buildPrivacyMetadata(locale: SiteLocale): Metadata {
   const meta = SITE_LOCALE_META[locale];

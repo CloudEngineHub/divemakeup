@@ -1,13 +1,566 @@
 package ui
 
 import (
+	"context"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/config"
+	"github.com/web-casa/divemakeup/internal/uiclient"
 )
+
+const (
+	openRouterKeysPageURL     = "https://openrouter.ai/settings/keys"
+	openRouterPKCEPollEvery   = 800 * time.Millisecond
+	openRouterPKCEPollTimeout = 185 * time.Second
+)
+
+// pkceStatusView keeps OpenRouter OAuth PKCE status inside internal/ui without importing internal/ipc.
+type pkceStatusView struct {
+	Status    string
+	AuthURL   string
+	ErrorCode string
+	Detail    string
+}
+
+type openRouterPKCEBridge struct {
+	Start  func(ctx context.Context) (pkceStatusView, error)
+	Poll   func(ctx context.Context) (pkceStatusView, error)
+	Cancel func(ctx context.Context) (pkceStatusView, error)
+}
+
+var (
+	activeLauncherClientGetter atomic.Value // stores func() *uiclient.LauncherClient
+	settingsPKCEControllersMu  sync.Mutex
+	settingsPKCEControllers    = map[*SettingsState]*openRouterPKCEController{}
+)
+
+func registerActiveLauncherClientGetter(fn func() *uiclient.LauncherClient) {
+	if fn == nil {
+		activeLauncherClientGetter.Store((func() *uiclient.LauncherClient)(nil))
+		return
+	}
+	activeLauncherClientGetter.Store(fn)
+}
+
+func currentLauncherPKCEBridge() *openRouterPKCEBridge {
+	if buildflags.IsStoreBuild() {
+		return nil
+	}
+	fn, ok := activeLauncherClientGetter.Load().(func() *uiclient.LauncherClient)
+	if !ok || fn == nil {
+		return nil
+	}
+	lc := fn()
+	if lc == nil {
+		return nil
+	}
+	return newLauncherPKCEBridge(lc)
+}
+
+func newLauncherPKCEBridge(lc *uiclient.LauncherClient) *openRouterPKCEBridge {
+	if lc == nil || buildflags.IsStoreBuild() {
+		return nil
+	}
+	return &openRouterPKCEBridge{
+		Start: func(ctx context.Context) (pkceStatusView, error) {
+			st, err := lc.StartOpenRouterPKCE(ctx)
+			return pkceStatusView{Status: st.Status, AuthURL: st.AuthURL, ErrorCode: st.ErrorCode, Detail: st.Detail}, err
+		},
+		Poll: func(ctx context.Context) (pkceStatusView, error) {
+			st, err := lc.PollOpenRouterPKCE(ctx)
+			return pkceStatusView{Status: st.Status, AuthURL: st.AuthURL, ErrorCode: st.ErrorCode, Detail: st.Detail}, err
+		},
+		Cancel: func(ctx context.Context) (pkceStatusView, error) {
+			st, err := lc.CancelOpenRouterPKCE(ctx)
+			return pkceStatusView{Status: st.Status, AuthURL: st.AuthURL, ErrorCode: st.ErrorCode, Detail: st.Detail}, err
+		},
+	}
+}
+
+func isAllowedOpenRouterAuthURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "openrouter.ai"
+}
+
+func isPKCESuccessStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "authorized", "succeeded":
+		return true
+	default:
+		return false
+	}
+}
+
+type openRouterPKCEController struct {
+	Status       *ui.Signal[string]
+	AuthURL      *ui.Signal[string]
+	Detail       *ui.Signal[string]
+	Busy         *ui.Signal[bool]
+	pollInterval time.Duration
+	pollTimeout  time.Duration
+	bridgeFn     func() *openRouterPKCEBridge
+	onSuccess    func()
+
+	mu     sync.Mutex
+	gen    uint64
+	cancel context.CancelFunc
+}
+
+func newOpenRouterPKCEController(bridgeFn func() *openRouterPKCEBridge, onSuccess func()) *openRouterPKCEController {
+	return &openRouterPKCEController{
+		Status:       ui.NewSignal("idle"),
+		AuthURL:      ui.NewSignal(""),
+		Detail:       ui.NewSignal(""),
+		Busy:         ui.NewSignal(false),
+		pollInterval: openRouterPKCEPollEvery,
+		pollTimeout:  openRouterPKCEPollTimeout,
+		bridgeFn:     bridgeFn,
+		onSuccess:    onSuccess,
+	}
+}
+
+func (c *openRouterPKCEController) currentBridge() *openRouterPKCEBridge {
+	if c == nil || c.bridgeFn == nil {
+		return nil
+	}
+	return c.bridgeFn()
+}
+
+func (c *openRouterPKCEController) Start(ctx *ui.Context, lang Language, openURL func(string)) {
+	if c == nil {
+		return
+	}
+	br := c.currentBridge()
+	if br == nil || br.Start == nil {
+		if openURL != nil {
+			openURL(openRouterKeysPageURL)
+		} else if ctx != nil {
+			ctx.OpenURL(openRouterKeysPageURL)
+		}
+		return
+	}
+	c.mu.Lock()
+	if c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
+	}
+	c.gen++
+	myGen := c.gen
+	pollTimeout := c.pollTimeout
+	if pollTimeout <= 0 {
+		pollTimeout = openRouterPKCEPollTimeout
+	}
+	pollEvery := c.pollInterval
+	if pollEvery <= 0 {
+		pollEvery = openRouterPKCEPollEvery
+	}
+	bgCtx, cancel := context.WithTimeout(context.Background(), pollTimeout)
+	c.cancel = cancel
+	c.mu.Unlock()
+
+	post := func(fn func()) {
+		if ctx != nil {
+			ctx.Post(fn)
+			return
+		}
+		fn()
+	}
+	post(func() {
+		c.Busy.Set(true)
+		c.Status.Set("waiting")
+		c.AuthURL.Set("")
+		c.Detail.Set(waveB2Label(lang, "pkce_waiting"))
+	})
+
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			if c.gen == myGen {
+				c.cancel = nil
+			}
+			c.mu.Unlock()
+			cancel()
+		}()
+		startCtx, startCancel := context.WithTimeout(bgCtx, 10*time.Second)
+		st, err := br.Start(startCtx)
+		startCancel()
+		if !c.isGenCurrent(myGen) {
+			return
+		}
+		if err != nil || strings.EqualFold(st.Status, "failed") {
+			detail := strings.TrimSpace(st.Detail)
+			if detail == "" {
+				detail = waveB2Label(lang, "pkce_failed")
+			}
+			post(func() {
+				if !c.isGenCurrent(myGen) {
+					return
+				}
+				c.Busy.Set(false)
+				c.Status.Set("failed")
+				c.Detail.Set(detail)
+			})
+			return
+		}
+		if isPKCESuccessStatus(st.Status) {
+			post(func() {
+				if !c.isGenCurrent(myGen) {
+					return
+				}
+				c.Busy.Set(false)
+				c.Status.Set("authorized")
+				c.AuthURL.Set("")
+				c.Detail.Set(waveB2Label(lang, "pkce_connected"))
+				if c.onSuccess != nil {
+					c.onSuccess()
+				}
+			})
+			return
+		}
+		validAuth := ""
+		if isAllowedOpenRouterAuthURL(st.AuthURL) {
+			validAuth = strings.TrimSpace(st.AuthURL)
+		}
+		post(func() {
+			if !c.isGenCurrent(myGen) {
+				return
+			}
+			c.AuthURL.Set(validAuth)
+			if strings.TrimSpace(st.Detail) != "" {
+				c.Detail.Set(st.Detail)
+			}
+		})
+		if br.Poll == nil {
+			return
+		}
+		ticker := time.NewTicker(pollEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				if !c.isGenCurrent(myGen) {
+					return
+				}
+				post(func() {
+					if !c.isGenCurrent(myGen) {
+						return
+					}
+					c.Busy.Set(false)
+					c.Status.Set("failed")
+					c.Detail.Set(waveB2Label(lang, "pkce_failed"))
+				})
+				return
+			case <-ticker.C:
+				pollCtx, pollCancel := context.WithTimeout(bgCtx, 5*time.Second)
+				pst, perr := br.Poll(pollCtx)
+				pollCancel()
+				if !c.isGenCurrent(myGen) {
+					return
+				}
+				if perr != nil {
+					continue
+				}
+				switch {
+				case isPKCESuccessStatus(pst.Status):
+					post(func() {
+						if !c.isGenCurrent(myGen) {
+							return
+						}
+						c.Busy.Set(false)
+						c.Status.Set("authorized")
+						c.AuthURL.Set("")
+						c.Detail.Set(waveB2Label(lang, "pkce_connected"))
+						if c.onSuccess != nil {
+							c.onSuccess()
+						}
+					})
+					return
+				case strings.EqualFold(pst.Status, "failed"):
+					detail := strings.TrimSpace(pst.Detail)
+					if detail == "" {
+						detail = waveB2Label(lang, "pkce_failed")
+					}
+					post(func() {
+						if !c.isGenCurrent(myGen) {
+							return
+						}
+						c.Busy.Set(false)
+						c.Status.Set("failed")
+						c.Detail.Set(detail)
+					})
+					return
+				case strings.EqualFold(pst.Status, "cancelled"):
+					post(func() {
+						if !c.isGenCurrent(myGen) {
+							return
+						}
+						c.Busy.Set(false)
+						c.Status.Set("cancelled")
+						c.AuthURL.Set("")
+						c.Detail.Set("")
+					})
+					return
+				default:
+					if isAllowedOpenRouterAuthURL(pst.AuthURL) {
+						valid := strings.TrimSpace(pst.AuthURL)
+						post(func() {
+							if c.isGenCurrent(myGen) {
+								c.AuthURL.Set(valid)
+							}
+						})
+					}
+				}
+			}
+		}
+	}()
+}
+
+func (c *openRouterPKCEController) Cancel(ctx *ui.Context) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.gen++
+	cancelFn := c.cancel
+	c.cancel = nil
+	c.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	br := c.currentBridge()
+	if br != nil && br.Cancel != nil {
+		go func() {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cCancel()
+			_, _ = br.Cancel(cCtx)
+		}()
+	}
+	apply := func() {
+		c.Busy.Set(false)
+		c.Status.Set("cancelled")
+		c.AuthURL.Set("")
+		c.Detail.Set("")
+	}
+	if ctx != nil {
+		ctx.Post(apply)
+		return
+	}
+	apply()
+}
+
+func (c *openRouterPKCEController) isGenCurrent(gen uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen == gen
+}
+
+func renderOpenRouterPKCEInlineAction(ctx *ui.Context, lang Language, ctrl *openRouterPKCEController, openURL func(string)) {
+	if ctrl == nil {
+		return
+	}
+	openLink := func(target string) {
+		if openURL != nil {
+			openURL(target)
+		} else if ctx != nil {
+			ctx.OpenURL(target)
+		}
+	}
+	ui.Dynamic(func() {
+		br := ctrl.currentBridge()
+		busy := ctrl.Busy.Get()
+		authURL := strings.TrimSpace(ctrl.AuthURL.Get())
+		if br == nil || buildflags.IsStoreBuild() {
+			ui.Row().Style(styleGhostPillBtn, s.Padding(s.Pad(2, 8)), s.NoShrink(true)).Label(waveB2Label(lang, "pkce_manual_guide")).OnClick(func() {
+				openLink(openRouterKeysPageURL)
+			}).Children(func() {
+				ui.Text("openrouter.ai/keys").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(tokAccentInk), s.NoWrap(true))
+			})
+			return
+		}
+		if busy {
+			ui.Row().Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Text(waveB2Label(lang, "pkce_waiting")).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
+				if isAllowedOpenRouterAuthURL(authURL) {
+					ui.Row().Style(styleGhostPillBtn, s.Padding(s.Pad(2, 8)), s.NoShrink(true)).Label(waveB2Label(lang, "pkce_open_link")).OnClick(func() {
+						openLink(authURL)
+					}).Children(func() {
+						ui.Text(waveB2Label(lang, "pkce_open_link")).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
+					})
+				}
+				ui.Row().Style(styleGhostPillBtn, s.Padding(s.Pad(2, 8)), s.NoShrink(true)).Label(waveB2Label(lang, "pkce_cancel_btn")).OnClick(func() {
+					ctrl.Cancel(ctx)
+				}).Children(func() {
+					ui.Text(waveB2Label(lang, "pkce_cancel_btn")).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.NoWrap(true))
+				})
+			})
+			return
+		}
+		btnLbl := waveB2Label(lang, "pkce_connect_btn")
+		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+			ui.Row().Style(stylePrimaryPillBtn, s.Padding(s.Pad(2, 10)), s.NoShrink(true)).Label(btnLbl).OnClick(func() {
+				ctrl.Start(ctx, lang, openURL)
+			}).Children(func() {
+				ui.Text(btnLbl).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
+			})
+			if strings.EqualFold(strings.TrimSpace(ctrl.Status.Get()), "failed") {
+				if d := strings.TrimSpace(ctrl.Detail.Get()); d != "" {
+					ui.Text(d).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(tokStatusDangerFg))
+				}
+			}
+		})
+	})
+}
+
+func renderOpenRouterPKCEStrip(ctx *ui.Context, lang Language, ctrl *openRouterPKCEController, openURL func(string)) {
+	if ctrl == nil {
+		return
+	}
+	openLink := func(target string) {
+		if openURL != nil {
+			openURL(target)
+		} else if ctx != nil {
+			ctx.OpenURL(target)
+		}
+	}
+	ui.Dynamic(func() {
+		br := ctrl.currentBridge()
+		status := strings.ToLower(strings.TrimSpace(ctrl.Status.Get()))
+		busy := ctrl.Busy.Get()
+		authURL := strings.TrimSpace(ctrl.AuthURL.Get())
+		detail := strings.TrimSpace(ctrl.Detail.Get())
+
+		if br == nil || buildflags.IsStoreBuild() {
+			// Standalone / MAS fallback: guide user cleanly to OpenRouter key management page alongside paste box.
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(s.Pad(5, 10)),
+				s.Gap(8),
+				s.Align(s.Center),
+				s.Radius(10),
+				s.Background(tokSurfaceSubtle),
+				s.BorderWidth(1),
+				s.BorderColor(tokBorder),
+			).Children(func() {
+				ui.Text(waveB2Label(lang, "pkce_manual_guide")).Style(s.FontSize(12), s.TextColor(tokInkSecondary), s.Grow(1), s.MinWidth(0))
+				ui.Row().Style(styleGhostPillBtn, s.Padding(s.Pad(3, 10)), s.NoShrink(true)).Label(waveB2Label(lang, "pkce_manual_guide")).OnClick(func() {
+					openLink(openRouterKeysPageURL)
+				}).Children(func() {
+					ui.Text("openrouter.ai").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(tokAccentInk), s.NoWrap(true))
+				})
+			})
+			return
+		}
+
+		bg := tokSurfaceSubtle
+		bc := tokBorder
+		fg := tokInkSecondary
+		if isPKCESuccessStatus(status) {
+			bg = tokStatusOKBg
+			bc = s.LightDark(s.Hex("#A7F3D0"), s.RGBA(16, 185, 129, 0.35))
+			fg = tokStatusOKFg
+		} else if status == "failed" {
+			bg = tokStatusDangerBg
+			bc = s.LightDark(s.Hex("#FECACA"), s.RGBA(248, 113, 113, 0.35))
+			fg = tokStatusDangerFg
+		}
+
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(s.Pad(6, 10)),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Wrap(true),
+			s.Radius(10),
+			s.Background(bg),
+			s.BorderWidth(1),
+			s.BorderColor(bc),
+		).Children(func() {
+			if busy {
+				ui.Text(waveB2Label(lang, "pkce_waiting")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.Grow(1), s.MinWidth(0))
+				if isAllowedOpenRouterAuthURL(authURL) {
+					ui.Row().Style(styleGhostPillBtn, s.Padding(s.Pad(3, 10)), s.NoShrink(true)).Label(waveB2Label(lang, "pkce_open_link")).OnClick(func() {
+						openLink(authURL)
+					}).Children(func() {
+						ui.Text(waveB2Label(lang, "pkce_open_link")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
+					})
+				}
+				ui.Row().Style(styleGhostPillBtn, s.Padding(s.Pad(3, 10)), s.NoShrink(true)).Label(waveB2Label(lang, "pkce_cancel_btn")).OnClick(func() {
+					ctrl.Cancel(ctx)
+				}).Children(func() {
+					ui.Text(waveB2Label(lang, "pkce_cancel_btn")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.NoWrap(true))
+				})
+				return
+			}
+			btnLbl := waveB2Label(lang, "pkce_connect_btn")
+			ui.Row().Style(stylePrimaryPillBtn, s.Padding(s.Pad(4, 12)), s.NoShrink(true)).Label(btnLbl).OnClick(func() {
+				ctrl.Start(ctx, lang, openURL)
+			}).Children(func() {
+				ui.Text(btnLbl).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
+			})
+			if detail != "" {
+				ui.Text(detail).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(fg), s.Grow(1), s.MinWidth(0))
+			}
+		})
+	})
+}
+
+func settingsOpenRouterPKCE(state *SettingsState) *openRouterPKCEController {
+	settingsPKCEControllersMu.Lock()
+	defer settingsPKCEControllersMu.Unlock()
+	if existing, ok := settingsPKCEControllers[state]; ok {
+		return existing
+	}
+	ctrl := newOpenRouterPKCEController(currentLauncherPKCEBridge, func() {
+		if state == nil {
+			return
+		}
+		if state.OnRefreshKeychain != nil {
+			state.OnRefreshKeychain()
+		}
+		state.refreshAllKeyStatuses()
+		if state.KeyVault != nil && state.KeyVault.Configured[config.SecretKeyOpenRouterAPIKey] != nil {
+			state.KeyVault.Configured[config.SecretKeyOpenRouterAPIKey].Set(true)
+		}
+	})
+	settingsPKCEControllers[state] = ctrl
+	return ctrl
+}
+
+func shouldShowOpenRouterPKCEInSettings(state *SettingsState) bool {
+	if state == nil {
+		return false
+	}
+	sub := ModelsSubRealtime
+	if state.ModelsSub != nil {
+		sub = state.ModelsSub.Get()
+	}
+	if sub == ModelsSubKeys {
+		return true
+	}
+	if sub == ModelsSubRealtime && state.CustomBaseURL != nil {
+		return strings.Contains(strings.ToLower(state.CustomBaseURL.Get()), "openrouter.ai")
+	}
+	if sub == ModelsSubDecision && state.DecisionBackend != nil {
+		return strings.EqualFold(strings.TrimSpace(state.DecisionBackend.Get()), string(config.DecisionBackendJev))
+	}
+	return false
+}
 
 // CustomModelPreset describes one 1-click preset for the Custom Multimodal Model provider.
 type CustomModelPreset struct {
@@ -481,5 +1034,18 @@ func renderAIVoiceConsolidatedTab(ctx *ui.Context, state *SettingsState, lang La
 }
 
 func renderModelsTab(ctx *ui.Context, state *SettingsState, c Copy, openURL func(string)) {
+	if state != nil {
+		ctrl := settingsOpenRouterPKCE(state)
+		ui.Dynamic(func() {
+			if !shouldShowOpenRouterPKCEInSettings(state) {
+				return
+			}
+			lang := state.Lang.Get()
+			if openURL == nil && state.OnOpenURL != nil {
+				openURL = state.OnOpenURL
+			}
+			renderOpenRouterPKCEStrip(ctx, lang, ctrl, openURL)
+		})
+	}
 	renderModelsTabV042(ctx, state, c, openURL)
 }

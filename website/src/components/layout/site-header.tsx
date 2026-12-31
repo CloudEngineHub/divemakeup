@@ -11,7 +11,7 @@ import {
   GlobalIcon,
   HamburgerMenuIcon,
 } from '@/components/icons/solar';
-import { latestReleaseUrl, repoUrl } from '@/lib/shared';
+import { repoUrl } from '@/lib/shared';
 import {
   SITE_LOCALES,
   SITE_LOCALE_META,
@@ -71,7 +71,6 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
     { key: 'live-demo', label: copy.nav.liveDemo, hash: '#live-demo' },
     { key: 'how', label: copy.nav.howItWorks, hash: '#how' },
     { key: 'compare', label: copy.nav.compare, hash: '#compare' },
-    { key: 'platforms', label: copy.nav.downloads, hash: '#platforms' },
   ] as const;
 
   return (
@@ -111,6 +110,16 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
               </Link>
             ),
           )}
+          <Link
+            href={meta.downloadHref}
+            className={
+              activePage === 'download'
+                ? 'whitespace-nowrap font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]'
+                : 'whitespace-nowrap transition hover:text-[#15181d] dark:hover:text-[#ffffff]'
+            }
+          >
+            {copy.nav.downloads}
+          </Link>
           <Link
             href={meta.skillsHref}
             className={
@@ -181,17 +190,15 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             )}
           </div>
 
-          <a
-            href={latestReleaseUrl}
-            target="_blank"
-            rel="noreferrer"
+          <Link
+            href={meta.downloadHref}
             className="hidden h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-[#0b6b7d] px-3.5 text-[13px] font-semibold text-white shadow-[0_8px_20px_-8px_rgba(11,107,125,0.55)] transition hover:bg-[#085564] sm:inline-flex sm:px-4 dark:bg-[#10788a] dark:hover:bg-[#13889c]"
           >
             <span>{copy.nav.getApp}</span>
             <span className="hidden h-5 w-5 items-center justify-center rounded-full bg-white/18 sm:flex">
               <ArrowRightUpIcon size={12} />
             </span>
-          </a>
+          </Link>
 
           <button
             type="button"
@@ -238,6 +245,17 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
                 </Link>
               ),
             )}
+            <Link
+              href={meta.downloadHref}
+              onClick={closeMobile}
+              className={`block rounded-xl px-2 py-2.5 text-[15.5px] font-medium transition hover:bg-[#fafaf8] dark:hover:bg-[#22252a] ${
+                activePage === 'download'
+                  ? 'font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]'
+                  : 'text-[#15181d] dark:text-[#ffffff]'
+              }`}
+            >
+              {copy.nav.downloads}
+            </Link>
             <Link
               href={meta.skillsHref}
               onClick={closeMobile}
@@ -290,16 +308,14 @@ export function SiteHeader({ locale, activePage, localeHrefBuilder }: SiteHeader
             </a>
           </div>
 
-          <a
-            href={latestReleaseUrl}
-            target="_blank"
-            rel="noreferrer"
+          <Link
+            href={meta.downloadHref}
             onClick={closeMobile}
             className="mt-4 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[#0b6b7d] px-4 text-[14px] font-semibold text-white transition hover:bg-[#085564] sm:hidden"
           >
             <span>{copy.nav.getApp}</span>
             <ArrowRightUpIcon size={14} />
-          </a>
+          </Link>
         </nav>
       )}
     </header>

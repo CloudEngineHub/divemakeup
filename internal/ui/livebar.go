@@ -283,6 +283,7 @@ type LiveBarState struct {
 	OnOpenPermissions        func()
 	OnOpenGuide              func()
 	OnOpenReplay             func()
+	OnOpenCopilotNotes       func()
 	OnHide                   func()
 	OnQuit                   func()
 	OnDesiredHeight          func(height int)
@@ -2494,6 +2495,9 @@ func RenderLiveBar(state *LiveBarState) {
 					})
 					menuItem(iconLayers, c.MenuSandboxes, tokInkSecondary, state.OnOpenGuide)
 					menuItem(iconPlay, c.MenuReplay, tokInkSecondary, state.OnOpenReplay)
+					if state.OnOpenCopilotNotes != nil {
+						menuItem(iconMessage, v092Label(state.Lang.Get(), "menu_copilot_notes"), tokAccentInk, state.OnOpenCopilotNotes)
+					}
 					if state.Phase.Get() == control.SessionPhaseActive {
 						menuItem(iconPause, c.Interrupt, tokInkSecondary, state.OnInterrupt)
 					}

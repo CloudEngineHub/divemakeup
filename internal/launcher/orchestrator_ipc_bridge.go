@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/web-casa/divemakeup/internal/broker"
 	"github.com/web-casa/divemakeup/internal/buildflags"
@@ -515,6 +517,24 @@ func (o *Orchestrator) handleControlIPC(ctx context.Context, vp ipc.VerifiedPrin
 				Mode:   o.currentMode(),
 				Detail: "practice_approval_ready",
 			}, nil
+
+		case "insert_text_at_cursor":
+			return o.handleInsertTextAtCursor(ctx, req)
+
+		case "openrouter_pkce_start":
+			st, err := o.pkce.Start(o.secretStore())
+			if err != nil {
+				return ipc.UserIntentResponse{Mode: o.currentMode(), PKCE: &st}, nil
+			}
+			return ipc.UserIntentResponse{Mode: o.currentMode(), PKCE: &st}, nil
+
+		case "openrouter_pkce_poll":
+			st := o.pkce.Poll()
+			return ipc.UserIntentResponse{Mode: o.currentMode(), PKCE: &st}, nil
+
+		case "openrouter_pkce_cancel":
+			st := o.pkce.Cancel()
+			return ipc.UserIntentResponse{Mode: o.currentMode(), PKCE: &st}, nil
 
 		case "reveal_app_in_finder":
 			return o.handleRevealAppInFinder(ctx)
@@ -1579,4 +1599,215 @@ func (o *Orchestrator) handleRevealAppInFinder(ctx context.Context) (ipc.UserInt
 		Mode:   o.currentMode(),
 		Detail: "revealed in Finder",
 	}, nil
+}
+
+const maxDictationInsertRunes = 4000
+
+func sanitizeDictationText(raw string, allowMultiline bool) (string, bool) {
+	valid := strings.ToValidUTF8(raw, "")
+	valid = strings.ReplaceAll(valid, "\r\n", "\n")
+	valid = strings.ReplaceAll(valid, "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(valid))
+	runes := 0
+	for _, r := range valid {
+		switch r {
+		case '\n':
+			if allowMultiline {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+			runes++
+		case '\t':
+			b.WriteByte(' ')
+			runes++
+		default:
+			if unicode.IsControl(r) ||
+				unicode.Is(unicode.Cf, r) ||
+				unicode.Is(unicode.Zl, r) ||
+				unicode.Is(unicode.Zp, r) ||
+				domain.IsInvisibleTextRune(r) {
+				continue
+			}
+			b.WriteRune(r)
+			runes++
+		}
+		if runes > maxDictationInsertRunes {
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+func dictationFallbackResponse(mode string, appPID int, brokerReady bool, errCode, detail, actionID string) ipc.UserIntentResponse {
+	if strings.TrimSpace(errCode) == "" {
+		errCode = domain.ErrCodeDictationFallbackCard
+	}
+	return ipc.UserIntentResponse{
+		Mode:        mode,
+		ApprovalPID: appPID,
+		BrokerReady: brokerReady,
+		DictationInsert: &ipc.DictationInsertResultPayload{
+			Status:    "fallback_card",
+			ErrorCode: errCode,
+			Detail:    sanitizeLauncherText(detail, 240),
+			ActionID:  actionID,
+		},
+	}
+}
+
+func classifyDictationErrorCode(reason string, err error) string {
+	if err != nil {
+		if code, _, ok := ipc.ErrorCodeOf(err); ok && code != "" {
+			return code
+		}
+		switch {
+		case errors.Is(err, broker.ErrObserveTokenRedacted):
+			return domain.ErrCodeSensitiveSurfaceRedacted
+		case errors.Is(err, broker.ErrObserveTokenUnknown),
+			errors.Is(err, broker.ErrObserveTokenUsed),
+			errors.Is(err, broker.ErrObserveTokenExpired),
+			errors.Is(err, broker.ErrObserveTokenStale),
+			errors.Is(err, broker.ErrStaleEpoch):
+			return domain.ErrCodeObservationStale
+		case errors.Is(err, broker.ErrWriteLeaseConflict):
+			return domain.ErrCodeWriteLeaseBusy
+		}
+	}
+	low := strings.ToLower(reason)
+	if err != nil {
+		low += " " + strings.ToLower(err.Error())
+	}
+	switch {
+	case strings.Contains(low, "sensitive"), strings.Contains(low, "secure_input"), strings.Contains(low, "lockscreen"), strings.Contains(low, "self_polluted"):
+		return domain.ErrCodeSensitiveSurfaceRedacted
+	case strings.Contains(low, "stale"), strings.Contains(low, "observation"):
+		return domain.ErrCodeObservationStale
+	case strings.Contains(low, "write_lease"), strings.Contains(low, "lease"):
+		return domain.ErrCodeWriteLeaseBusy
+	case strings.Contains(low, "read_only"):
+		return domain.ErrCodeReadOnlyMode
+	default:
+		return domain.ErrCodeDictationFallbackCard
+	}
+}
+
+func (o *Orchestrator) handleInsertTextAtCursor(ctx context.Context, req ipc.UserIntentRequest) (ipc.UserIntentResponse, error) {
+	o.mu.Lock()
+	mode := o.mode
+	hb := o.hostedBroker
+	appPID := o.approvalPIDLocked()
+	o.mu.Unlock()
+
+	if buildflags.DisableControlledExecution {
+		return dictationFallbackResponse(mode, appPID, false, domain.ErrCodeDictationFallbackCard, "controlled execution is disabled on this build", ""), nil
+	}
+	if mode != "controlled_exec" || hb == nil || hb.Broker() == nil || hb.Broker().IsDraining() {
+		return dictationFallbackResponse(mode, appPID, false, domain.ErrCodeDictationFallbackCard, "controlled execution is not active", ""), nil
+	}
+
+	sanitized, ok := sanitizeDictationText(req.InsertText, req.AllowMultiline)
+	if !ok {
+		return dictationFallbackResponse(mode, appPID, true, domain.ErrCodeDictationFallbackCard, "dictation text exceeds inline insertion limit", ""), nil
+	}
+	if strings.TrimSpace(sanitized) == "" {
+		return dictationFallbackResponse(mode, appPID, true, domain.ErrCodeDictationFallbackCard, "dictation text is empty after sanitization", ""), nil
+	}
+
+	suffix, err := randHex12()
+	if err != nil {
+		return dictationFallbackResponse(mode, appPID, true, domain.ErrCodeDictationFallbackCard, "failed to generate dictation action id", ""), nil
+	}
+	principal := ipc.VerifiedPrincipal{
+		PrincipalID: "inprocess-dictation-" + suffix[:12],
+		Role:        domain.RoleRuntime,
+		Peer:        ipc.PeerIdentity{PID: os.Getpid(), BinaryPath: o.launcherExePath()},
+		InstanceGen: o.runtimeInstSeq.Add(1),
+	}
+
+	sb := hb.Broker()
+	leaseRes, err := sb.AcquireWriteLeaseForPrincipalAutoScoped(principal, true)
+	if err != nil {
+		return dictationFallbackResponse(mode, appPID, true, classifyDictationErrorCode("", err), err.Error(), ""), nil
+	}
+	defer sb.ReleaseAutoScopedLeaseForPrincipal(principal, leaseRes.LeaseGen)
+
+	obsCtx := ctx
+	var obsCancel context.CancelFunc
+	if _, hasDL := ctx.Deadline(); !hasDL {
+		obsCtx, obsCancel = context.WithTimeout(ctx, 3*time.Second)
+		defer obsCancel()
+	}
+	obs, err := sb.Observe(obsCtx, principal, ipc.BrokerObserveRequest{IncludeImage: false})
+	if err != nil {
+		return dictationFallbackResponse(mode, appPID, true, classifyDictationErrorCode("", err), err.Error(), ""), nil
+	}
+	if obs.Redacted {
+		detail := obs.RedactionReason
+		if detail == "" {
+			detail = "active surface is sensitive or redacted"
+		}
+		return dictationFallbackResponse(mode, appPID, true, domain.ErrCodeSensitiveSurfaceRedacted, detail, ""), nil
+	}
+	if strings.TrimSpace(obs.ActiveWindowID) == "" {
+		return dictationFallbackResponse(mode, appPID, true, domain.ErrCodeDictationFallbackCard, "active target window is unknown", ""), nil
+	}
+	if strings.TrimSpace(obs.SessionID) == "" || obs.Epoch == 0 {
+		return dictationFallbackResponse(mode, appPID, true, domain.ErrCodeObservationStale, "observation envelope is incomplete", ""), nil
+	}
+
+	prop := domain.ActionProposal{
+		SessionID:           obs.SessionID,
+		Epoch:               obs.Epoch,
+		ActionID:            "dict-" + suffix[12:],
+		PrincipalID:         principal.PrincipalID,
+		PrincipalRole:       principal.Role,
+		ObservationID:       obs.ObservationID,
+		DisplayRevision:     obs.DisplayRevision,
+		TargetRevision:      obs.TargetRevision,
+		PolicyRevision:      sb.PolicyRevision(),
+		DictationSafeInsert: true,
+		Action: domain.Action{
+			Kind:           domain.ActionText,
+			Text:           sanitized,
+			TargetWindowID: obs.ActiveWindowID,
+		},
+		Deadline: time.Now().Add(5 * time.Second).UTC(),
+	}
+
+	res, err := sb.ProposeVerified(ctx, principal, prop)
+	if err == nil && !res.ApprovalRequired && (res.Outcome == domain.OutcomeVerified || res.Outcome == domain.OutcomeSubmitted) {
+		insertedRunes := res.DispatchedRunes
+		if insertedRunes <= 0 {
+			insertedRunes = utf8.RuneCountInString(sanitized)
+		}
+		return ipc.UserIntentResponse{
+			Mode:        mode,
+			ApprovalPID: appPID,
+			BrokerReady: true,
+			DictationInsert: &ipc.DictationInsertResultPayload{
+				Status:        "inserted",
+				ActionID:      res.ActionID,
+				InsertedRunes: insertedRunes,
+			},
+		}, nil
+	}
+
+	errCode := res.ErrorCode
+	detail := res.Reason
+	if res.ApprovalRequired {
+		_, _, _ = sb.CancelPrincipalAction(principal, res.ActionID)
+		errCode = domain.ErrCodeDictationFallbackCard
+		if detail == "" {
+			detail = "approval required; showing copy card instead"
+		}
+	}
+	if errCode == "" {
+		errCode = classifyDictationErrorCode(detail, err)
+	}
+	if detail == "" && err != nil {
+		detail = err.Error()
+	}
+	return dictationFallbackResponse(mode, appPID, true, errCode, detail, res.ActionID), nil
 }

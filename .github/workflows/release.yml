@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (strict semver X.Y.Z or X.Y.Z-rc.1)"
         required: true
-        default: "0.11.2"
+        default: "0.12.0"
       require_macos_signing:
         description: "Fail closed if Apple Developer ID signing or notarization is unavailable"
         required: false
@@ -31,6 +31,11 @@ on:
         options:
           - test-signing
           - release-signing
+      require_windows_signing:
+        description: "Manual dispatch only: fail closed if SignPath Windows signing is unavailable (default false to keep v0.12.0 unblocked while production cert is pending)"
+        required: false
+        type: boolean
+        default: false
       windows_only:
         description: "Manual dispatch only: run Windows build & SignPath signing without macOS/Linux jobs"
         required: false
@@ -260,6 +265,39 @@ jobs:
           go-version: "1.27.5"
           cache: true
 
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")) {
+              if ($cand -and (Test-Path $cand)) {
+                $iscc = @{ Source = $cand }
+                break
+              }
+            }
+          }
+          if (-not $iscc) {
+            # Note: Chocolatey package version/checksum pinning awaits verified runner image version tracking.
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "First choco install attempt failed; retrying once..."
+              choco install innosetup --no-progress -y
+              if ($LASTEXITCODE -ne 0) { throw "FAIL: failed to install Inno Setup 6 via choco" }
+            }
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")) {
+              if ($cand -and (Test-Path $cand)) {
+                $iscc = @{ Source = $cand }
+                break
+              }
+            }
+          }
+          if (-not $iscc) { throw "FAIL: ISCC.exe not found after Inno Setup 6 installation" }
+          $isccDir = Split-Path -Parent $iscc.Source
+          Write-Host "Using ISCC.exe: $($iscc.Source)"
+          Add-Content -Path $env:GITHUB_PATH -Value $isccDir
+
       - name: Run native Windows unit tests before packaging
         if: ${{ matrix.arch == 'amd64' }}
         shell: pwsh
@@ -275,6 +313,7 @@ jobs:
           SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           SIGNPATH_RELEASE_SIGNING_READY: ${{ vars.SIGNPATH_RELEASE_SIGNING_READY }}
+          REQUIRE_WINDOWS_SIGNING: ${{ inputs.require_windows_signing }}
           GITHUB_REF: ${{ github.ref }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_POLICY: ${{ inputs.windows_signing_policy }}
@@ -285,7 +324,13 @@ jobs:
             throw "FAIL: incomplete SignPath Foundation secrets; both SIGNPATH_ORG_ID and SIGNPATH_API_TOKEN must be configured."
           }
           if (-not $hasOrg -and -not $hasTok) {
-            Write-Host "SignPath Foundation credentials not configured; falling back to local PFX or unsigned Windows packaging."
+            if ($env:REQUIRE_WINDOWS_SIGNING -eq "true") {
+              throw "FAIL: require_windows_signing=true but SignPath Foundation credentials are missing."
+            }
+            Write-Host "::warning::SignPath Foundation credentials not configured; falling back to local PFX or unsigned Windows packaging."
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Windows Signing Fallback`n- SignPath credentials not configured; falling back to local PFX or unsigned Windows packaging."
+            }
             Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
             Add-Content -Path $env:GITHUB_OUTPUT -Value "policy="
             exit 0
@@ -294,6 +339,9 @@ jobs:
             $ready = if ($null -eq $env:SIGNPATH_RELEASE_SIGNING_READY) { "" } else { $env:SIGNPATH_RELEASE_SIGNING_READY.Trim().ToLowerInvariant() }
             if ($ready -ne "true") {
               Write-Host "::warning::SignPath release-signing production certificate is not enabled yet (vars.SIGNPATH_RELEASE_SIGNING_READY != 'true'); falling back to unsigned Windows packaging for tag release."
+              if ($env:GITHUB_STEP_SUMMARY) {
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Windows Signing Fallback (Tag Release)`n- ``vars.SIGNPATH_RELEASE_SIGNING_READY`` is not ``true``; tag release is producing **unsigned** Windows installers (``-unsigned-setup.exe`` / ``-unsigned.msix``)."
+              }
               Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
               Add-Content -Path $env:GITHUB_OUTPUT -Value "policy="
               exit 0
@@ -419,9 +467,109 @@ jobs:
             -SignedBinDir $verifiedDir `
             -OutDir "dist-release" `
             -GoBin "go" `
-            -RequireMsix
+            -RequireMsix `
+            -RequireSetup
 
-      - name: Build & package Windows Portable ZIP + MSIX (non-SignPath path)
+      - name: Stage unsigned Inno Setup installer for optional SignPath 2nd-stage signing
+        if: ${{ steps.signpath_cfg.outputs.enabled == 'true' && vars.SIGNPATH_SETUP_ARTIFACT_CONFIG != '' }}
+        shell: pwsh
+        run: |
+          $unsignedSetup = @(Get-ChildItem -Path "dist-release" -File -Filter "*-unsigned-setup.exe")
+          if ($unsignedSetup.Count -ne 1) {
+            throw "FAIL: expected exactly 1 *-unsigned-setup.exe in dist-release, found $($unsignedSetup.Count)"
+          }
+          if (Test-Path "dist-unsigned-setup") { Remove-Item -Recurse -Force "dist-unsigned-setup" }
+          New-Item -ItemType Directory -Force -Path "dist-unsigned-setup" | Out-Null
+          Copy-Item $unsignedSetup[0].FullName (Join-Path "dist-unsigned-setup" $unsignedSetup[0].Name) -Force
+
+      - name: Upload unsigned Inno Setup installer for SignPath
+        id: upload_unsigned_setup
+        if: ${{ steps.signpath_cfg.outputs.enabled == 'true' && vars.SIGNPATH_SETUP_ARTIFACT_CONFIG != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signpath-setup-input-windows-${{ matrix.arch }}
+          path: dist-unsigned-setup/*-unsigned-setup.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Submit Inno Setup installer to SignPath Foundation (2nd stage)
+        id: signpath_submit_setup
+        if: ${{ steps.signpath_cfg.outputs.enabled == 'true' && vars.SIGNPATH_SETUP_ARTIFACT_CONFIG != '' }}
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: divemakeup
+          artifact-configuration-slug: ${{ vars.SIGNPATH_SETUP_ARTIFACT_CONFIG }}
+          signing-policy-slug: ${{ steps.signpath_cfg.outputs.policy }}
+          github-artifact-id: ${{ steps.upload_unsigned_setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed-setup
+          skip-decompress: false
+
+      - name: Verify SignPath-signed Inno Setup installer & update checksums/metadata
+        if: ${{ steps.signpath_cfg.outputs.enabled == 'true' && vars.SIGNPATH_SETUP_ARTIFACT_CONFIG != '' }}
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-gates.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          BUNDLE_MODE: ${{ needs.verify-gates.outputs.bundle_mode }}
+          SIGNING_POLICY: ${{ steps.signpath_cfg.outputs.policy }}
+          SIGNING_WEB_URL: ${{ steps.signpath_submit_setup.outputs.signing-request-web-url }}
+        run: |
+          Write-Host "SignPath setup signing request URL: $env:SIGNING_WEB_URL"
+          $signedFiles = @(Get-ChildItem -Path "dist-signed-setup" -Recurse -File -Filter "*.exe")
+          if ($signedFiles.Count -ne 1) {
+            throw "FAIL: expected exactly 1 signed setup.exe in dist-signed-setup, found $($signedFiles.Count)"
+          }
+          $srcExe = $signedFiles[0].FullName
+          $sig = Get-AuthenticodeSignature -FilePath $srcExe
+          if ($null -eq $sig -or $null -eq $sig.SignerCertificate) {
+            throw "FAIL: signed setup.exe has no Authenticode SignerCertificate (Status=$($sig.Status))"
+          }
+          $allowedStatuses = if ($env:SIGNING_POLICY -eq "release-signing") {
+            @("Valid")
+          } else {
+            @("Valid", "UnknownError", "NotTrusted")
+          }
+          if ($sig.Status.ToString() -notin $allowedStatuses) {
+            throw "FAIL: signed setup.exe failed Authenticode verification for policy '$env:SIGNING_POLICY' (Status=$($sig.Status), Message=$($sig.StatusMessage))"
+          }
+          $isValidTrusted = ($sig.Status.ToString() -eq "Valid")
+          $flavorSuffix = if ($env:BUNDLE_MODE -eq "bundled") { "-bundled" } else { "" }
+          $oldName = "DiveMakeup-$env:RELEASE_VERSION-windows-$env:TARGET_ARCH$flavorSuffix-unsigned-setup.exe"
+          $newName = if ($isValidTrusted) {
+            "DiveMakeup-$env:RELEASE_VERSION-windows-$env:TARGET_ARCH$flavorSuffix-setup.exe"
+          } else {
+            $oldName
+          }
+          $oldPath = Join-Path "dist-release" $oldName
+          $newPath = Join-Path "dist-release" $newName
+          Copy-Item $srcExe $newPath -Force
+          if ($newName -ne $oldName -and (Test-Path $oldPath)) {
+            Remove-Item -Force $oldPath
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $metaPath = Join-Path "dist-release" "release-meta-windows-$env:TARGET_ARCH$flavorSuffix.json"
+          $meta = Get-Content -Raw -Path $metaPath | ConvertFrom-Json
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($item in $meta.artifacts) {
+            if ($item.filename -eq $oldName) {
+              $item.filename = $newName
+              $item.artifact_signed = [bool]$isValidTrusted
+            }
+            $itemPath = Join-Path "dist-release" $item.filename
+            $item.sha256 = (Get-FileHash -Algorithm SHA256 -Path $itemPath).Hash.ToLowerInvariant()
+            $item.size_bytes = [int64](Get-Item -Path $itemPath).Length
+            $sumLines.Add("$($item.sha256)  $($item.filename)")
+          }
+          $sumPath = Join-Path "dist-release" "SHA256SUMS-windows-$env:TARGET_ARCH$flavorSuffix.txt"
+          [System.IO.File]::WriteAllText($sumPath, (($sumLines -join "`n") + "`n"), $utf8NoBom)
+          [System.IO.File]::WriteAllText($metaPath, (($meta | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+          Write-Host "  [OK] Updated $newName (artifact_signed=$isValidTrusted), checksums, and metadata."
+
+      - name: Build & package Windows Portable ZIP, MSIX & Inno Setup installer (non-SignPath path)
         if: ${{ steps.signpath_cfg.outputs.enabled != 'true' }}
         shell: pwsh
         env:
@@ -444,7 +592,8 @@ jobs:
             -LocalLLMDir $localLlmDir `
             -OutDir "dist-release" `
             -GoBin "go" `
-            -RequireMsix
+            -RequireMsix `
+            -RequireSetup
 
       - name: Cleanup temporary signing PFX
         if: always()
@@ -547,6 +696,7 @@ jobs:
     needs: [verify-gates, package-macos, package-windows, package-linux]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
     steps:
@@ -562,19 +712,75 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Combine SHA256SUMS and generate release notes
+      - name: Validate assets, combine SHA256SUMS, generate website manifest & release notes
         working-directory: release-assets
         env:
           TAG: ${{ needs.verify-gates.outputs.tag }}
           VER: ${{ needs.verify-gates.outputs.version }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if compgen -G "*.exe" >/dev/null; then
-            echo "FAIL: unexpected loose .exe files found in release-assets (SignPath intermediate artifact leaked)" >&2
+          mkdir -p ../release-meta ../release-website-manifest
+          if compgen -G "release-meta-*.json" >/dev/null; then
+            mv release-meta-*.json ../release-meta/
+          else
+            echo "FAIL: no release-meta-*.json files found in release-assets" >&2
             exit 1
           fi
-          cat SHA256SUMS-*.txt | sort -u > SHA256SUMS.txt
+
+          # Strict anchored regex + exact count check for Windows .exe assets (rejects any loose dive-launcher.exe).
+          VER_RE="${VER//./\\.}"
+          SETUP_RE="^DiveMakeup-${VER_RE}-windows-(amd64|arm64)(-bundled)?(-unsigned)?-setup\\.exe$"
+          AMD64_COUNT=0
+          ARM64_COUNT=0
+          shopt -s nullglob
+          EXE_FILES=(*.exe)
+          shopt -u nullglob
+          for f in "${EXE_FILES[@]}"; do
+            if [[ ! "$f" =~ $SETUP_RE ]]; then
+              echo "FAIL: unexpected .exe asset found in release-assets (SignPath intermediate or unapproved binary): '$f'" >&2
+              exit 1
+            fi
+            if [[ "$f" == *"-windows-amd64"* ]]; then
+              AMD64_COUNT=$((AMD64_COUNT + 1))
+            elif [[ "$f" == *"-windows-arm64"* ]]; then
+              ARM64_COUNT=$((ARM64_COUNT + 1))
+            fi
+          done
+          if [[ "$AMD64_COUNT" -ne 1 || "$ARM64_COUNT" -ne 1 ]]; then
+            echo "FAIL: expected exactly 1 setup.exe per Windows arch (got amd64=${AMD64_COUNT}, arm64=${ARM64_COUNT})" >&2
+            exit 1
+          fi
+
+          if ! compgen -G "SHA256SUMS-*.txt" >/dev/null; then
+            echo "FAIL: no SHA256SUMS-*.txt files found in release-assets" >&2
+            exit 1
+          fi
+          tr -d '\r' < <(cat SHA256SUMS-*.txt) | awk 'NF >= 2' | LC_ALL=C sort -u > SHA256SUMS.txt
           rm -f SHA256SUMS-*.txt
           cat SHA256SUMS.txt
+
+          # Exact bidirectional set equality between release-assets/ and SHA256SUMS.txt.
+          ACTUAL_LIST="$(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)"
+          SUMS_LIST="$(awk '{name=$2; sub(/^\*/, "", name); print name}' SHA256SUMS.txt | LC_ALL=C sort)"
+          DIFF_FILES="$(comm -3 <(printf '%s\n' "$ACTUAL_LIST") <(printf '%s\n' "$SUMS_LIST"))"
+          if [[ -n "$DIFF_FILES" ]]; then
+            echo "FAIL: bidirectional mismatch between release-assets/ and SHA256SUMS.txt:" >&2
+            printf '%s\n' "$DIFF_FILES" >&2
+            exit 1
+          fi
+
+          # Strict checksum verification (no --ignore-missing).
+          sha256sum -c SHA256SUMS.txt
+
+          # Generate verified website release manifest (latest.json).
+          python3 ../scripts/generate_release_manifest.py \
+            --checksums SHA256SUMS.txt \
+            --meta-dir ../release-meta \
+            --assets-dir . \
+            --version "$VER" \
+            --repo "$GH_REPO" \
+            --output ../release-website-manifest/latest.json
+
           if [[ "$TAG" == *".."* || "$TAG" == *"/"* ]]; then
             echo "FAIL: invalid release tag '$TAG'" >&2
             exit 1
@@ -594,7 +800,7 @@ jobs:
           | Platform | Architecture | Packages |
           | :--- | :--- | :--- |
           | **macOS 14+** | `arm64` / `amd64` | `.dmg`, `.app.tar.gz` |
-          | **Windows 10/11** | `amd64` / `arm64` | `.msix`, `-portable.zip` |
+          | **Windows 10/11** | `amd64` / `arm64` | `-setup.exe`, `.msix`, `-portable.zip` |
           | **Linux (Wayland & X11)** | `amd64` / `arm64` | `-preview.tar.gz`, `-preview.deb`, `-preview.rpm`, `-preview.pkg.tar.zst` |
 
           ## Checksum Verification
@@ -604,6 +810,14 @@ jobs:
           ```
           EOF
           fi
+
+      - name: Upload verified website release manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-website-manifest
+          path: release-website-manifest/latest.json
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Create GitHub Release
         env:
@@ -621,6 +835,7 @@ jobs:
     needs: [verify-gates, publish-release]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: read
     steps:
@@ -710,3 +925,146 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/aur_id_ed25519"
           rm -rf "$RUNNER_TEMP/aur-sums" "$RUNNER_TEMP/aur-divemakeup-bin"
+
+  sync-website:
+    name: Sync Release Manifest to Website (Cloudflare Pages)
+    needs: [verify-gates, publish-release]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !contains(needs.verify-gates.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    concurrency:
+      group: cloudflare-pages-dive-makeup-prod
+      cancel-in-progress: false
+    steps:
+      - name: Check Cloudflare Pages deployment token availability
+        id: cf_check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [[ -z "$CF_TOKEN" ]]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN secret not configured; skipping automated website release manifest sync."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: ${{ steps.cf_check.outputs.configured == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download verified release manifest artifact
+        if: ${{ steps.cf_check.outputs.configured == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-website-manifest
+          path: .release-manifest
+
+      - name: Validate manifest schema and install into website/public/releases/latest.json
+        if: ${{ steps.cf_check.outputs.configured == 'true' }}
+        env:
+          VER: ${{ needs.verify-gates.outputs.version }}
+          TAG: ${{ needs.verify-gates.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - ".release-manifest/latest.json" "website/public/releases/latest.json" "$VER" "$TAG" "$GH_REPO" <<'PY'
+          import json, os, re, sys, urllib.parse
+
+          src, dst, ver, tag, repo = sys.argv[1:6]
+          with open(src, "r", encoding="utf-8") as fh:
+              doc = json.load(fh)
+          if not isinstance(doc, dict):
+              raise SystemExit("FAIL: manifest root must be an object")
+          if doc.get("schema_version") != 1:
+              raise SystemExit(f"FAIL: unexpected schema_version={doc.get('schema_version')!r}")
+          if doc.get("version") != ver or doc.get("tag") != tag:
+              raise SystemExit(f"FAIL: manifest version/tag mismatch ({doc.get('version')!r}/{doc.get('tag')!r})")
+          safe_name_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+          sha_re = re.compile(r"^[0-9a-f]{64}$")
+          valid_formats = {
+              "darwin": {"dmg", "app.tar.gz"},
+              "windows": {"setup.exe", "portable.zip", "msix"},
+              "linux": {"deb", "rpm", "pkg.tar.zst", "tar.gz"},
+          }
+          def is_safe_url(raw, expected):
+              if raw != expected or not isinstance(raw, str):
+                  return False
+              if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in raw):
+                  return False
+              if ".." in raw or re.search(r"%2e|%2f|%5c", raw, re.IGNORECASE):
+                  return False
+              p = urllib.parse.urlsplit(raw)
+              return (
+                  p.scheme == "https"
+                  and p.hostname == "github.com"
+                  and p.username is None
+                  and p.password is None
+                  and p.port is None
+                  and not p.query
+                  and not p.fragment
+                  and urllib.parse.urlunsplit(p) == raw
+              )
+          expected_rel = f"https://github.com/{repo}/releases/tag/{tag}"
+          expected_sums = f"https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt"
+          if not is_safe_url(doc.get("release_url"), expected_rel):
+              raise SystemExit(f"FAIL: invalid release_url: {doc.get('release_url')!r}")
+          if not is_safe_url(doc.get("checksums_url"), expected_sums):
+              raise SystemExit(f"FAIL: invalid checksums_url: {doc.get('checksums_url')!r}")
+          assets = doc.get("assets")
+          if not isinstance(assets, list) or not assets:
+              raise SystemExit("FAIL: manifest assets must be a non-empty list")
+          for idx, a in enumerate(assets):
+              if not isinstance(a, dict):
+                  raise SystemExit(f"FAIL: assets[{idx}] must be an object")
+              name = a.get("name")
+              if not isinstance(name, str) or not safe_name_re.fullmatch(name) or ".." in name:
+                  raise SystemExit(f"FAIL: assets[{idx}] invalid name: {name!r}")
+              os_key = a.get("os")
+              if os_key not in valid_formats or a.get("arch") not in {"arm64", "amd64"}:
+                  raise SystemExit(f"FAIL: assets[{idx}] invalid os/arch")
+              if not isinstance(a.get("format"), str) or a["format"] not in valid_formats[os_key]:
+                  raise SystemExit(f"FAIL: assets[{idx}] invalid format {a.get('format')!r} for {os_key!r}")
+              expected_url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+              if not is_safe_url(a.get("url"), expected_url):
+                  raise SystemExit(f"FAIL: assets[{idx}] unsafe or mismatched url: {a.get('url')!r}")
+              if not isinstance(a.get("sha256"), str) or not sha_re.fullmatch(a["sha256"]):
+                  raise SystemExit(f"FAIL: assets[{idx}] invalid sha256")
+              if type(a.get("size_bytes")) is not int or a["size_bytes"] <= 0:
+                  raise SystemExit(f"FAIL: assets[{idx}] invalid size_bytes")
+              for bf in ("artifact_signed", "payload_signed", "notarized", "primary"):
+                  if type(a.get(bf)) is not bool:
+                      raise SystemExit(f"FAIL: assets[{idx}] {bf} must be bool")
+          os.makedirs(os.path.dirname(dst), exist_ok=True)
+          with open(src, "rb") as rf, open(dst, "wb") as wf:
+              wf.write(rf.read())
+          print(f"PASS: validated and installed {dst} ({len(assets)} assets).")
+          PY
+
+      - name: Build website and deploy to Cloudflare Pages
+        if: ${{ steps.cf_check.outputs.configured == 'true' }}
+        working-directory: website
+        env:
+          CLOUDFLARE_ACCOUNT_ID: d21ea03ded5500cc6d6bb84f8f27b7d0
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-droid-fallback fonts-wqy-microhei
+          node --version
+          NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+          if (( NODE_MAJOR < 20 )); then
+            echo "FAIL: Node.js >= 20 required (got $(node --version))" >&2
+            exit 1
+          fi
+          npm install -g pnpm@10.34.11
+          pnpm install --frozen-lockfile
+          pnpm build
+          cmp -s public/releases/latest.json out/releases/latest.json
+          npx --yes wrangler@4.177.0 pages deploy out \
+            --project-name=dive-makeup \
+            --branch=main \
+            --commit-hash="${GITHUB_SHA}" \
+            --commit-dirty=true

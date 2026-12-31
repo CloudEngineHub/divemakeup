@@ -60,11 +60,13 @@ if (existsSync(skillsIndexPath)) {
   skillSlugs = (skillsIndex.skills ?? []).map((skill) => skill.name).filter(Boolean);
 }
 const complianceRoutes = [
+  'download',
   'privacy',
   'support',
   'skills',
   ...skillSlugs.map((slug) => `skills/${slug}`),
   ...complianceLocales.flatMap((lang) => [
+    `${lang}/download`,
     `${lang}/privacy`,
     `${lang}/support`,
     `${lang}/skills`,
@@ -98,6 +100,14 @@ const headers = `/*
   Content-Type: application/json; charset=utf-8
   Cache-Control: public, max-age=3600
 
+/releases/latest.json
+  Content-Type: application/json; charset=utf-8
+  Cache-Control: public, max-age=60, must-revalidate
+
+/install.md
+  Content-Type: text/markdown; charset=utf-8
+  Cache-Control: public, max-age=300, must-revalidate
+
 /skills/v1/release.json
   Content-Type: application/json; charset=utf-8
   Cache-Control: public, max-age=60, must-revalidate
@@ -128,5 +138,5 @@ const headers = `/*
 
 writeFileSync(join(outDir, '_headers'), headers, 'utf8');
 console.log(
-  `postexport-pages: prepared Cloudflare Pages out/ with 8-locale homepages, privacy, support, skills catalog, and ${skillSlugs.length * (complianceLocales.length + 1)} skill detail mirrors (${skillSlugs.length} skills), 2-locale docs (/docs, /zh/docs), markdown, signed skills registry headers, and _headers.`,
+  `postexport-pages: prepared Cloudflare Pages out/ with 8-locale homepages, download, privacy, support, skills catalog, and ${skillSlugs.length * (complianceLocales.length + 1)} skill detail mirrors (${skillSlugs.length} skills), 2-locale docs (/docs, /zh/docs), markdown, /releases/latest.json, /install.md, signed skills registry headers, and _headers.`,
 );

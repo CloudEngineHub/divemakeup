@@ -1,19 +1,20 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import {
   CursorClickIcon,
   DownloadMinimalisticIcon,
   Microphone3Icon,
   ShieldCheckIcon,
 } from '@/components/icons/solar';
-import { latestReleaseUrl, repoUrl } from '@/lib/shared';
+import { repoUrl } from '@/lib/shared';
 import type { DiveCopy } from '@/lib/dive-copy-types';
 import { Mascot, type Mood } from './mascot';
 
 const POINT_ICONS = [Microphone3Icon, CursorClickIcon, ShieldCheckIcon] as const;
 
-export function HomeHero({ dive }: { dive: DiveCopy }) {
+export function HomeHero({ dive, downloadHref }: { dive: DiveCopy; downloadHref: string }) {
   const [taskIdx, setTaskIdx] = useState(0);
   const [step, setStep] = useState(0);
   const [os, setOs] = useState('');
@@ -119,11 +120,11 @@ export function HomeHero({ dive }: { dive: DiveCopy }) {
           </ul>
 
           <div className="mt-8 flex flex-wrap items-center gap-3">
-            <a href={latestReleaseUrl} target="_blank" rel="noreferrer" className="dm-button">
+            <Link href={downloadHref} className="dm-button">
               <DownloadMinimalisticIcon size={17} />
               <span>{dive.hero.download}</span>
               {os && <span className="opacity-75">· {os}</span>}
-            </a>
+            </Link>
             <a href={repoUrl} target="_blank" rel="noreferrer" className="dm-button-quiet">
               {dive.hero.github}
             </a>

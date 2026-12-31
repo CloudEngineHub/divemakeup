@@ -503,3 +503,59 @@ SUM_FILE="${OUT_ABS}/${SUM_NAME}"
 )
 echo "  -> Wrote ${SUM_FILE}"
 cat "$SUM_FILE"
+
+META_NAME="release-meta-linux-${ARCH}${FLAVOR_SUFFIX}.json"
+META_FILE="${OUT_ABS}/${META_NAME}"
+python3 - "$OUT_ABS" "$META_FILE" "$VERSION" "$ARCH" "$BUNDLE_MODE" "${ARTIFACTS[@]}" <<'PY'
+import hashlib, json, os, sys
+
+out_abs, meta_file, version, arch, bundle_mode = sys.argv[1:6]
+artifacts = sys.argv[6:]
+has_deb = any(a.endswith(".deb") for a in artifacts)
+
+records = []
+for name in artifacts:
+    path = os.path.join(out_abs, name)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    size_bytes = os.path.getsize(path)
+    if name.endswith(".deb"):
+        fmt = "deb"
+        primary = (bundle_mode == "thin")
+    elif name.endswith(".rpm"):
+        fmt = "rpm"
+        primary = False
+    elif name.endswith(".pkg.tar.zst"):
+        fmt = "arch-pkg"
+        primary = False
+    elif name.endswith(".tar.gz"):
+        fmt = "tar-gz"
+        primary = (bundle_mode == "thin" and not has_deb)
+    else:
+        raise SystemExit(f"FAIL: unexpected Linux artifact name: {name}")
+    records.append({
+        "filename": name,
+        "format": fmt,
+        "sha256": h.hexdigest(),
+        "size_bytes": size_bytes,
+        "artifact_signed": False,
+        "payload_signed": False,
+        "notarized": False,
+        "primary": primary,
+    })
+
+doc = {
+    "schema_version": 1,
+    "os": "linux",
+    "arch": arch,
+    "bundle_mode": bundle_mode,
+    "version": version,
+    "artifacts": records,
+}
+with open(meta_file, "w", encoding="utf-8", newline="\n") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+PY
+echo "  -> Wrote ${META_FILE}"

@@ -167,6 +167,7 @@ type SessionCore struct {
 	consentRev               atomic.Uint64
 	replayVisible            atomic.Bool
 	recoveredFromCorrupt     atomic.Bool
+	lastOnboardingPersistErr atomic.Value // Stores sanitized error message from last failed onboarding.json write.
 	effectiveLang            atomic.Value // Stores concrete Language for AI Tutor response language (Issue #11).
 	closed                   bool
 	closeWg                  sync.WaitGroup
@@ -285,14 +286,29 @@ func NewSessionCore(opts SessionCoreOptions) *SessionCore {
 	}
 
 	onbState := control.DefaultOnboardingState()
+	onbLoaded := false
 	if opts.OnboardingStore != nil {
 		if loaded, _, err := opts.OnboardingStore.Load(); err == nil {
 			onbState = loaded
+			onbLoaded = true
 		} else {
 			logger.Warn("onboarding store load failed, using default state", "err", err)
 		}
 	}
 	onb := control.NewOnboardingMachine(onbState, nowFn)
+	// Reconcile config.UI.OnboardingCompleted one-way from authoritative onboarding.json so
+	// stale config.json can never skip an incomplete v2 flow.
+	if onbLoaded {
+		authCompleted := onb.State().Completed
+		if cfg.UI.OnboardingCompleted != authCompleted {
+			cfg.UI.OnboardingCompleted = authCompleted
+			if opts.ConfigStore != nil && !recoveredFromCorrupt {
+				if err := opts.ConfigStore.Save(cfg); err != nil {
+					logger.Warn("reconcile config onboarding_completed failed", "err", err)
+				}
+			}
+		}
+	}
 
 	clk := opts.PlaybackClock
 	if clk == nil {
@@ -448,15 +464,65 @@ func (c *SessionCore) ActiveSandboxID() string {
 	return c.activeSandboxID
 }
 
+// LastOnboardingPersistError returns the most recent onboarding.json write failure message, if any.
+func (c *SessionCore) LastOnboardingPersistError() string {
+	if c == nil {
+		return ""
+	}
+	if v, ok := c.lastOnboardingPersistErr.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (c *SessionCore) recordOnboardingPersistResult(err error) {
+	if c == nil {
+		return
+	}
+	if err == nil {
+		c.lastOnboardingPersistErr.Store("")
+		return
+	}
+	c.lastOnboardingPersistErr.Store(err.Error())
+}
+
+// SetMicDeviceID validates and persists the preferred microphone device ID and hot-swaps the
+// underlying mic adapter when idle. System/loopback device IDs are rejected fail-closed.
+func (c *SessionCore) SetMicDeviceID(deviceID string) error {
+	clean := strings.TrimSpace(deviceID)
+	if clean != "" && config.IsForbiddenAudioDeviceID(clean) {
+		return errors.New("session: disallowed audio device id")
+	}
+	if _, err := c.SaveConfigPatch(func(cfg *config.Config) {
+		cfg.Audio.MicDeviceID = clean
+	}); err != nil {
+		return err
+	}
+	type deviceIDSetter interface {
+		SetDeviceID(string)
+	}
+	if setter, ok := c.mic.(deviceIDSetter); ok && setter != nil {
+		setter.SetDeviceID(clean)
+	}
+	return nil
+}
+
 // ApplyStartupResume reconciles --after-tcc-restart against persisted onboarding state and
 // authoritative OS permissions, immediately persisting consumption so stale markers never replay.
 func (c *SessionCore) ApplyStartupResume(afterTCCFlag bool) (bool, *control.Issue) {
 	perms := c.queryPermissions()
 
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	resumed, iss := c.onboarding.ApplyStartupResume(c.hostOS, afterTCCFlag, perms)
-	st := c.onboarding.State()
-	_ = c.persistOnboardingLocked(st)
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist onboarding state on startup resume; rolled back", "err", err)
+		return false, iss
+	}
+	c.recordOnboardingPersistResult(nil)
 	c.opMu.Unlock()
 
 	if iss != nil {
@@ -475,12 +541,14 @@ func (c *SessionCore) PrepareTCCRestart() (bool, *control.Issue) {
 	if allowed {
 		if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
 			c.onboarding.RollbackState(prev)
+			c.recordOnboardingPersistResult(err)
 			c.opMu.Unlock()
 			c.logger.Warn("failed to persist onboarding state prior to TCC restart; rolled back quota", "err", err)
 			failIss := control.NewIssue(control.IssueScreenPermissionRequired)
 			c.emitIssue(failIss)
 			return false, &failIss
 		}
+		c.recordOnboardingPersistResult(nil)
 	}
 	c.opMu.Unlock()
 
@@ -499,12 +567,14 @@ func (c *SessionCore) PrepareManualTCCRestart() bool {
 	if allowed {
 		if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
 			c.onboarding.RollbackState(prev)
+			c.recordOnboardingPersistResult(err)
 			c.opMu.Unlock()
 			c.logger.Warn("failed to persist onboarding state prior to manual TCC restart", "err", err)
 			failIss := control.NewIssue(control.IssueScreenPermissionRequired)
 			c.emitIssue(failIss)
 			return false
 		}
+		c.recordOnboardingPersistResult(nil)
 	}
 	c.opMu.Unlock()
 	return allowed
@@ -513,43 +583,82 @@ func (c *SessionCore) PrepareManualTCCRestart() bool {
 // RecordOnboardingShown records a zero-PII onboarding shown event.
 func (c *SessionCore) RecordOnboardingShown() {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	c.onboarding.MarkShown()
-	_ = c.persistOnboardingLocked(c.onboarding.State())
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		c.logger.Warn("failed to persist onboarding shown count; rolled back", "err", err)
+	} else {
+		c.recordOnboardingPersistResult(nil)
+	}
 	c.opMu.Unlock()
 }
 
 // RecordScreenPermissionPrompt records a zero-PII Screen Recording prompt click.
 func (c *SessionCore) RecordScreenPermissionPrompt() {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	c.onboarding.RecordScreenPermissionPrompt()
-	_ = c.persistOnboardingLocked(c.onboarding.State())
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		c.logger.Warn("failed to persist screen permission prompt count; rolled back", "err", err)
+	} else {
+		c.recordOnboardingPersistResult(nil)
+	}
 	c.opMu.Unlock()
 }
 
 // RecordMicPermissionPrompt records a zero-PII Microphone prompt click.
 func (c *SessionCore) RecordMicPermissionPrompt() {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	c.onboarding.RecordMicPermissionPrompt()
-	_ = c.persistOnboardingLocked(c.onboarding.State())
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		c.logger.Warn("failed to persist mic permission prompt count; rolled back", "err", err)
+	} else {
+		c.recordOnboardingPersistResult(nil)
+	}
 	c.opMu.Unlock()
 }
 
 // GoBackOnboarding moves one step backward in the onboarding wizard and persists progress (Audit P1-6).
 func (c *SessionCore) GoBackOnboarding() control.OnboardingStep {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	step := c.onboarding.GoBack()
-	_ = c.persistOnboardingLocked(c.onboarding.State())
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		step = prev.Step
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist onboarding go-back; rolled back", "err", err)
+		return step
+	}
+	c.recordOnboardingPersistResult(nil)
 	c.opMu.Unlock()
 	return step
 }
 
-// ResetOnboarding resets the wizard back to the Permissions step so users can re-run setup or sandboxes (Audit P1-6).
+// ResetOnboarding resets the wizard back to the v2 ConnectAI step so users can re-run setup or sandboxes (Audit P1-6).
 func (c *SessionCore) ResetOnboarding() control.OnboardingState {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	c.onboarding.Reset()
 	c.onboarding.AdvanceFromWelcome()
 	st := c.onboarding.State()
-	_ = c.persistOnboardingLocked(st)
+	if err := c.persistOnboardingLocked(st); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		st = prev
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist onboarding reset; rolled back", "err", err)
+		return st
+	}
+	c.recordOnboardingPersistResult(nil)
 	c.opMu.Unlock()
 	return st
 }
@@ -559,8 +668,18 @@ func (c *SessionCore) ResetOnboarding() control.OnboardingState {
 func (c *SessionCore) CheckAndAdvanceOnboardingPermissions(userGuidedToSettings, allowOfflineSkip bool) (bool, *control.Issue) {
 	perms := c.queryPermissions()
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	ok, iss := c.onboarding.AdvanceFromPermissions(c.hostOS, perms, userGuidedToSettings, allowOfflineSkip)
-	_ = c.persistOnboardingLocked(c.onboarding.State())
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist onboarding permission advance; rolled back", "err", err)
+		errIss := control.ClassifyError(err)
+		c.emitIssue(errIss)
+		return false, &errIss
+	}
+	c.recordOnboardingPersistResult(nil)
 	c.opMu.Unlock()
 	if iss != nil {
 		c.emitIssue(*iss)
@@ -568,34 +687,104 @@ func (c *SessionCore) CheckAndAdvanceOnboardingPermissions(userGuidedToSettings,
 	return ok, iss
 }
 
-// AdvanceOnboardingFromWelcome transitions Welcome -> Permissions.
+// CheckAndAdvanceOnboardingPermissionsForCapability advances from Permissions to LiveTry using the
+// minimum OS permission required for cap (VoiceCard=mic only, ScreenGuide/Operate=screen recording).
+// Rolls back onboarding state cleanly if atomic persistence fails.
+func (c *SessionCore) CheckAndAdvanceOnboardingPermissionsForCapability(cap control.OnboardingCapability) (control.OnboardingStep, bool, error) {
+	perms := c.queryPermissions()
+	c.opMu.Lock()
+	prev := c.onboarding.State()
+	step, ok := c.onboarding.AdvanceFromPermissionsForCapability(perms, cap)
+	if !ok {
+		c.opMu.Unlock()
+		return step, false, nil
+	}
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist capability-scoped permission advance; rolled back", "capability", cap, "err", err)
+		c.emitIssue(control.ClassifyError(err))
+		return prev.Step, false, err
+	}
+	c.recordOnboardingPersistResult(nil)
+	c.opMu.Unlock()
+	return step, true, nil
+}
+
+// AdvanceOnboardingFromWelcome transitions Welcome -> ConnectAI (v2).
 func (c *SessionCore) AdvanceOnboardingFromWelcome() control.OnboardingStep {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	step := c.onboarding.AdvanceFromWelcome()
-	_ = c.persistOnboardingLocked(c.onboarding.State())
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		step = prev.Step
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist onboarding welcome advance; rolled back", "err", err)
+		return step
+	}
+	c.recordOnboardingPersistResult(nil)
 	c.opMu.Unlock()
 	return step
 }
 
-// AdvanceOnboardingFromProvider transitions ProviderSetup -> Practice.
+// AdvanceOnboardingFromProvider transitions ConnectAI -> Permissions (v2).
+// If already advanced onto LiveTry (e.g. from a legacy Skip-Offline sequence), preserve LiveTry.
 func (c *SessionCore) AdvanceOnboardingFromProvider(skipped bool) control.OnboardingStep {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
+	if prev.Step == control.OnboardingStepLiveTry {
+		c.opMu.Unlock()
+		return prev.Step
+	}
 	step := c.onboarding.AdvanceFromProviderSetup(skipped)
-	_ = c.persistOnboardingLocked(c.onboarding.State())
+	if err := c.persistOnboardingLocked(c.onboarding.State()); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		step = prev.Step
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist onboarding provider advance; rolled back", "err", err)
+		return step
+	}
+	c.recordOnboardingPersistResult(nil)
 	c.opMu.Unlock()
 	return step
 }
 
 // CompleteOnboarding marks onboarding completed in both onboarding.json and config.json.
 func (c *SessionCore) CompleteOnboarding() {
+	_ = c.CompleteOnboardingWithError()
+}
+
+// CompleteOnboardingWithError marks onboarding completed in authoritative onboarding.json first,
+// rolling back in-memory state if persistence fails, and then mirrors onboarding_completed to config.json.
+func (c *SessionCore) CompleteOnboardingWithError() error {
 	c.opMu.Lock()
+	prev := c.onboarding.State()
 	st := c.onboarding.Finish()
-	_ = c.persistOnboardingLocked(st)
+	if err := c.persistOnboardingLocked(st); err != nil {
+		c.onboarding.RollbackState(prev)
+		c.recordOnboardingPersistResult(err)
+		c.opMu.Unlock()
+		c.logger.Warn("failed to persist onboarding completion; rolled back", "err", err)
+		c.emitIssue(control.ClassifyError(err))
+		return err
+	}
+	c.recordOnboardingPersistResult(nil)
+	prevCfgCompleted := c.cfg.UI.OnboardingCompleted
 	c.cfg.UI.OnboardingCompleted = true
+	var cfgErr error
 	if c.cfgStore != nil {
-		_ = c.cfgStore.Save(c.cfg)
+		if err := c.cfgStore.Save(c.cfg); err != nil {
+			cfgErr = err
+			c.cfg.UI.OnboardingCompleted = prevCfgCompleted
+			c.logger.Warn("failed to mirror onboarding_completed to config.json", "err", err)
+		}
 	}
 	c.opMu.Unlock()
+	return cfgErr
 }
 
 // HasActiveSession reports whether a live or sandbox Tutor session is currently installed and not stopped.

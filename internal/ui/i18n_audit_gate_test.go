@@ -461,6 +461,7 @@ func uiI18nLocale8Registry() []uiI18nLocale8Entry {
 		{name: "v091I18nDict", dict: v091I18nDict},
 		{name: "v092I18nDict", dict: v092I18nDict},
 		{name: "firstRunI18nDict", dict: firstRunI18nDict},
+		{name: "waveB2Labels", dict: waveB2Labels},
 		{name: "sandboxTargetI18nDict", dict: sandboxTargetI18nDict},
 		{name: "replayI18nDict", dict: replayI18nDict},
 		{name: "storeDict", dict: storeDict},

@@ -37,6 +37,16 @@ export function SiteFooter({ locale, activePage, localeHrefBuilder }: SiteFooter
           </Link>
 
           <div className="flex flex-wrap items-center gap-5 text-[13.5px] font-medium text-[#474d57] dark:text-[#b3b8c0]">
+            <Link
+              href={meta.downloadHref}
+              className={
+                activePage === 'download'
+                  ? 'font-semibold text-[#0b6b7d] dark:text-[#6ecfdd]'
+                  : 'transition hover:text-[#15181d] dark:hover:text-white'
+              }
+            >
+              {copy.nav.downloads}
+            </Link>
             <Link href={meta.docsHref} className="transition hover:text-[#15181d] dark:hover:text-white">
               {copy.footer.docs}
             </Link>

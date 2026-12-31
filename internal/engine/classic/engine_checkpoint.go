@@ -13,32 +13,51 @@ import (
 	"github.com/web-casa/divemakeup/internal/telemetry"
 )
 
+// UnresolvedSideEffectFailure records a failed or unconfirmed side-effect action that must be
+// explicitly retried and verified (or cleared by a user goal update) before done=true is accepted.
+type UnresolvedSideEffectFailure struct {
+	ActionKind        string `json:"action_kind"`
+	TargetFingerprint string `json:"target_fingerprint,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	FailedAtStep      int    `json:"failed_at_step"`
+	RecoveryMode      string `json:"recovery_mode,omitempty"`
+}
+
+func cloneUnresolvedSideEffectFailure(u *UnresolvedSideEffectFailure) *UnresolvedSideEffectFailure {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	return &cp
+}
+
 // CheckpointState captures a serializable, fail-closed execution checkpoint.
 // ResumeFromCheckpoint refuses to resume whenever HasAmbiguousPending is true or any
 // transcript step is unverified-submitted, pending, or unknown (Codex P0-3).
 type CheckpointState struct {
-	SchemaVersion                int              `json:"schema_version,omitempty"`
-	TaskID                       string           `json:"task_id"`
-	Prompt                       string           `json:"prompt"`
-	NextSeq                      int              `json:"next_seq"`
-	Transcript                   []StepTranscript `json:"transcript"`
-	HasAmbiguousPending          bool             `json:"has_ambiguous_pending"`
-	SafeToResume                 bool             `json:"safe_to_resume"`
-	ConsecutiveUnchanged         int              `json:"consecutive_unchanged,omitempty"`
-	SameActionUnchanged          int              `json:"same_action_unchanged,omitempty"`
-	LastUnchangedActionKey       string           `json:"last_unchanged_action_key,omitempty"`
-	LastUnconfirmedTextKey       string           `json:"last_unconfirmed_text_key,omitempty"`
-	LastUnconfirmedTextWindowID  string           `json:"last_unconfirmed_text_window_id,omitempty"`
-	LastUnconfirmedTextTargetRev uint64           `json:"last_unconfirmed_text_target_rev,omitempty"`
-	AntiRepeatAdvisory           string           `json:"anti_repeat_advisory,omitempty"`
-	LastOpenedBrowser            string           `json:"last_opened_browser,omitempty"`
-	DoneRejections               int              `json:"done_rejections,omitempty"`
-	ReflectorCalls               int              `json:"reflector_calls,omitempty"`
-	VerifiedMutatingSteps        int              `json:"verified_mutating_steps,omitempty"`
-	TotalImageBytesSent          int64            `json:"total_image_bytes_sent,omitempty"`
-	UniqueImagesSent             int              `json:"unique_images_sent,omitempty"`
-	ConversationMode             string           `json:"conversation_mode,omitempty"`
-	ReflectMode                  string           `json:"reflect_mode,omitempty"`
+	SchemaVersion                int                          `json:"schema_version,omitempty"`
+	TaskID                       string                       `json:"task_id"`
+	Prompt                       string                       `json:"prompt"`
+	NextSeq                      int                          `json:"next_seq"`
+	Transcript                   []StepTranscript             `json:"transcript"`
+	HasAmbiguousPending          bool                         `json:"has_ambiguous_pending"`
+	SafeToResume                 bool                         `json:"safe_to_resume"`
+	ConsecutiveUnchanged         int                          `json:"consecutive_unchanged,omitempty"`
+	SameActionUnchanged          int                          `json:"same_action_unchanged,omitempty"`
+	LastUnchangedActionKey       string                       `json:"last_unchanged_action_key,omitempty"`
+	LastUnconfirmedTextKey       string                       `json:"last_unconfirmed_text_key,omitempty"`
+	LastUnconfirmedTextWindowID  string                       `json:"last_unconfirmed_text_window_id,omitempty"`
+	LastUnconfirmedTextTargetRev uint64                       `json:"last_unconfirmed_text_target_rev,omitempty"`
+	AntiRepeatAdvisory           string                       `json:"anti_repeat_advisory,omitempty"`
+	LastOpenedBrowser            string                       `json:"last_opened_browser,omitempty"`
+	DoneRejections               int                          `json:"done_rejections,omitempty"`
+	ReflectorCalls               int                          `json:"reflector_calls,omitempty"`
+	VerifiedMutatingSteps        int                          `json:"verified_mutating_steps,omitempty"`
+	TotalImageBytesSent          int64                        `json:"total_image_bytes_sent,omitempty"`
+	UniqueImagesSent             int                          `json:"unique_images_sent,omitempty"`
+	ConversationMode             string                       `json:"conversation_mode,omitempty"`
+	ReflectMode                  string                       `json:"reflect_mode,omitempty"`
+	UnresolvedSideEffectFailure  *UnresolvedSideEffectFailure `json:"unresolved_side_effect_failure,omitempty"`
 }
 
 // ValidateForResume fails closed if checkpoint metadata is invalid, NextSeq regresses below
@@ -130,6 +149,11 @@ func (c CheckpointState) ValidateForResume() error {
 			return fmt.Errorf("classic: invalid checkpoint last_opened_browser: %w", err)
 		}
 	}
+	if c.UnresolvedSideEffectFailure != nil {
+		if strings.TrimSpace(c.UnresolvedSideEffectFailure.ActionKind) == "" || c.UnresolvedSideEffectFailure.FailedAtStep < 0 {
+			return errors.New("classic: invalid checkpoint unresolved_side_effect_failure")
+		}
+	}
 	return nil
 }
 
@@ -195,6 +219,7 @@ type resumeAntiRepeatState struct {
 	verifiedMutatingSteps        int
 	totalImageBytesSent          int64
 	uniqueImagesSent             int
+	unresolvedSideEffectFailure  *UnresolvedSideEffectFailure
 	cp                           CheckpointState
 }
 

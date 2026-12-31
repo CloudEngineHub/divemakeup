@@ -3,6 +3,8 @@ package classic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -124,12 +126,108 @@ func sensitiveRectsInFramePx(obs domain.ObservationSnapshot) ([]domain.Rect, err
 	return out, nil
 }
 
-func findFreshMatchingAXElement(fresh []grounding.Element, orig grounding.Element, maxDriftPx float64) (grounding.Element, bool) {
+type resolvedAXTargetMeta struct {
+	Role                string
+	Name                string
+	NeighborFingerprint string
+}
+
+func normalizeNeighborLabel(s string) string {
+	clean := strings.TrimSpace(strings.ToLower(s))
+	if clean == "" {
+		return ""
+	}
+	clean = strings.Join(strings.Fields(clean), " ")
+	return truncateRunesEllipsis(clean, 64)
+}
+
+// computeNeighborFingerprint derives a deterministic short SHA-256 hex digest from an element's
+// normalized parent/container title, role, name, and immediate non-sensitive sibling roles & names.
+// When ParentTitle is non-empty, sibling lookup stays within the same parent container so inserting
+// an unrelated row elsewhere does not perturb the fingerprint.
+func computeNeighborFingerprint(elems []grounding.Element, idx int) string {
+	if idx < 0 || idx >= len(elems) {
+		return ""
+	}
+	cur := elems[idx]
+	if cur.Sensitive {
+		return ""
+	}
+	curParent := normalizeNeighborLabel(cur.ParentTitle)
+	prevRole, prevName := "", ""
+	for i := idx - 1; i >= 0; i-- {
+		if elems[i].Sensitive {
+			continue
+		}
+		if curParent != "" && normalizeNeighborLabel(elems[i].ParentTitle) != curParent {
+			break
+		}
+		prevRole = normalizeNeighborLabel(elems[i].Role)
+		prevName = normalizeNeighborLabel(elems[i].Name)
+		break
+	}
+	nextRole, nextName := "", ""
+	for i := idx + 1; i < len(elems); i++ {
+		if elems[i].Sensitive {
+			continue
+		}
+		if curParent != "" && normalizeNeighborLabel(elems[i].ParentTitle) != curParent {
+			break
+		}
+		nextRole = normalizeNeighborLabel(elems[i].Role)
+		nextName = normalizeNeighborLabel(elems[i].Name)
+		break
+	}
+	payload := fmt.Sprintf("p=%s\x00r=%s\x00n=%s\x00prev=%s:%s\x00next=%s:%s",
+		curParent,
+		normalizeNeighborLabel(cur.Role),
+		normalizeNeighborLabel(cur.Name),
+		prevRole, prevName,
+		nextRole, nextName,
+	)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:8])
+}
+
+func findElementIndex(elems []grounding.Element, target grounding.Element) int {
+	for i, el := range elems {
+		if target.ID != "" && el.ID == target.ID && el.Role == target.Role && el.Name == target.Name && el.Bounds == target.Bounds {
+			return i
+		}
+	}
+	for i, el := range elems {
+		if el.Role == target.Role && el.Name == target.Name && el.ParentTitle == target.ParentTitle && el.Bounds == target.Bounds {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasDuplicateRoleName(elems []grounding.Element, target grounding.Element) bool {
+	count := 0
+	for _, el := range elems {
+		if !el.Enabled || el.Sensitive || !el.Bounds.Valid() {
+			continue
+		}
+		if el.Role == target.Role && el.Name == target.Name {
+			count++
+			if count > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func findFreshMatchingAXElement(fresh []grounding.Element, orig grounding.Element, origNeighborFP string, maxDriftPx float64) (grounding.Element, int, bool) {
+	type candMatch struct {
+		el  grounding.Element
+		idx int
+	}
 	origC := orig.Center()
-	var best grounding.Element
-	bestDist := math.Inf(1)
-	found := false
-	for _, cand := range fresh {
+	var candidates []candMatch
+	var idMatches []candMatch
+	for i, cand := range fresh {
 		if !cand.Enabled || cand.Sensitive || !cand.Bounds.Valid() {
 			continue
 		}
@@ -139,15 +237,47 @@ func findFreshMatchingAXElement(fresh []grounding.Element, orig grounding.Elemen
 		if orig.ID != "" && cand.ID != "" && cand.ID != orig.ID {
 			continue
 		}
-		cc := cand.Center()
-		dist := math.Hypot(cc.X-origC.X, cc.Y-origC.Y)
-		if dist <= maxDriftPx && dist < bestDist {
-			best = cand
-			bestDist = dist
-			found = true
+		cm := candMatch{el: cand, idx: i}
+		candidates = append(candidates, cm)
+		if orig.ID != "" && cand.ID == orig.ID {
+			idMatches = append(idMatches, cm)
 		}
 	}
-	return best, found
+	if len(idMatches) > 0 {
+		candidates = idMatches
+	}
+	if len(candidates) == 0 {
+		return grounding.Element{}, -1, false
+	}
+	if len(candidates) == 1 {
+		cm := candidates[0]
+		cc := cm.el.Center()
+		if math.Hypot(cc.X-origC.X, cc.Y-origC.Y) <= maxDriftPx {
+			return cm.el, cm.idx, true
+		}
+		return grounding.Element{}, -1, false
+	}
+	// Multiple elements share identical (Role, Name) with no unique ID separating them:
+	// require an exact, unique NeighborFingerprint match (fail closed if missing, 0, or >1).
+	wantFP := strings.TrimSpace(origNeighborFP)
+	if wantFP == "" {
+		return grounding.Element{}, -1, false
+	}
+	var fpMatches []candMatch
+	for _, cm := range candidates {
+		if computeNeighborFingerprint(fresh, cm.idx) == wantFP {
+			fpMatches = append(fpMatches, cm)
+		}
+	}
+	if len(fpMatches) != 1 {
+		return grounding.Element{}, -1, false
+	}
+	cm := fpMatches[0]
+	cc := cm.el.Center()
+	if math.Hypot(cc.X-origC.X, cc.Y-origC.Y) <= maxDriftPx {
+		return cm.el, cm.idx, true
+	}
+	return grounding.Element{}, -1, false
 }
 
 func isInteractiveAXRole(role string) bool {
@@ -480,8 +610,20 @@ func snapActionPointToUniqueLocalAX(
 	goos string,
 	preferWebContent bool,
 ) (domain.Point, string, bool) {
+	pt, dispID, _, _, ok := snapActionPointToUniqueLocalAXWithElem(origDesktopPt, targetOrSummary, origEls, obs, goos, preferWebContent)
+	return pt, dispID, ok
+}
+
+func snapActionPointToUniqueLocalAXWithElem(
+	origDesktopPt domain.Point,
+	targetOrSummary string,
+	origEls []grounding.Element,
+	obs domain.ObservationSnapshot,
+	goos string,
+	preferWebContent bool,
+) (domain.Point, string, *grounding.Element, int, bool) {
 	if !origDesktopPt.Valid() || len(origEls) == 0 {
-		return domain.Point{}, "", false
+		return domain.Point{}, "", nil, -1, false
 	}
 	frameW, frameH := 0, 0
 	if obs.Layout.EncodedSize.Valid() {
@@ -492,30 +634,34 @@ func snapActionPointToUniqueLocalAX(
 	if !hasLayout {
 		matched, ok := grounding.SnapPointToUniqueLocalAX(origDesktopPt, targetOrSummary, origEls, grounding.DefaultLocalAXSnapRadiusPx, preferWebContent)
 		if !ok {
-			return domain.Point{}, "", false
+			return domain.Point{}, "", nil, -1, false
 		}
-		return matched.Center(), "", true
+		idx := findElementIndex(origEls, matched)
+		cp := matched
+		return matched.Center(), "", &cp, idx, true
 	}
 	localPt, ok := projectDesktopPointToFrameFloatForOS(origDesktopPt, obs, frameW, frameH, goos)
 	if !ok {
-		return domain.Point{}, "", false
+		return domain.Point{}, "", nil, -1, false
 	}
 	projFrameElems, projOrigMap := projectAXElementsForObservation(origEls, obs, frameW, frameH, goos)
 	matched, ok := grounding.SnapPointToUniqueLocalAX(localPt, targetOrSummary, projFrameElems, grounding.DefaultLocalAXSnapRadiusPx, preferWebContent)
 	if !ok {
-		return domain.Point{}, "", false
+		return domain.Point{}, "", nil, -1, false
 	}
 	_, dispID, _ := mapFramePointToDesktopForOS(matched.Center(), obs, goos)
 	for i, pe := range projFrameElems {
 		if pe.ID == matched.ID && pe.Role == matched.Role && pe.Name == matched.Name && pe.ParentTitle == matched.ParentTitle && pe.Bounds == matched.Bounds {
-			return projOrigMap[i].Center(), dispID, true
+			origEl := projOrigMap[i]
+			origIdx := findElementIndex(origEls, origEl)
+			return origEl.Center(), dispID, &origEl, origIdx, true
 		}
 	}
 	desktopPt, dID, mapErr := mapFramePointToDesktopForOS(matched.Center(), obs, goos)
 	if mapErr != nil {
-		return domain.Point{}, "", false
+		return domain.Point{}, "", nil, -1, false
 	}
-	return desktopPt, dID, true
+	return desktopPt, dID, nil, -1, true
 }
 
 func resolveGroundedActionPointForOS(
@@ -545,6 +691,22 @@ func resolveGroundedActionPointWithWebPref(
 	goos string,
 	preferWebContent bool,
 ) (domain.Point, string, string, error) {
+	pt, dispID, source, _, _, err := resolveGroundedActionPointWithAX(ctx, vlm, mode, target, origDesktopPt, origEls, axTruncated, obs, goos, preferWebContent)
+	return pt, dispID, source, err
+}
+
+func resolveGroundedActionPointWithAX(
+	ctx context.Context,
+	vlm grounding.VLMResolver,
+	mode string,
+	target string,
+	origDesktopPt domain.Point,
+	origEls []grounding.Element,
+	axTruncated bool,
+	obs domain.ObservationSnapshot,
+	goos string,
+	preferWebContent bool,
+) (domain.Point, string, string, *grounding.Element, int, error) {
 	frameW, frameH := 0, 0
 	if obs.Layout.EncodedSize.Valid() {
 		frameW = int(obs.Layout.EncodedSize.Width)
@@ -583,14 +745,21 @@ func resolveGroundedActionPointWithWebPref(
 
 	gRes, gErr := grounding.ResolveTarget(ctx, vlm, gReq)
 	if gErr != nil {
-		return domain.Point{}, "", "", gErr
+		return domain.Point{}, "", "", nil, -1, gErr
 	}
 	if !hasLayout {
-		return gRes.Point, "", gRes.Source, nil
+		var matchedEl *grounding.Element
+		matchedIdx := -1
+		if gRes.MatchedElement != nil {
+			cp := *gRes.MatchedElement
+			matchedEl = &cp
+			matchedIdx = findElementIndex(origEls, cp)
+		}
+		return gRes.Point, "", gRes.Source, matchedEl, matchedIdx, nil
 	}
 	if gRes.Source == "raw" {
 		if origDesktopPt.Valid() {
-			return origDesktopPt, "", gRes.Source, nil
+			return origDesktopPt, "", gRes.Source, nil, -1, nil
 		}
 	}
 	if (gRes.Source == "ax_exact" || gRes.Source == "ax_spatial") && gRes.MatchedElement != nil {
@@ -599,16 +768,18 @@ func resolveGroundedActionPointWithWebPref(
 			for i, pe := range projFrameElems {
 				if pe.ID == m.ID && pe.Role == m.Role && pe.Name == m.Name && pe.ParentTitle == m.ParentTitle && pe.Bounds == m.Bounds {
 					_, dispID, _ := mapFramePointToDesktopForOS(gRes.Point, obs, goos)
-					return projOrigMap[i].Center(), dispID, gRes.Source, nil
+					origEl := projOrigMap[i]
+					origIdx := findElementIndex(origEls, origEl)
+					return origEl.Center(), dispID, gRes.Source, &origEl, origIdx, nil
 				}
 			}
 		}
 	}
 	desktopPt, dispID, mapErr := mapFramePointToDesktopForOS(gRes.Point, obs, goos)
 	if mapErr != nil {
-		return domain.Point{}, "", "", fmt.Errorf("classic: map grounded frame point to desktop failed: %w", mapErr)
+		return domain.Point{}, "", "", nil, -1, fmt.Errorf("classic: map grounded frame point to desktop failed: %w", mapErr)
 	}
-	return desktopPt, dispID, gRes.Source, nil
+	return desktopPt, dispID, gRes.Source, nil, -1, nil
 }
 
 func visibleAXFilterBounds(obs domain.ObservationSnapshot) domain.Rect {
@@ -1187,24 +1358,17 @@ func isEditableFocusAXRole(role string) bool {
 	return false
 }
 
-func resolveClickAXElement(
-	elemID int,
-	topAX []grounding.Element,
+func resolveHitAXElementWithIndex(
 	rawAXEls []grounding.Element,
 	targetPt domain.Point,
 	stepBefore domain.ObservationSnapshot,
-) *grounding.Element {
-	if elemID >= 1 && elemID <= len(topAX) {
-		cp := topAX[elemID-1]
-		return &cp
+) (*grounding.Element, int) {
+	if len(rawAXEls) == 0 || !targetPt.Valid() {
+		return nil, -1
 	}
-	if len(rawAXEls) == 0 {
-		return nil
-	}
-	if hit, err := grounding.HitTest(targetPt, rawAXEls); err != nil {
-		return nil
-	} else if hit != nil {
-		return hit
+	if hit, err := grounding.HitTest(targetPt, rawAXEls); err == nil && hit != nil {
+		idx := findElementIndex(rawAXEls, *hit)
+		return hit, idx
 	}
 	if stepBefore.Layout.EncodedSize.Valid() && len(stepBefore.Layout.Tiles) == 1 {
 		var dispBounds domain.Rect
@@ -1221,11 +1385,31 @@ func resolveClickAXElement(
 				int(stepBefore.Layout.EncodedSize.Height),
 			)
 			if hit, err := grounding.HitTest(targetPt, proj); err == nil && hit != nil {
-				return hit
+				for i, pe := range proj {
+					if pe.ID == hit.ID && pe.Role == hit.Role && pe.Name == hit.Name && pe.ParentTitle == hit.ParentTitle && pe.Bounds == hit.Bounds {
+						origEl := rawAXEls[i]
+						return &origEl, i
+					}
+				}
 			}
 		}
 	}
-	return nil
+	return nil, -1
+}
+
+func resolveClickAXElement(
+	elemID int,
+	topAX []grounding.Element,
+	rawAXEls []grounding.Element,
+	targetPt domain.Point,
+	stepBefore domain.ObservationSnapshot,
+) *grounding.Element {
+	if elemID >= 1 && elemID <= len(topAX) {
+		cp := topAX[elemID-1]
+		return &cp
+	}
+	el, _ := resolveHitAXElementWithIndex(rawAXEls, targetPt, stepBefore)
+	return el
 }
 
 func formatUserPointerHint(ptr *domain.Point, elements []grounding.Element) string {

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
@@ -94,6 +96,10 @@ type DesktopApp struct {
 	Replay         *ReplayUIState
 	SandboxPreview *SandboxPreviewState
 	CircleAsk      *CircleAskState
+	ResultCard     *ResultCardState
+	DoneToast      *DoneToastState
+	CopilotNotes   *CopilotNotesController
+	CopilotNotesUI *CopilotNotesUIState
 	Dispatcher     *UIDispatcher
 	Core           *SessionCore
 	Parser         *dsl.StreamingCommandParser
@@ -406,6 +412,7 @@ type DesktopApp struct {
 	hideFromScreenShare                atomic.Bool
 	liveSharingActive                  atomic.Bool
 	livePreProbeActive                 atomic.Bool
+	protectedWindows                   protectedWindowRegistry
 	phaseProtEpoch                     atomic.Uint64
 	onProtectionChangeFunc             atomic.Value // func(hide, liveAct bool) scheduled async on main thread
 	onPrepareLiveCaptureProtectionFunc atomic.Value // func(active bool) bool synced before StartLiveSession capture probe
@@ -418,6 +425,23 @@ type DesktopApp struct {
 	onVisualDodgeActionFunc            atomic.Value // func(string, domain.Point, []dsl.AnnotationCommand) invoked on main thread for LiveBar visual anti-occlusion (v0.5.3)
 	onRefreshTrayFunc                  atomic.Value // func() invoked when AI/busy/permission/shortcut state changes
 	onSyncQuickSettingsFunc            atomic.Value // func() invoked when config/keys/permissions/skills change
+	onDestroyAuxWindowsFunc            atomic.Value // func() invoked on quit to unregister/destroy ResultCard/DoneToast/CopilotNotes
+	onCopilotThemeChangeFunc           atomic.Value // func(ThemeMode) invoked when theme changes
+	copilotNotesCtx                    atomic.Pointer[mygoui.Context]
+	copilotNotesOpen                   atomic.Bool
+	approvalWindowOpen                 atomic.Bool
+	dictationMu                        sync.Mutex
+	dictationOpening                   bool
+	dictationAwaiting                  bool
+	dictationSeq                       uint64
+	dictationToken                     uint64
+	dictationAutoCancel                context.CancelFunc
+	dictationAppID                     string
+	dictationAppTitle                  string
+	dictationPolishSeq                 uint64
+	dictationPolishCancel              context.CancelFunc
+	dictationPolishFn                  func(context.Context, string) (string, error)
+	dictationAppMetaFn                 func() (string, string)
 
 	sessionActionOnce sync.Once
 	sessionActionMu   sync.Mutex
@@ -574,6 +598,28 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 	lb := NewCompactLiveBarStateWithLang(sharedLang, initialEpoch)
 	qi := NewQuickInputStateWithLang(sharedLang)
 	circleAsk := NewCircleAskState(sharedLang)
+	rc := NewResultCardState(initLang)
+	dt := NewDoneToastState(initLang)
+	notesDataDir := ""
+	if !opts.SmokeExit {
+		cfgPath := strings.TrimSpace(opts.ConfigPath)
+		if cfgPath == "" {
+			if defPath, err := config.DefaultConfigPath(); err == nil {
+				cfgPath = defPath
+			}
+		}
+		if cfgPath != "" {
+			notesDataDir = filepath.Dir(cfgPath)
+		}
+	}
+	cn, cnErr := NewCopilotNotesController(CopilotNotesOptions{
+		DataDir:    notesDataDir,
+		StoreBuild: buildflags.IsStoreBuild(),
+	})
+	if cnErr != nil && opts.Logger != nil {
+		opts.Logger.Warn("copilot notes repository unavailable", "err", cnErr)
+	}
+	cnUI := NewCopilotNotesUIState(cn.Snapshot())
 
 	app := &DesktopApp{
 		Epochs:           epochs,
@@ -583,6 +629,10 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		OverlayManager:   ovMgr,
 		QuickInput:       qi,
 		CircleAsk:        circleAsk,
+		ResultCard:       rc,
+		DoneToast:        dt,
+		CopilotNotes:     cn,
+		CopilotNotesUI:   cnUI,
 		parallelQA:       &ParallelQAController{},
 		specObsCache:     &SpeculativeObsCache{},
 		specModelCache:   &SpeculativeModelCache{},
@@ -597,7 +647,58 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		done:             make(chan struct{}),
 		closeDone:        make(chan struct{}),
 	}
+	app.dictationPolishFn = func(ctx context.Context, prompt string) (string, error) {
+		if app.Core == nil {
+			return "", errAINotConnected
+		}
+		return RunReadOnlyTextCompletion(
+			ctx,
+			app.Core.Config(),
+			app.Core.secrets,
+			"Return only the polished dictation text verbatim without quotes, explanations, or markdown formatting.",
+			prompt,
+			384,
+			nil,
+		)
+	}
+	app.CopilotNotes.SetSummarizer(func(ctx context.Context, transcript string) (CopilotSummaryResult, error) {
+		if app.Core == nil {
+			return fallbackCopilotSummary(transcript), nil
+		}
+		raw, err := RunReadOnlyTextCompletion(
+			ctx,
+			app.Core.Config(),
+			app.Core.secrets,
+			`Summarize the transcript into concise JSON strictly matching {"key_points":["..."],"action_items":["..."]}. Never fabricate speaker labels or extra prose.`,
+			transcript,
+			512,
+			nil,
+		)
+		if err != nil {
+			return fallbackCopilotSummary(transcript), nil
+		}
+		return parseCopilotSummaryResponse(raw, transcript), nil
+	})
 	appRef.Store(app)
+	rc.OnInsert = func(text string) {
+		go func(payload string) {
+			app.ipcMu.Lock()
+			lc := app.launcherClient
+			app.ipcMu.Unlock()
+			outcome := RouteDictationInsert(context.Background(), lc, payload, strings.Contains(payload, "\n"))
+			if outcome.Route == DictationRouteToast {
+				app.showDoneToastForDictation(outcome.Text)
+				if app.ResultCard != nil {
+					app.ResultCard.Hide()
+				}
+			}
+		}(text)
+	}
+	if cn != nil && !opts.SmokeExit {
+		if hist, err := cn.ListHistory(); err == nil {
+			cnUI.SetHistory(hist)
+		}
+	}
 	if micAdapter != nil {
 		// Wire lock-free atomic RMS side-tap onto BOTH LiveBar and IslandSheet UI threads,
 		// discarding stale queued callbacks cleanly on Stop or epoch switches.
@@ -685,6 +786,7 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 				if isErr {
 					app.clearExplicitPTTCommit()
 					app.cancelVADPrestart(true)
+					app.clearDictationPending()
 				}
 				if !app.turnBusy.Load() || isErr {
 					app.setVoiceTranscribing(false)
@@ -762,6 +864,7 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 					app.cancelVADPrestart(true)
 					app.cancelPendingRealtimeVoiceExec()
 					app.cancelTransientV0102State()
+					app.clearDictationPending()
 					if !app.isExecTaskActiveOrSubmitting() {
 						app.clearLastSubmittedDraftAndUI()
 					}
@@ -1024,6 +1127,9 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 						app.playEarcon(EarconDone)
 					}
 					app.setLiveBarOrbDone(full)
+					if !app.opts.SmokeExit && !app.isExecModeActive() {
+						app.showResultCard(v092Label(app.currentLangSnapshot(), "qa_result_title"), full, "", false)
+					}
 					app.Dispatcher.Post(WindowRoleQuickInput, func() {
 						if app.QuickInput != nil {
 							app.QuickInput.UpdateStreamingReply(full)
@@ -1044,6 +1150,12 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 				}
 			},
 			OnUserTranscript: func(ep uint64, turnID string, text string) {
+				if app.tryConsumeDictationTranscript(text) {
+					return
+				}
+				if app.tryConsumeCopilotNotesTranscript(text) {
+					return
+				}
 				app.handleUserTranscript(ep, turnID, text)
 			},
 			OnUserPartialTranscript: func(ep uint64, turnID string, text string) {
@@ -1141,6 +1253,7 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 			},
 			OnEmptyUtterance: func() {
 				app.clearExplicitPTTCommit()
+				app.clearDictationPending()
 				app.setVoiceTranscribing(false)
 				app.turnBusy.Store(false)
 				app.triggerTrayRefresh()
@@ -1216,14 +1329,14 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 	})
 	app.Core = core
 	core.SetSpeculativeObsCache(app.specObsCache)
-	core.SetPrivacyPauseCallback(func(paused bool) {
-		if paused {
-			app.cancelSpeculativePrefill()
-		}
-	})
+	app.bindPrivacyPauseCallback()
 
 	// Apply ephemeral CLI overrides in memory ONLY (never overwriting user's config.json; Pi P1-4).
 	initCfg := core.Config()
+	if cn != nil {
+		cn.UpdateAudioSource(initCfg.Audio.EffectiveSystemAudioEnabled())
+		cnUI.SetSnapshot(cn.Snapshot())
+	}
 	core.SetExecTaskActiveFn(app.isExecTaskActiveOrSubmitting)
 	if micAdapter != nil {
 		micAdapter.SetDeviceID(initCfg.Audio.MicDeviceID)
@@ -1638,9 +1751,25 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		bc := app.brokerClient
 		app.ipcMu.Unlock()
 		if bc == nil {
+			if scope == dataClearScopeMeetingNotes && userConfirmed && app.CopilotNotes != nil {
+				n, err := app.CopilotNotes.ClearHistory(ctx, nil)
+				if err == nil {
+					app.syncCopilotNotesUI()
+				}
+				return int64(n), err
+			}
 			return 0, errBrokerUnavailableForClear
 		}
-		return bc.ClearDataScope(ctx, scope, userConfirmed)
+		deleted, err := bc.ClearDataScope(ctx, scope, userConfirmed)
+		if err == nil && scope == dataClearScopeMeetingNotes {
+			if userConfirmed && app.CopilotNotes != nil {
+				if _, cErr := app.CopilotNotes.ClearHistory(ctx, nil); errors.Is(cErr, ErrCopilotRepoUnavailable) {
+					app.CopilotNotes.resetInMemoryState()
+				}
+			}
+			app.syncCopilotNotesUI()
+		}
+		return deleted, err
 	}
 	app.Settings.OnPruneCompletedCheckpoints = func(ctx context.Context) error {
 		app.ipcMu.Lock()
@@ -1669,6 +1798,10 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		app.hideFromScreenShare.Store(cfg.Privacy.HideWindowsFromScreenShare)
 		if app.micAdapter != nil {
 			app.micAdapter.SetDeviceID(cfg.Audio.MicDeviceID)
+		}
+		if app.CopilotNotes != nil {
+			app.CopilotNotes.UpdateAudioSource(cfg.Audio.EffectiveSystemAudioEnabled())
+			app.syncCopilotNotesUI()
 		}
 		if fn, ok := app.onProtectionChangeFunc.Load().(func(bool, bool)); ok && fn != nil {
 			fn(cfg.Privacy.HideWindowsFromScreenShare, app.effectiveLiveCaptureActive())
@@ -2072,6 +2205,85 @@ func (a *DesktopApp) effectiveLiveCaptureActive() bool {
 	return a.liveSharingActive.Load() || a.livePreProbeActive.Load()
 }
 
+type protectedWindowEntry struct {
+	window    *mygo.Window
+	isOverlay bool
+}
+
+type protectedWindowRegistry struct {
+	mu      sync.Mutex
+	windows map[*mygo.Window]bool // value = isOverlay
+}
+
+func (r *protectedWindowRegistry) register(w *mygo.Window, isOverlay bool) bool {
+	if w == nil {
+		return false
+	}
+	r.mu.Lock()
+	if r.windows == nil {
+		r.windows = make(map[*mygo.Window]bool)
+	}
+	_, existed := r.windows[w]
+	r.windows[w] = isOverlay
+	r.mu.Unlock()
+	return !existed
+}
+
+func (r *protectedWindowRegistry) unregister(w *mygo.Window) bool {
+	if w == nil {
+		return false
+	}
+	r.mu.Lock()
+	_, existed := r.windows[w]
+	delete(r.windows, w)
+	r.mu.Unlock()
+	return existed
+}
+
+func (r *protectedWindowRegistry) snapshot() []protectedWindowEntry {
+	r.mu.Lock()
+	if len(r.windows) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	out := make([]protectedWindowEntry, 0, len(r.windows))
+	for w, isOverlay := range r.windows {
+		out = append(out, protectedWindowEntry{window: w, isOverlay: isOverlay})
+	}
+	r.mu.Unlock()
+	return out
+}
+
+func (a *DesktopApp) applyWindowProtection(w *mygo.Window, isOverlay bool, hide, liveAct bool) {
+	if w == nil {
+		return
+	}
+	if isOverlay {
+		applyOverlayWindowProtection(w, hide)
+		return
+	}
+	applyNormalWindowProtection(w, hide, liveAct)
+}
+
+func (a *DesktopApp) registerProtectedWindow(w *mygo.Window, isOverlay bool) {
+	if a == nil || w == nil {
+		return
+	}
+	if a.protectedWindows.register(w, isOverlay) {
+		// Clear any stale latch entry if this *mygo.Window address was previously freed and reused.
+		clearWindowProtectionCache(w)
+	}
+	a.applyWindowProtection(w, isOverlay, a.hideFromScreenShare.Load(), a.effectiveLiveCaptureActive())
+}
+
+func (a *DesktopApp) unregisterProtectedWindow(w *mygo.Window) {
+	if a == nil || w == nil {
+		return
+	}
+	a.protectedWindows.unregister(w)
+	clearWindowProtectionCache(w)
+}
+
 func (a *DesktopApp) ensureSessionActionWorker() chan func() {
 	a.sessionActionOnce.Do(func() {
 		a.sessionActionMu.Lock()
@@ -2206,6 +2418,13 @@ func (a *DesktopApp) Close() {
 		a.clearLastSubmittedDraft()
 		a.cancelPendingRealtimeVoiceExec()
 		a.cancelTransientV0102State()
+		a.clearDictationPending()
+		if a.ResultCard != nil {
+			a.ResultCard.Hide()
+		}
+		if a.DoneToast != nil {
+			a.DoneToast.Hide()
+		}
 		a.clearPendingClarification()
 		a.clearPendingConsentExec()
 		a.stopExecTrayTimer("")
@@ -2640,6 +2859,9 @@ func (a *DesktopApp) Run() error {
 		a.cancelCursorCompanionAsync()
 		a.Settings.ClearDraft()
 		mygo.GlobalShortcut.UnregisterAll()
+		if fn, ok := a.onDestroyAuxWindowsFunc.Load().(func()); ok && fn != nil {
+			fn()
+		}
 		if a.opts.OnBeforeQuit != nil {
 			a.opts.OnBeforeQuit()
 		}
@@ -2824,11 +3046,17 @@ func (a *DesktopApp) Run() error {
 		}
 		liveWin := mygo.NewWindow(liveOpts)
 		applyWindowAppIcon(liveWin)
-		applyNormalWindowProtection(liveWin, hideFromShare, false)
+		a.registerProtectedWindow(liveWin, false)
 		liveWin.SetVisibleOnAllWorkspaces(true)
 		a.liveBarVisible.Store(!liveOpts.Hidden)
 
 		var inputWin *mygo.Window
+		var handleFileDrop func(paths []string, expandFromLiveBar bool)
+		liveWin.OnFileDrop(func(e *mygo.FileDropEvent) {
+			if e != nil && handleFileDrop != nil {
+				handleFileDrop(e.Paths, true)
+			}
+		})
 		setLiveBarPos := func(x, y int) {
 			if a.islandHandoff.ShouldSkipLiveBarWindowOps() {
 				return
@@ -3219,7 +3447,12 @@ func (a *DesktopApp) Run() error {
 			inputWin.SetMenu(mygo.NewMenu(nil))
 		}
 		applyWindowAppIcon(inputWin)
-		applyNormalWindowProtection(inputWin, hideFromShare, false)
+		a.registerProtectedWindow(inputWin, false)
+		inputWin.OnFileDrop(func(e *mygo.FileDropEvent) {
+			if e != nil && handleFileDrop != nil {
+				handleFileDrop(e.Paths, false)
+			}
+		})
 		closeIslandSheetWithMode := func(hideBar bool) {
 			wasActive := a.islandHandoff.IsActive()
 			a.islandHandoff.BeginClose()
@@ -3323,6 +3556,68 @@ func (a *DesktopApp) Run() error {
 		}
 		openIslandSheet := func(initialMode IslandSheetMode) {
 			openIslandSheetWithOptions(initialMode, true)
+		}
+		handleFileDrop = func(paths []string, expandFromLiveBar bool) {
+			if len(paths) == 0 || quitting.Load() || a.QuickInput == nil {
+				return
+			}
+			existingCount, existingBytes := a.QuickInput.DroppedAttachmentsUsage()
+			go func(rawPaths []string, baseCount, baseBytes int, expand bool) {
+				staged, rejects := StageDroppedFilePaths(rawPaths, baseCount, baseBytes)
+				if len(staged) == 0 && len(rejects) == 0 {
+					return
+				}
+				if a.Dispatcher != nil {
+					a.Dispatcher.Post(WindowRoleQuickInput, func() {
+						if a.QuickInput == nil {
+							return
+						}
+						addedCount := 0
+						allRejects := slices.Clone(rejects)
+						if len(staged) > 0 {
+							excess := a.QuickInput.AppendDroppedAttachments(staged)
+							addedCount = len(staged) - len(excess)
+							if addedCount < 0 {
+								addedCount = 0
+							}
+							allRejects = append(allRejects, excess...)
+						}
+						lang := a.currentLangSnapshot()
+						if a.QuickInput.Lang != nil {
+							lang = a.QuickInput.Lang.Get()
+						}
+						var hints []string
+						if addedCount > 0 {
+							hints = append(hints, fmt.Sprintf(v092Label(lang, "file_drop_staged_fmt"), addedCount))
+						}
+						if len(allRejects) > 0 {
+							hints = append(hints, fmt.Sprintf(v092Label(lang, "file_drop_rejected_fmt"), len(allRejects), strings.Join(allRejects, "; ")))
+						}
+						if a.QuickInput.StatusHint != nil && len(hints) > 0 {
+							a.QuickInput.StatusHint.Set(strings.Join(hints, " "))
+						}
+						if HasUnconfirmedSensitive(a.QuickInput.DroppedAttachmentsSnapshot()) && a.QuickInput.ErrorText != nil {
+							a.QuickInput.ErrorText.Set(v092Label(lang, "file_drop_sensitive_block"))
+						}
+					})
+				}
+				if expand {
+					mygo.RunOnMain(func() {
+						if !quitting.Load() {
+							openIslandSheetWithOptions(IslandModePrompt, false)
+						}
+					})
+				}
+			}(slices.Clone(paths), existingCount, existingBytes, expandFromLiveBar)
+		}
+		a.QuickInput.OnDropPaths = func(paths []string) {
+			handleFileDrop(paths, false)
+		}
+		a.QuickInput.OnConfirmAttachment = func(id string) {
+			a.QuickInput.ConfirmDroppedAttachmentRisk(id)
+		}
+		a.QuickInput.OnRemoveAttachment = func(id string) {
+			a.QuickInput.RemoveDroppedAttachment(id)
 		}
 		a.QuickInput.OnDesiredSize = func(w, h int) {
 			var wa domain.Rect
@@ -3483,7 +3778,7 @@ func (a *DesktopApp) Run() error {
 		}
 		settingsWin := mygo.NewWindow(settingsOpts)
 		applyWindowAppIcon(settingsWin)
-		applyNormalWindowProtection(settingsWin, hideFromShare, false)
+		a.registerProtectedWindow(settingsWin, false)
 		settingsWin.OnHide(func() {
 			a.settingsVisible.Store(false)
 			if a.Core != nil {
@@ -3567,7 +3862,7 @@ func (a *DesktopApp) Run() error {
 		}
 		onbWin := mygo.NewWindow(onbOpts)
 		applyWindowAppIcon(onbWin)
-		applyNormalWindowProtection(onbWin, hideFromShare, false)
+		a.registerProtectedWindow(onbWin, false)
 		onbWin.OnHide(func() {
 			a.onboardingVisible.Store(false)
 		})
@@ -3582,7 +3877,7 @@ func (a *DesktopApp) Run() error {
 
 		// 4b. Built-in 100% Native GPU Replay timeline window (capture-side exclusion + optional stealth).
 		replayWin := NewReplayWindow(a.Replay)
-		applyNormalWindowProtection(replayWin, hideFromShare, false)
+		a.registerProtectedWindow(replayWin, false)
 		closeReplay := func() {
 			a.replayVisible.Store(false)
 			a.replayLoadGen.Add(1) // Invalidate any in-flight async Replay load (Codex P2-07).
@@ -3605,7 +3900,7 @@ func (a *DesktopApp) Run() error {
 		// 4c. Interactive offline visual Sandbox Preview window (Audit P0-6).
 		sandboxWin := mygo.NewWindow(SandboxWindowOptions(a.SandboxPreview))
 		applyWindowAppIcon(sandboxWin)
-		applyNormalWindowProtection(sandboxWin, hideFromShare, false)
+		a.registerProtectedWindow(sandboxWin, false)
 		sandboxWin.OnHide(func() {
 			a.sandboxVisible.Store(false)
 		})
@@ -3666,7 +3961,7 @@ func (a *DesktopApp) Run() error {
 				restoreLiveBarAfterCircleCancel()
 			})
 		})
-		applyOverlayWindowProtection(circleAskWin, hideFromShare)
+		a.registerProtectedWindow(circleAskWin, true)
 		circleAskWin.SetVisibleOnAllWorkspaces(true)
 		circleAskWin.OnClose(func(e *mygo.CloseEvent) {
 			if quitting.Load() {
@@ -3899,6 +4194,345 @@ func (a *DesktopApp) Run() error {
 		a.QuickInput.OnCircleAsk = triggerCircleAsk
 		a.QuickInput.OnClearCircleAsk = a.clearPendingCircleAsk
 
+		// 4e. Lazy/reusable ResultCard, DoneToast & CopilotNotes windows registered in dynamic content-protection registry.
+		var (
+			auxWinMu        sync.Mutex
+			resultCardWin   *mygo.Window
+			doneToastWin    *mygo.Window
+			copilotNotesWin *mygo.Window
+			copilotThemeSig = mygoui.NewSignal(NormalizeThemeMode(a.Core.Config().UI.Theme))
+			copilotLangSig  = mygoui.NewSignal(a.currentLangSnapshot())
+		)
+		a.onCopilotThemeChangeFunc.Store(func(mode ThemeMode) {
+			if ctx := a.copilotNotesCtx.Load(); ctx != nil {
+				ctx.Post(func() {
+					copilotThemeSig.Set(mode)
+				})
+			}
+		})
+		ensureResultCardWin := func() *mygo.Window {
+			auxWinMu.Lock()
+			if resultCardWin != nil {
+				w := resultCardWin
+				auxWinMu.Unlock()
+				return w
+			}
+			auxWinMu.Unlock()
+			cursor := mygo.Screen.CursorScreenPoint()
+			wa := activeWorkAreaForPoint(cursor.X, cursor.Y)
+			bounds := ComputeResultCardBounds(wa, ResultCardDefaultWidth, ResultCardDefaultHeight)
+			opts := ResultCardWindowOptions(bounds)
+			opts.Hidden = true
+			opts.Content = mygoui.View(func() { renderResultCardView(a.ResultCard) })
+			w := mygo.NewWindow(opts)
+			applyWindowAppIcon(w)
+			a.registerProtectedWindow(w, false)
+			w.SetVisibleOnAllWorkspaces(true)
+			w.OnClose(func(e *mygo.CloseEvent) {
+				if quitting.Load() {
+					return
+				}
+				e.PreventDefault()
+				if a.ResultCard != nil {
+					a.ResultCard.Hide()
+				}
+				w.Hide()
+			})
+			auxWinMu.Lock()
+			resultCardWin = w
+			auxWinMu.Unlock()
+			return w
+		}
+		ensureDoneToastWin := func() *mygo.Window {
+			auxWinMu.Lock()
+			if doneToastWin != nil {
+				w := doneToastWin
+				auxWinMu.Unlock()
+				return w
+			}
+			auxWinMu.Unlock()
+			cursor := mygo.Screen.CursorScreenPoint()
+			wa := activeWorkAreaForPoint(cursor.X, cursor.Y)
+			bounds := ComputeDoneToastBounds(wa, DoneToastDefaultWidth, DoneToastDefaultHeight)
+			opts := DoneToastWindowOptions(bounds)
+			opts.Hidden = true
+			opts.Content = mygoui.View(func() { renderDoneToastView(a.DoneToast) })
+			w := mygo.NewWindow(opts)
+			applyWindowAppIcon(w)
+			a.registerProtectedWindow(w, false)
+			w.SetVisibleOnAllWorkspaces(true)
+			w.OnClose(func(e *mygo.CloseEvent) {
+				if quitting.Load() {
+					return
+				}
+				e.PreventDefault()
+				w.Hide()
+			})
+			auxWinMu.Lock()
+			doneToastWin = w
+			auxWinMu.Unlock()
+			return w
+		}
+		ensureCopilotNotesWin := func() *mygo.Window {
+			auxWinMu.Lock()
+			if copilotNotesWin != nil {
+				w := copilotNotesWin
+				auxWinMu.Unlock()
+				return w
+			}
+			auxWinMu.Unlock()
+			opts := mygo.WindowOptions{
+				Title:         v092Label(a.currentLangSnapshot(), "copilot_window_title"),
+				Width:         560,
+				Height:        680,
+				MinWidth:      440,
+				MinHeight:     420,
+				Hidden:        true,
+				DisableResize: false,
+				Vibrancy:      mygo.VibrancyNone,
+				CornerRadius:  0,
+				Content: mygoui.View(func() {
+					ctx := mygoui.Current()
+					a.copilotNotesCtx.Store(ctx)
+					applyGlacierTheme(ctx, copilotThemeSig.Peek(), false)
+					mygoui.Watch(copilotThemeSig.Get, func(next, _ ThemeMode) {
+						applyGlacierTheme(ctx, next, false)
+					})
+					mygoui.ScrollView().Style(ccContentScroll).Children(func() {
+						mygoui.Column().Style(ccContentInner).Children(func() {
+							mygoui.Dynamic(func() {
+								curLang := copilotLangSig.Get()
+								cbs := CopilotNotesCallbacks{
+									OnToggleStart: func() {
+										if a.CopilotNotes != nil {
+											a.CopilotNotes.Start()
+											a.syncCopilotNotesUI()
+											if !a.opts.SmokeExit && a.Core != nil {
+												go func() {
+													if err := a.Core.StartHandsFreeAtomic(); err != nil && a.Logger != nil {
+														a.Logger.Debug("copilot notes hands-free start skipped", "err", err)
+													}
+												}()
+											}
+										}
+									},
+									OnTogglePause: func() {
+										if a.CopilotNotes == nil {
+											return
+										}
+										if a.CopilotNotes.Snapshot().Paused {
+											a.CopilotNotes.Resume()
+											if !a.opts.SmokeExit && a.Core != nil {
+												go func() {
+													if err := a.Core.StartHandsFreeAtomic(); err != nil && a.Logger != nil {
+														a.Logger.Debug("copilot notes hands-free resume skipped", "err", err)
+													}
+												}()
+											}
+										} else {
+											a.CopilotNotes.Pause()
+											if !a.opts.SmokeExit && a.Core != nil {
+												a.Core.StopListening(PTTSourceHandsFree)
+											}
+										}
+										a.syncCopilotNotesUI()
+									},
+									OnSummarizeNow: func() {
+										if a.CopilotNotes == nil {
+											return
+										}
+										go func() {
+											sCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+											defer cancel()
+											_, err := a.CopilotNotes.RequestSummary(sCtx)
+											a.syncCopilotNotesUI()
+											if c := a.copilotNotesCtx.Load(); c != nil && a.CopilotNotesUI != nil {
+												c.Post(func() {
+													if err != nil {
+														a.CopilotNotesUI.StatusIsError.Set(true)
+														a.CopilotNotesUI.StatusMessage.Set(err.Error())
+														return
+													}
+													a.CopilotNotesUI.StatusIsError.Set(false)
+													a.CopilotNotesUI.StatusMessage.Set("")
+												})
+											}
+										}()
+									},
+									OnSaveNote: func() {
+										if a.CopilotNotes == nil {
+											return
+										}
+										go func() {
+											_, err := a.CopilotNotes.SaveNote(v0120Text(curLang, "copilot_default_title"))
+											a.syncCopilotNotesUI()
+											if c := a.copilotNotesCtx.Load(); c != nil && a.CopilotNotesUI != nil {
+												c.Post(func() {
+													if err != nil {
+														a.CopilotNotesUI.StatusIsError.Set(true)
+														a.CopilotNotesUI.StatusMessage.Set(err.Error())
+														return
+													}
+													a.CopilotNotesUI.StatusIsError.Set(false)
+													a.CopilotNotesUI.StatusMessage.Set(v0120Text(curLang, "copilot_save_success"))
+												})
+											}
+										}()
+									},
+									OnClearHistory: func() {
+										if a.CopilotNotes == nil {
+											return
+										}
+										go func() {
+											cCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+											defer cancel()
+											a.ipcMu.Lock()
+											bc := a.brokerClient
+											a.ipcMu.Unlock()
+											var remoteClear func(context.Context) (int, error)
+											if bc != nil {
+												remoteClear = func(ctx context.Context) (int, error) {
+													n, err := bc.ClearDataScope(ctx, dataClearScopeMeetingNotes, true)
+													return int(n), err
+												}
+											}
+											deleted, err := a.CopilotNotes.ClearHistory(cCtx, remoteClear)
+											a.syncCopilotNotesUI()
+											if c := a.copilotNotesCtx.Load(); c != nil && a.CopilotNotesUI != nil {
+												c.Post(func() {
+													if err != nil {
+														a.CopilotNotesUI.StatusIsError.Set(true)
+														a.CopilotNotesUI.StatusMessage.Set(err.Error())
+														return
+													}
+													a.CopilotNotesUI.StatusIsError.Set(false)
+													a.CopilotNotesUI.StatusMessage.Set(fmt.Sprintf(v0120Text(curLang, "copilot_clear_success_fmt"), deleted))
+												})
+											}
+										}()
+									},
+								}
+								renderCopilotNotesContent(ctx, copyFor(curLang), curLang, a.CopilotNotesUI, cbs)
+							})
+						})
+					})
+				}),
+			}
+			w := mygo.NewWindow(opts)
+			applyWindowAppIcon(w)
+			a.registerProtectedWindow(w, false)
+			w.OnHide(func() {
+				a.copilotNotesOpen.Store(false)
+			})
+			w.OnClose(func(e *mygo.CloseEvent) {
+				a.copilotNotesOpen.Store(false)
+				if quitting.Load() {
+					return
+				}
+				e.PreventDefault()
+				w.Hide()
+			})
+			auxWinMu.Lock()
+			copilotNotesWin = w
+			auxWinMu.Unlock()
+			return w
+		}
+		a.onDestroyAuxWindowsFunc.Store(func() {
+			auxWinMu.Lock()
+			rcW, dtW, cnW := resultCardWin, doneToastWin, copilotNotesWin
+			resultCardWin, doneToastWin, copilotNotesWin = nil, nil, nil
+			auxWinMu.Unlock()
+			a.copilotNotesCtx.Store(nil)
+			if rcW != nil {
+				a.unregisterProtectedWindow(rcW)
+				rcW.Destroy()
+			}
+			if dtW != nil {
+				a.unregisterProtectedWindow(dtW)
+				dtW.Destroy()
+			}
+			if cnW != nil {
+				a.unregisterProtectedWindow(cnW)
+				cnW.Destroy()
+			}
+		})
+		if a.ResultCard != nil {
+			a.ResultCard.OnVisibilityChange = func(visible bool) {
+				mygo.RunOnMain(func() {
+					if quitting.Load() {
+						return
+					}
+					if !visible {
+						auxWinMu.Lock()
+						w := resultCardWin
+						auxWinMu.Unlock()
+						if w != nil {
+							w.Hide()
+						}
+						return
+					}
+					w := ensureResultCardWin()
+					cursor := mygo.Screen.CursorScreenPoint()
+					wa := activeWorkAreaForPoint(cursor.X, cursor.Y)
+					bounds := ComputeResultCardBounds(wa, ResultCardDefaultWidth, ResultCardDefaultHeight)
+					w.SetPosition(int(bounds.X), int(bounds.Y))
+					w.SetSize(int(bounds.Width), int(bounds.Height))
+					w.ShowInactive()
+				})
+			}
+		}
+		if a.DoneToast != nil {
+			a.DoneToast.OnVisibilityChange = func(visible bool) {
+				mygo.RunOnMain(func() {
+					if quitting.Load() {
+						return
+					}
+					if !visible {
+						auxWinMu.Lock()
+						w := doneToastWin
+						auxWinMu.Unlock()
+						if w != nil {
+							w.Hide()
+						}
+						return
+					}
+					w := ensureDoneToastWin()
+					cursor := mygo.Screen.CursorScreenPoint()
+					wa := activeWorkAreaForPoint(cursor.X, cursor.Y)
+					bounds := ComputeDoneToastBounds(wa, DoneToastDefaultWidth, DoneToastDefaultHeight)
+					w.SetPosition(int(bounds.X), int(bounds.Y))
+					w.SetSize(int(bounds.Width), int(bounds.Height))
+					w.ShowInactive()
+				})
+			}
+		}
+		openCopilotNotes := func() {
+			if quitting.Load() {
+				return
+			}
+			mygo.RunOnMain(func() {
+				w := ensureCopilotNotesWin()
+				if a.copilotNotesOpen.Load() {
+					a.copilotNotesOpen.Store(false)
+					w.Hide()
+					return
+				}
+				if a.CopilotNotes != nil {
+					a.CopilotNotes.UpdateAudioSource(a.Core.Config().Audio.EffectiveSystemAudioEnabled())
+					a.syncCopilotNotesUI()
+				}
+				w.SetTitle(v092Label(a.currentLangSnapshot(), "copilot_window_title"))
+				a.copilotNotesOpen.Store(true)
+				w.Show()
+				w.Focus()
+			})
+		}
+		a.LiveBar.OnOpenCopilotNotes = openCopilotNotes
+		a.QuickInput.OnOpenCopilotNotes = func() {
+			closeIslandSheet()
+			openCopilotNotes()
+		}
+
 		// 5. Dynamic per-display Overlay windows with complete destroy + security-flag rebuild (Pi P1-7)
 		// and on-demand Show/Hide so idle startup NEVER places a full-screen window over user apps.
 		overlayWins := make(map[string]*mygo.Window)
@@ -3913,7 +4547,7 @@ func (a *DesktopApp) Run() error {
 		}
 		bindOverlayWindow := func(did string, bounds mygo.Rectangle, st *OverlayStore) *mygo.Window {
 			w := mygo.NewWindow(OverlayWindowOptions(did, bounds, st))
-			applyOverlayWindowProtection(w, a.hideFromScreenShare.Load())
+			a.registerProtectedWindow(w, true)
 			w.SetVisibleOnAllWorkspaces(true)
 			w.SetIgnoreMouseEvents(true)
 			overlayWins[did] = w
@@ -3980,14 +4614,8 @@ func (a *DesktopApp) Run() error {
 			if quitting.Load() {
 				return
 			}
-			for _, nw := range []*mygo.Window{liveWin, inputWin, settingsWin, onbWin, replayWin, sandboxWin} {
-				applyNormalWindowProtection(nw, hide, liveAct)
-			}
-			if circleAskWin != nil {
-				applyOverlayWindowProtection(circleAskWin, hide)
-			}
-			for _, ow := range overlayWins {
-				applyOverlayWindowProtection(ow, hide)
+			for _, entry := range a.protectedWindows.snapshot() {
+				a.applyWindowProtection(entry.window, entry.isOverlay, hide, liveAct)
 			}
 		}
 		updateProtectionState := func(hide, liveAct bool) bool {
@@ -4056,7 +4684,7 @@ func (a *DesktopApp) Run() error {
 			clearOverlaySubscriptions()
 			for id, w := range overlayWins {
 				if w != nil {
-					clearWindowProtectionCache(w)
+					a.unregisterProtectedWindow(w)
 					w.Destroy()
 				}
 				delete(overlayWins, id)
@@ -4706,6 +5334,23 @@ func (a *DesktopApp) Run() error {
 			onbWin.SetTitle(c.OnbTitle)
 			replayWin.SetTitle(c.ReplayTitle)
 			sandboxWin.SetTitle(c.OnbSandboxWindowTitle)
+			if a.ResultCard != nil && a.ResultCard.Lang != nil {
+				a.ResultCard.Lang.Set(lang)
+			}
+			if a.DoneToast != nil && a.DoneToast.Lang != nil {
+				a.DoneToast.Lang.Set(lang)
+			}
+			if ctx := a.copilotNotesCtx.Load(); ctx != nil {
+				ctx.Post(func() {
+					copilotLangSig.Set(lang)
+				})
+			}
+			auxWinMu.Lock()
+			cnW := copilotNotesWin
+			auxWinMu.Unlock()
+			if cnW != nil {
+				cnW.SetTitle(v092Label(lang, "copilot_window_title"))
+			}
 			if tray != nil {
 				refreshTray()
 			}
@@ -4920,6 +5565,9 @@ func (a *DesktopApp) Run() error {
 		}
 		a.Settings.OnThemeChange = func(mode ThemeMode) {
 			a.broadcastTheme(mode)
+			if fn, ok := a.onCopilotThemeChangeFunc.Load().(func(ThemeMode)); ok && fn != nil {
+				fn(mode)
+			}
 			seq := a.themeSeq.Add(1)
 			go func(mySeq uint64, t string) {
 				a.prefSaveMu.Lock()
@@ -5617,6 +6265,20 @@ func (a *DesktopApp) Run() error {
 		a.QuickInput.OnSubmit = func(text string) {
 			a.cancelIslandDoneTimer()
 			a.QuickInput.ErrorText.Set("")
+			stagedAtts := a.QuickInput.DroppedAttachmentsSnapshot()
+			if HasUnconfirmedSensitive(stagedAtts) {
+				lang := a.currentLangSnapshot()
+				if a.QuickInput.Lang != nil {
+					lang = a.QuickInput.Lang.Get()
+				}
+				if a.QuickInput.ErrorText != nil {
+					a.QuickInput.ErrorText.Set(v092Label(lang, "file_drop_sensitive_block"))
+				}
+				if a.QuickInput.Draft != nil && strings.TrimSpace(a.QuickInput.Draft.Peek()) == "" {
+					a.QuickInput.Draft.Set(text)
+				}
+				return
+			}
 			resolved, handledLocal, hint := a.resolveFollowUpOrBadgePrompt(text)
 			if handledLocal {
 				if a.QuickInput.LastSubmittedText != nil {
@@ -5625,6 +6287,102 @@ func (a *DesktopApp) Run() error {
 				if hint != "" && a.QuickInput.StatusHint != nil {
 					a.QuickInput.StatusHint.Set(hint)
 				}
+				return
+			}
+			var (
+				imageAtts []DroppedAttachment
+				textAtts  []DroppedAttachment
+			)
+			for _, att := range stagedAtts {
+				if att.Kind == "image" {
+					imageAtts = append(imageAtts, att)
+				} else {
+					textAtts = append(textAtts, att)
+				}
+			}
+			if len(imageAtts) > 0 {
+				lang := a.currentLangSnapshot()
+				if a.QuickInput.Lang != nil {
+					lang = a.QuickInput.Lang.Get()
+				}
+				qaPrompt := strings.TrimSpace(resolved)
+				if qaPrompt == "" {
+					qaPrompt = v0120Text(lang, "file_drop_image_default_prompt")
+				}
+				if len(textAtts) > 0 {
+					if fenced := FormatDroppedAttachmentsPrompt(textAtts); fenced != "" {
+						qaPrompt = qaPrompt + "\n\n" + fenced
+					}
+				}
+				a.islandBusy.Store(true)
+				a.turnBusy.Store(true)
+				a.triggerTrayRefresh()
+				a.setLiveBarOrbThinking()
+				if a.QuickInput.Busy != nil {
+					a.QuickInput.Busy.Set(true)
+				}
+				if a.QuickInput.Mode != nil {
+					a.QuickInput.Mode.Set(IslandModeReply)
+				}
+				go func(origPrompt, prompt string, imgs []DroppedAttachment, curLang Language) {
+					imgJPEG, encErr := encodeDroppedImagesAsJPEG(imgs)
+					var (
+						ans string
+						err error
+					)
+					if encErr != nil {
+						err = encErr
+					} else if a.Core == nil {
+						err = errAINotConnected
+					} else {
+						callCtx, callCancel := context.WithTimeout(context.Background(), 30*time.Second)
+						defer callCancel()
+						ans, err = a.runReadOnlyVisionQAWithCLIFallback(callCtx, a.Core.Config(), a.Core.secrets, imgJPEG, prompt, curLang)
+					}
+					if err != nil {
+						a.islandBusy.Store(false)
+						a.turnBusy.Store(false)
+						a.triggerTrayRefresh()
+						a.resetLiveBarOrb()
+						a.Dispatcher.Post(WindowRoleQuickInput, func() {
+							if a.QuickInput == nil {
+								return
+							}
+							if a.QuickInput.Busy != nil {
+								a.QuickInput.Busy.Set(false)
+							}
+							if a.QuickInput.Draft != nil && strings.TrimSpace(a.QuickInput.Draft.Peek()) == "" {
+								a.QuickInput.Draft.Set(origPrompt)
+							}
+							uiLang := curLang
+							if a.QuickInput.Lang != nil {
+								uiLang = a.QuickInput.Lang.Get()
+							}
+							switch {
+							case encErr != nil:
+								a.QuickInput.ErrorText.Set(v0120Text(uiLang, "file_drop_image_encode_failed"))
+							case errors.Is(err, errAINotConnected):
+								if a.QuickInput.AINotConnected != nil {
+									a.QuickInput.AINotConnected.Set(true)
+								}
+								a.QuickInput.ErrorText.Set(v0120Text(uiLang, "file_drop_image_no_vision"))
+							default:
+								iss := control.ClassifyError(err)
+								a.QuickInput.ErrorText.Set(iss.Title(string(uiLang)))
+							}
+							openIslandSheetWithOptions(IslandModePrompt, false)
+						})
+						return
+					}
+					submittedAt := time.Now().Format("15:04")
+					a.postReadOnlyReply(ans)
+					a.Dispatcher.Post(WindowRoleQuickInput, func() {
+						if a.QuickInput != nil {
+							a.QuickInput.ClearDroppedAttachments()
+							a.QuickInput.AddRecentTask(origPrompt, submittedAt, false)
+						}
+					})
+				}(text, qaPrompt, imageAtts, lang)
 				return
 			}
 			if a.isExecModeActive() {
@@ -5641,8 +6399,20 @@ func (a *DesktopApp) Run() error {
 					if a.QuickInput.LastSubmittedText != nil {
 						a.QuickInput.LastSubmittedText.Set("")
 					}
-					go a.runParallelScreenQA(a.sessionScopedContext(), resolved)
+					qaPrompt := resolved
+					if len(stagedAtts) > 0 {
+						if fenced := FormatDroppedAttachmentsPrompt(stagedAtts); fenced != "" {
+							qaPrompt = qaPrompt + "\n\n" + fenced
+						}
+					}
+					go a.runParallelScreenQA(a.sessionScopedContext(), qaPrompt)
 					return
+				}
+			}
+			outboundPrompt := resolved
+			if len(stagedAtts) > 0 {
+				if fenced := FormatDroppedAttachmentsPrompt(stagedAtts); fenced != "" {
+					outboundPrompt = outboundPrompt + "\n\n" + fenced
 				}
 			}
 			a.islandBusy.Store(true)
@@ -5667,7 +6437,7 @@ func (a *DesktopApp) Run() error {
 				a.beginSlowConnRequest()
 				a.QuickInput.Mode.Set(IslandModeReply)
 			}
-			go func(origPrompt, execPrompt string, roGen uint64) {
+			go func(origPrompt, execPrompt string, roGen uint64, hasAtts bool) {
 				turnID, err := a.submitActivePromptWithOrigin(context.Background(), execPrompt, origPrompt)
 				if roGen != 0 {
 					a.readOnlyTurnMu.Lock()
@@ -5743,10 +6513,13 @@ func (a *DesktopApp) Run() error {
 				submittedAt := time.Now().Format("15:04")
 				a.Dispatcher.Post(WindowRoleQuickInput, func() {
 					if a.QuickInput != nil {
+						if hasAtts {
+							a.QuickInput.ClearDroppedAttachments()
+						}
 						a.QuickInput.AddRecentTask(origPrompt, submittedAt, canUndo)
 					}
 				})
-			}(text, resolved, submittedReadOnlyGen)
+			}(text, outboundPrompt, submittedReadOnlyGen, len(stagedAtts) > 0)
 		}
 
 		// Sync & wire 8-row instant-apply QuickSettings drawer (ZERO Save button).
@@ -6334,8 +7107,11 @@ func (a *DesktopApp) Run() error {
 		}
 		a.Onboarding.OnRestartAfterTCC = func() { executeIssueAction(control.ActionRestartAfterTCC) }
 		a.Onboarding.OnSkipOffline = func() {
-			_, _ = a.Core.CheckAndAdvanceOnboardingPermissions(false, true)
 			step := a.Core.AdvanceOnboardingFromProvider(true)
+			if step == control.OnboardingStepPermissions {
+				_, _ = a.Core.CheckAndAdvanceOnboardingPermissions(false, true)
+				step = a.Core.OnboardingState().Step
+			}
 			a.Onboarding.StatusMessage.Set("")
 			a.Onboarding.Step.Set(step)
 		}
@@ -6534,11 +7310,12 @@ func (a *DesktopApp) Run() error {
 		}
 
 		var (
-			shortcutMu      sync.Mutex
-			activePTTAcc    string
-			activeStopAcc   string
-			activeCircleAcc string
-			pauseState      shortcutPauseState
+			shortcutMu         sync.Mutex
+			activePTTAcc       string
+			activeStopAcc      string
+			activeCircleAcc    string
+			activeDictationAcc string
+			pauseState         shortcutPauseState
 		)
 		runEmergencyStop := func() {
 			a.playEarcon(EarconStop)
@@ -6553,6 +7330,11 @@ func (a *DesktopApp) Run() error {
 		runCircleAsk := func() {
 			mygo.RunOnMain(func() {
 				triggerCircleAsk()
+			})
+		}
+		runDictation := func() {
+			a.handleDictationHotkey(func() {
+				mygo.RunOnMain(func() { openIslandSheet(IslandModePrompt) })
 			})
 		}
 		// Pause OS global shortcuts while ui.ShortcutRecorder is actively capturing keys (Pi Shard 3 P1-2),
@@ -6571,9 +7353,15 @@ func (a *DesktopApp) Run() error {
 					if activeCircleAcc != "" {
 						reg.Unregister(activeCircleAcc)
 					}
+					if activeDictationAcc != "" {
+						reg.Unregister(activeDictationAcc)
+					}
 				} else if wasPaused && !pauseState.pausedForRecord {
 					if activeCircleAcc != "" {
 						_ = reg.Register(activeCircleAcc, runCircleAsk)
+					}
+					if activeDictationAcc != "" {
+						_ = reg.Register(activeDictationAcc, runDictation)
 					}
 				}
 			}
@@ -6602,7 +7390,7 @@ func (a *DesktopApp) Run() error {
 			}
 		}
 
-		applyGlobalShortcutsOnMain := func(wantPTT, wantStop, wantCircle string) error {
+		applyGlobalShortcutsOnMain := func(wantPTT, wantStop, wantCircle, wantDictation string) error {
 			if a.opts.SmokeExit {
 				return nil
 			}
@@ -6611,18 +7399,27 @@ func (a *DesktopApp) Run() error {
 			shortcutMu.Lock()
 			defer shortcutMu.Unlock()
 			reg := mygoShortcutRegistrar{}
-			nextPTT, nextStop, nextCircle, err := rebindGlobalShortcutTripleRespectingIslandOnly(
-				reg, islandOnly, pauseState.pausedForRecord, activePTTAcc, activeStopAcc, activeCircleAcc, wantPTT, wantStop, wantCircle, runTogglePTT, runEmergencyStop, runCircleAsk,
+			nextPTT, nextStop, nextCircle, nextDictation, dictConflict, err := applyQuadrupleHotkeysWithDictationFallback(
+				reg, islandOnly, pauseState.pausedForRecord,
+				activePTTAcc, activeStopAcc, activeCircleAcc, activeDictationAcc,
+				wantPTT, wantStop, wantCircle, wantDictation,
+				runTogglePTT, runEmergencyStop, runCircleAsk, runDictation,
 			)
 			if err != nil {
-				a.Logger.Warn("failed to atomically rebind global shortcuts", "ptt", wantPTT, "stop", wantStop, "circle", wantCircle, "island_only", islandOnly, "err", err)
+				a.Logger.Warn("failed to atomically rebind global shortcuts", "ptt", wantPTT, "stop", wantStop, "circle", wantCircle, "dictation", wantDictation, "island_only", islandOnly, "err", err)
 				iss := control.NewIssue(control.IssueHotkeyUnavailable)
 				a.LiveBar.SetIssue(&iss)
 				return err
 			}
+			if dictConflict {
+				a.Logger.Warn("dictation shortcut unavailable due to OS conflict; continuing with PTT/Stop/Circle", "dictation", wantDictation)
+				iss := control.NewIssue(control.IssueHotkeyUnavailable)
+				a.LiveBar.SetIssue(&iss)
+			}
 			activePTTAcc = nextPTT
 			activeStopAcc = nextStop
 			activeCircleAcc = nextCircle
+			activeDictationAcc = nextDictation
 			if !islandOnly && nextPTT != "" {
 				shortcutDisp := formatShortcutDisplayLabel(nextPTT)
 				a.Dispatcher.Post(WindowRoleQuickInput, func() {
@@ -6640,7 +7437,7 @@ func (a *DesktopApp) Run() error {
 			return nil
 		}
 
-		rollbackGlobalShortcutsOnMain := func(prevPTT, prevStop, prevCircle string) {
+		rollbackGlobalShortcutsOnMain := func(prevPTT, prevStop, prevCircle, prevDictation string) {
 			if a.opts.SmokeExit {
 				return
 			}
@@ -6659,9 +7456,13 @@ func (a *DesktopApp) Run() error {
 				reg.Unregister(activeCircleAcc)
 				activeCircleAcc = ""
 			}
+			if prevDictation == "" && activeDictationAcc != "" {
+				reg.Unregister(activeDictationAcc)
+				activeDictationAcc = ""
+			}
 			if prevPTT != "" && prevStop != "" {
-				if p, s, c, err := RebindGlobalShortcutTripleAtomically(reg, activePTTAcc, activeStopAcc, activeCircleAcc, prevPTT, prevStop, prevCircle, runTogglePTT, runEmergencyStop, runCircleAsk); err == nil {
-					activePTTAcc, activeStopAcc, activeCircleAcc = p, s, c
+				if p, s, c, d, err := RebindGlobalShortcutQuadrupleAtomically(reg, activePTTAcc, activeStopAcc, activeCircleAcc, activeDictationAcc, prevPTT, prevStop, prevCircle, prevDictation, runTogglePTT, runEmergencyStop, runCircleAsk, runDictation); err == nil {
+					activePTTAcc, activeStopAcc, activeCircleAcc, activeDictationAcc = p, s, c, d
 				}
 			} else {
 				if prevPTT != "" {
@@ -6679,21 +7480,26 @@ func (a *DesktopApp) Run() error {
 						activeCircleAcc = c
 					}
 				}
+				if prevDictation != "" {
+					if d, err := RebindGlobalShortcutAtomically(reg, activeDictationAcc, prevDictation, runDictation); err == nil {
+						activeDictationAcc = d
+					}
+				}
 			}
 		}
 
 		// Override OnSaveConfig cleanly so configured global shortcuts rebind transactionally when
 		// supported, while NEVER blocking config.json or API key persistence when hotkeys are unchanged
 		// or the OS/Wayland desktop portal declines global shortcuts (Issue #7).
-		readActiveHotkeys := func() (string, string, string) {
+		readActiveHotkeys := func() (string, string, string, string) {
 			shortcutMu.Lock()
 			defer shortcutMu.Unlock()
-			return activePTTAcc, activeStopAcc, activeCircleAcc
+			return activePTTAcc, activeStopAcc, activeCircleAcc, activeDictationAcc
 		}
-		applyHotkeys := func(wantPTT, wantStop, wantCircle string) error {
+		applyHotkeys := func(wantPTT, wantStop, wantCircle, wantDictation string) error {
 			errCh := make(chan error, 1)
 			mygo.RunOnMain(func() {
-				errCh <- applyGlobalShortcutsOnMain(wantPTT, wantStop, wantCircle)
+				errCh <- applyGlobalShortcutsOnMain(wantPTT, wantStop, wantCircle, wantDictation)
 			})
 			select {
 			case err := <-errCh:
@@ -6702,10 +7508,10 @@ func (a *DesktopApp) Run() error {
 				return errors.New("timed out waiting for UI thread to rebind global shortcuts")
 			}
 		}
-		rollbackHotkeys := func(prevPTT, prevStop, prevCircle string) {
+		rollbackHotkeys := func(prevPTT, prevStop, prevCircle, prevDictation string) {
 			doneCh := make(chan struct{}, 1)
 			mygo.RunOnMain(func() {
-				rollbackGlobalShortcutsOnMain(prevPTT, prevStop, prevCircle)
+				rollbackGlobalShortcutsOnMain(prevPTT, prevStop, prevCircle, prevDictation)
 				doneCh <- struct{}{}
 			})
 			select {
@@ -6716,7 +7522,7 @@ func (a *DesktopApp) Run() error {
 		baseOnSaveConfig := a.Settings.OnSaveConfig
 		a.Settings.OnSaveConfig = func(cfg config.Config) error {
 			prevCfg := a.Core.Config()
-			return saveConfigWithGlobalShortcutTriple(
+			return saveConfigWithGlobalShortcutQuadruple(
 				prevCfg,
 				cfg,
 				a.opts.SmokeExit,
@@ -6737,7 +7543,7 @@ func (a *DesktopApp) Run() error {
 			prevCfg := a.Core.Config()
 			var txRes SettingsCommitResult
 			called := false
-			err := saveConfigWithGlobalShortcutTriple(
+			err := saveConfigWithGlobalShortcutQuadruple(
 				prevCfg,
 				req.Config,
 				a.opts.SmokeExit,
@@ -6770,6 +7576,7 @@ func (a *DesktopApp) Run() error {
 				initCfg.UI.EffectiveTogglePTTHotkey(),
 				initCfg.UI.EffectiveEmergencyStopHotkey(),
 				initCfg.UI.EffectiveCircleAskHotkey(),
+				initCfg.UI.EffectiveDictationHotkey(),
 			)
 			a.startConfigSyncWatcher(defaultConfigSyncInterval)
 		}
@@ -6840,6 +7647,7 @@ func (a *DesktopApp) cancelTransientV0102State() {
 		return
 	}
 	a.clearStreamingPartialAccumulator()
+	a.clearDictationPending()
 	if a.parallelQA != nil {
 		a.parallelQA.Cancel()
 	}
@@ -6855,11 +7663,428 @@ func (a *DesktopApp) cancelTransientV0102State() {
 	}
 }
 
+func (a *DesktopApp) isApprovalChallengeOpen() bool {
+	if a == nil {
+		return false
+	}
+	if a.approvalWindowOpen.Load() {
+		return true
+	}
+	a.execTaskStatusMu.Lock()
+	awaiting := a.execTaskRunning && strings.EqualFold(strings.TrimSpace(a.execTaskLastStatus.State), "awaiting_approval")
+	a.execTaskStatusMu.Unlock()
+	return awaiting
+}
+
+func (a *DesktopApp) bindPrivacyPauseCallback() {
+	if a == nil || a.Core == nil {
+		return
+	}
+	a.Core.SetPrivacyPauseCallback(func(paused bool) {
+		if paused {
+			a.cancelSpeculativePrefill()
+			a.cancelDictationPolish()
+		}
+		if a.CopilotNotes != nil {
+			a.CopilotNotes.SetSensitivePause(paused)
+			a.syncCopilotNotesUI()
+		}
+	})
+}
+
+func (a *DesktopApp) cancelDictationPolish() {
+	if a == nil {
+		return
+	}
+	a.dictationMu.Lock()
+	cancel := a.dictationPolishCancel
+	a.dictationPolishCancel = nil
+	a.dictationPolishSeq++
+	a.dictationMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *DesktopApp) clearDictationPending() {
+	if a == nil {
+		return
+	}
+	a.dictationMu.Lock()
+	cancel := a.dictationAutoCancel
+	a.dictationAutoCancel = nil
+	polishCancel := a.dictationPolishCancel
+	a.dictationPolishCancel = nil
+	a.dictationPolishSeq++
+	a.dictationOpening = false
+	a.dictationAwaiting = false
+	a.dictationToken = 0
+	a.dictationSeq++
+	a.dictationAppID = ""
+	a.dictationAppTitle = ""
+	a.dictationMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if polishCancel != nil {
+		polishCancel()
+	}
+}
+
+func (a *DesktopApp) tryConsumeDictationTranscript(text string) bool {
+	if a == nil {
+		return false
+	}
+	a.dictationMu.Lock()
+	if !a.dictationAwaiting {
+		a.dictationMu.Unlock()
+		return false
+	}
+	a.dictationAwaiting = false
+	a.dictationToken = 0
+	appID := a.dictationAppID
+	appTitle := a.dictationAppTitle
+	a.dictationAppID = ""
+	a.dictationAppTitle = ""
+	polishFn := a.dictationPolishFn
+	a.dictationMu.Unlock()
+
+	if strings.TrimSpace(text) == "" {
+		if a.Dispatcher != nil && a.LiveBar != nil {
+			a.Dispatcher.Post(WindowRoleLiveBar, func() {
+				if a.LiveBar != nil {
+					a.LiveBar.SetTranscript(v092Label(a.currentLangSnapshot(), "dictation_no_speech"))
+				}
+			})
+		}
+		return true
+	}
+	go a.finishDictationAsync(text, appID, appTitle, polishFn)
+	return true
+}
+
+func (a *DesktopApp) finishDictationAsync(rawText, appID, appTitle string, polishFn func(context.Context, string) (string, error)) {
+	if a == nil || a.Core == nil {
+		return
+	}
+	cfg := a.Core.Config()
+	mode := cfg.UI.EffectiveDictationPolishMode()
+	polishCtx, polishCancel := context.WithCancel(context.Background())
+	a.dictationMu.Lock()
+	prevCancel := a.dictationPolishCancel
+	a.dictationPolishSeq++
+	mySeq := a.dictationPolishSeq
+	a.dictationPolishCancel = polishCancel
+	a.dictationMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	defer func() {
+		polishCancel()
+		a.dictationMu.Lock()
+		if a.dictationPolishSeq == mySeq {
+			a.dictationPolishCancel = nil
+		}
+		a.dictationMu.Unlock()
+	}()
+	if a.Core.IsPrivacyPaused() {
+		polishFn = nil
+		mode = config.DictationPolishOff
+	}
+	finalText, _ := FinalizeDictationText(
+		polishCtx,
+		rawText,
+		mode,
+		appID,
+		appTitle,
+		cfg.UI.EffectiveGlossary(),
+		polishFn,
+	)
+	a.ipcMu.Lock()
+	lc := a.launcherClient
+	a.ipcMu.Unlock()
+	// Always honor the single-line dictation safety floor (never press Enter/Send via LLM-polished newlines).
+	outcome := RouteDictationInsert(context.Background(), lc, finalText, false)
+	if outcome.Route == DictationRouteToast {
+		a.showDoneToastForDictation(outcome.Text)
+		return
+	}
+	lang := a.currentLangSnapshot()
+	a.showResultCard(v092Label(lang, "dictation_result_title"), outcome.Text, v092Label(lang, "dictation_fallback_meta"), true)
+}
+
+func (a *DesktopApp) showDoneToastForDictation(_ string) {
+	if a == nil || a.DoneToast == nil {
+		return
+	}
+	lang := a.currentLangSnapshot()
+	undoKey := "dictation_undo_hint_other"
+	if runtime.GOOS == "darwin" {
+		undoKey = "dictation_undo_hint_darwin"
+	}
+	a.DoneToast.Show(v092Label(lang, "dictation_inserted_toast"), v092Label(lang, undoKey))
+}
+
+func (a *DesktopApp) showResultCard(title, body, meta string, canInsert bool) {
+	if a == nil || a.ResultCard == nil || strings.TrimSpace(body) == "" {
+		return
+	}
+	a.ResultCard.Show(title, body, meta, canInsert)
+}
+
+func (a *DesktopApp) tryConsumeCopilotNotesTranscript(text string) bool {
+	if a == nil || a.CopilotNotes == nil {
+		return false
+	}
+	snap := a.CopilotNotes.Snapshot()
+	if !snap.Running || snap.Paused {
+		return false
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return true
+	}
+	estDur := time.Duration(utf8.RuneCountInString(trimmed)/4) * time.Second
+	if estDur < 3*time.Second {
+		estDur = 3 * time.Second
+	}
+	shouldSummarize := a.CopilotNotes.AppendTranscript(trimmed, estDur)
+	a.syncCopilotNotesUI()
+	if shouldSummarize {
+		go func() {
+			sCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = a.CopilotNotes.RequestSummary(sCtx)
+			a.syncCopilotNotesUI()
+		}()
+	}
+	return true
+}
+
+func fallbackCopilotSummary(transcript string) CopilotSummaryResult {
+	lines := strings.Split(transcript, "\n")
+	var pts []string
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if idx := strings.Index(line, "] "); idx > 0 && strings.HasPrefix(line, "[") {
+			line = strings.TrimSpace(line[idx+2:])
+		}
+		if line == "" {
+			continue
+		}
+		pts = append(pts, line)
+		if len(pts) >= 5 {
+			break
+		}
+	}
+	return CopilotSummaryResult{
+		KeyPoints:   pts,
+		GeneratedAt: time.Now().UTC(),
+	}
+}
+
+func parseCopilotSummaryResponse(raw, transcript string) CopilotSummaryResult {
+	trimmed := strings.TrimSpace(raw)
+	if start := strings.Index(trimmed, "{"); start >= 0 {
+		if end := strings.LastIndex(trimmed, "}"); end > start {
+			var parsed struct {
+				KeyPoints   []string `json:"key_points"`
+				ActionItems []string `json:"action_items"`
+			}
+			if err := json.Unmarshal([]byte(trimmed[start:end+1]), &parsed); err == nil && (len(parsed.KeyPoints) > 0 || len(parsed.ActionItems) > 0) {
+				return CopilotSummaryResult{
+					KeyPoints:   parsed.KeyPoints,
+					ActionItems: parsed.ActionItems,
+					GeneratedAt: time.Now().UTC(),
+				}
+			}
+		}
+	}
+	var pts []string
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		line := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(rawLine), "-*•"))
+		if line != "" {
+			pts = append(pts, line)
+		}
+		if len(pts) >= 6 {
+			break
+		}
+	}
+	if len(pts) == 0 {
+		return fallbackCopilotSummary(transcript)
+	}
+	return CopilotSummaryResult{
+		KeyPoints:   pts,
+		GeneratedAt: time.Now().UTC(),
+	}
+}
+
+func (a *DesktopApp) syncCopilotNotesUI() {
+	if a == nil || a.CopilotNotes == nil || a.CopilotNotesUI == nil {
+		return
+	}
+	snap := a.CopilotNotes.Snapshot()
+	hist, err := a.CopilotNotes.ListHistory()
+	apply := func() {
+		a.CopilotNotesUI.SetSnapshot(snap)
+		if err == nil {
+			a.CopilotNotesUI.SetHistory(hist)
+		}
+	}
+	if ctx := a.copilotNotesCtx.Load(); ctx != nil {
+		ctx.Post(apply)
+		return
+	}
+	apply()
+}
+
+func (a *DesktopApp) handleDictationHotkey(openPrompt func()) {
+	if a == nil || a.Core == nil {
+		return
+	}
+	if a.isApprovalChallengeOpen() {
+		msg := v092Label(a.currentLangSnapshot(), "dictation_suppressed_approval")
+		if a.Dispatcher != nil && a.LiveBar != nil {
+			a.Dispatcher.Post(WindowRoleLiveBar, func() {
+				if a.LiveBar != nil {
+					a.LiveBar.SetTranscript(msg)
+				}
+			})
+		}
+		return
+	}
+	if !a.Core.Config().Audio.MicEnabled || a.aiNotConnected() {
+		if openPrompt != nil {
+			openPrompt()
+		}
+		return
+	}
+
+	a.dictationMu.Lock()
+	if a.dictationOpening {
+		a.dictationSeq++
+		a.dictationOpening = false
+		a.dictationAwaiting = false
+		cancel := a.dictationAutoCancel
+		a.dictationAutoCancel = nil
+		a.dictationMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		a.setVoiceConnecting(PTTSourceGlobalToggle, false)
+		return
+	}
+	if tok := a.dictationToken; tok != 0 {
+		a.dictationToken = 0
+		a.dictationAwaiting = true
+		a.dictationMu.Unlock()
+		a.setVoiceTranscribing(true)
+		go func(t uint64) {
+			_, submitted, err := a.Core.CommitPTT(context.Background(), PTTSourceGlobalToggle, t)
+			if !submitted || err != nil {
+				a.clearDictationPending()
+				a.setVoiceTranscribing(false)
+			}
+		}(tok)
+		return
+	}
+	autoCtx, autoCancel := context.WithCancel(context.Background())
+	prevCancel := a.dictationAutoCancel
+	a.dictationSeq++
+	mySeq := a.dictationSeq
+	a.dictationOpening = true
+	a.dictationAwaiting = false
+	a.dictationAutoCancel = autoCancel
+	appID, appTitle := "", a.currentLockedAppLabel()
+	if a.dictationAppMetaFn != nil {
+		appID, appTitle = a.dictationAppMetaFn()
+	}
+	a.dictationAppID = appID
+	a.dictationAppTitle = appTitle
+	a.dictationMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	a.setVoiceTranscribing(false)
+	a.setVoiceConnecting(PTTSourceGlobalToggle, true)
+	if a.Dispatcher != nil && a.LiveBar != nil {
+		a.Dispatcher.Post(WindowRoleLiveBar, func() {
+			if a.LiveBar != nil {
+				a.LiveBar.SetTranscript(v092Label(a.currentLangSnapshot(), "dictation_capture_started"))
+			}
+		})
+	}
+
+	go func(seq uint64, ctx context.Context, cancel context.CancelFunc) {
+		defer cancel()
+		clearOpening := func() {
+			if a.dictationSeq == seq {
+				a.dictationOpening = false
+				a.dictationAutoCancel = nil
+			}
+		}
+		if !a.Core.HasActiveSession() && a.Core.Config().Provider.Active != config.ProviderMock {
+			if err := a.enqueueSessionActionErr(ctx, func(runCtx context.Context) error {
+				if a.Core.HasActiveSession() {
+					return nil
+				}
+				if err := a.Core.PrecheckPTT(); err != nil {
+					return err
+				}
+				return a.Core.StartLiveSession(runCtx)
+			}); err != nil {
+				a.dictationMu.Lock()
+				clearOpening()
+				a.dictationMu.Unlock()
+				a.setVoiceConnecting(PTTSourceGlobalToggle, false)
+				return
+			}
+			a.dictationMu.Lock()
+			canceled := a.dictationSeq != seq || !a.dictationOpening || ctx.Err() != nil
+			if canceled {
+				clearOpening()
+			}
+			a.dictationMu.Unlock()
+			if canceled {
+				a.setVoiceConnecting(PTTSourceGlobalToggle, false)
+				return
+			}
+		}
+		tok, err := a.Core.BeginPTT(PTTSourceGlobalToggle)
+		a.dictationMu.Lock()
+		if err != nil {
+			clearOpening()
+			a.dictationMu.Unlock()
+			a.setVoiceConnecting(PTTSourceGlobalToggle, false)
+			return
+		}
+		if a.dictationSeq != seq || !a.dictationOpening || ctx.Err() != nil {
+			clearOpening()
+			a.dictationMu.Unlock()
+			a.setVoiceConnecting(PTTSourceGlobalToggle, false)
+			a.Core.AbortPTT(PTTSourceGlobalToggle, tok, false)
+			return
+		}
+		a.dictationOpening = false
+		a.dictationAutoCancel = nil
+		a.dictationToken = tok
+		a.dictationAwaiting = true
+		a.dictationMu.Unlock()
+		a.setVoiceConnecting(PTTSourceGlobalToggle, false)
+	}(mySeq, autoCtx, autoCancel)
+}
+
 func (a *DesktopApp) postReadOnlyReply(ans string) {
 	a.islandBusy.Store(false)
 	a.turnBusy.Store(false)
 	a.resetLiveBarOrb()
 	a.triggerTrayRefresh()
+	if !a.opts.SmokeExit && strings.TrimSpace(ans) != "" {
+		a.showResultCard(v092Label(a.currentLangSnapshot(), "qa_result_title"), ans, "", false)
+	}
 	if a.Dispatcher == nil {
 		return
 	}

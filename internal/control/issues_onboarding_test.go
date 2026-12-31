@@ -84,10 +84,13 @@ func TestOnboardingStateMachineTCCRestartCapAndAuthIsolation(t *testing.T) {
 	now := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	// 1. Standard Welcome -> Permissions (denied -> guided -> restart allowed once -> cap blocks 2nd restart).
+	// 1. Standard v2 Welcome -> ConnectAI -> Permissions (denied -> guided -> restart allowed once -> cap blocks 2nd restart).
 	m := NewOnboardingMachine(DefaultOnboardingState(), nowFn)
 	m.MarkShown()
-	if step := m.AdvanceFromWelcome(); step != OnboardingStepPermissions {
+	if step := m.AdvanceFromWelcome(); step != OnboardingStepConnectAI {
+		t.Fatalf("expected connect_ai step, got %q", step)
+	}
+	if step := m.AdvanceFromProviderSetup(false); step != OnboardingStepPermissions {
 		t.Fatalf("expected permissions step, got %q", step)
 	}
 
@@ -101,7 +104,8 @@ func TestOnboardingStateMachineTCCRestartCapAndAuthIsolation(t *testing.T) {
 	if !allowed || iss != nil {
 		t.Fatalf("expected first TCC restart allowed, got allowed=%v iss=%+v", allowed, iss)
 	}
-	if st := m.State(); !st.PendingTCCRestart || st.TCCRestartCount != 1 {
+	reqUnix := m.State().TCCRestartRequestedAtUnix
+	if st := m.State(); !st.PendingTCCRestart || st.TCCRestartCount != 1 || reqUnix <= 0 {
 		t.Fatalf("unexpected state after BeginTCCRestart: %+v", st)
 	}
 
@@ -116,8 +120,8 @@ func TestOnboardingStateMachineTCCRestartCapAndAuthIsolation(t *testing.T) {
 	if !resumed || resIss == nil || resIss.Code != IssueScreenPermissionRequired {
 		t.Fatalf("expected resumed with ScreenPermissionRequired when still denied, got resumed=%v iss=%+v", resumed, resIss)
 	}
-	if st := m.State(); st.Step != OnboardingStepPermissions || st.PendingTCCRestart {
-		t.Fatalf("expected step=permissions and PendingTCCRestart consumed=false, got %+v", st)
+	if st := m.State(); st.Step != OnboardingStepPermissions || st.PendingTCCRestart || st.TCCRestartCount != 1 || st.TCCRestartRequestedAtUnix != reqUnix {
+		t.Fatalf("expected step=permissions, PendingTCCRestart=false, and restart count/timestamp preserved, got %+v", st)
 	}
 
 	// Idempotent second call with flag=false must be a clean no-op once PendingTCCRestart was consumed.
@@ -134,20 +138,17 @@ func TestOnboardingStateMachineTCCRestartCapAndAuthIsolation(t *testing.T) {
 		t.Fatalf("windows must ignore --after-tcc-restart, got resumed=%v iss=%+v", rWin, iWin)
 	}
 
-	// 4. Granted Screen Recording + Denied Mic advances to ProviderSetup with advisory Mic issue (never blocks!).
+	// 4. Granted Screen Recording + Denied Mic advances to LiveTry (Practice) with advisory Mic issue (never blocks!).
 	grantedScreenOnly := PermissionSnapshot{ScreenRecording: "granted", Microphone: "denied"}
 	ok, adv := m.AdvanceFromPermissions("darwin", grantedScreenOnly, true, false)
 	if !ok || adv == nil || adv.Code != IssueMicPermissionDenied {
 		t.Fatalf("expected advance with advisory Mic issue, got ok=%v adv=%+v", ok, adv)
 	}
-	if m.State().Step != OnboardingStepProviderSetup {
-		t.Fatalf("expected ProviderSetup step, got %q", m.State().Step)
+	if m.State().Step != OnboardingStepLiveTry {
+		t.Fatalf("expected LiveTry step, got %q", m.State().Step)
 	}
 
-	// 5. Skip cloud BYOK -> Practice -> record all 3 sandboxes -> Finish.
-	if step := m.AdvanceFromProviderSetup(true); step != OnboardingStepPractice {
-		t.Fatalf("expected Practice step, got %q", step)
-	}
+	// 5. Record all 3 sandboxes -> Finish.
 	m.RecordSandboxResult("flyer_annotate", true)
 	m.RecordSandboxResult("guide_finder", true)
 	m.RecordSandboxResult("mock_form", false)
@@ -158,5 +159,168 @@ func TestOnboardingStateMachineTCCRestartCapAndAuthIsolation(t *testing.T) {
 	}
 	if finalSt.Funnel.SandboxAttempts != 4 || finalSt.Funnel.SandboxPasses != 3 {
 		t.Fatalf("unexpected funnel counters: %+v", finalSt.Funnel)
+	}
+}
+
+func TestOnboardingV2MigrationResumeGoBackAndCapabilities(t *testing.T) {
+	now := time.Date(2026, 12, 31, 2, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// 1. Lossless v1 -> v2 step mapping and deep copy of fields/slices.
+	cases := []struct {
+		v1Step    OnboardingStep
+		completed bool
+		wantStep  OnboardingStep
+	}{
+		{OnboardingStepWelcome, false, OnboardingStepWelcome},
+		{OnboardingStepPermissions, false, OnboardingStepPermissions},
+		{v1StepProviderSetup, false, OnboardingStepConnectAI},
+		{v1StepPractice, false, OnboardingStepLiveTry},
+		{OnboardingStepComplete, false, OnboardingStepComplete},
+		{v1StepProviderSetup, true, OnboardingStepComplete},
+	}
+	for _, tc := range cases {
+		v1 := OnboardingState{
+			SchemaVersion:             1,
+			Step:                      tc.v1Step,
+			Completed:                 tc.completed,
+			ProviderSkipped:           true,
+			PendingTCCRestart:         true,
+			TCCRestartCount:           1,
+			TCCRestartRequestedAtUnix: now.Add(-2 * time.Minute).Unix(),
+			CompletedSandboxes:        []string{"flyer_annotate"},
+			Funnel: OnboardingFunnel{
+				ShownCount:           3,
+				StepTransitions:      4,
+				ScreenPromptClicks:   2,
+				MicPromptClicks:      1,
+				TCCRestartsInitiated: 1,
+				ProviderSkippedCount: 1,
+				SandboxAttempts:      2,
+				SandboxPasses:        1,
+				CompletedCount:       1,
+			},
+		}
+		v2 := MigrateOnboardingV1ToV2(v1)
+		v1.CompletedSandboxes[0] = "mutated"
+		if v2.SchemaVersion != OnboardingSchemaVersion || v2.Step != tc.wantStep {
+			t.Fatalf("Migrate(%q, completed=%v) = (v%d, %q), want (v%d, %q)", tc.v1Step, tc.completed, v2.SchemaVersion, v2.Step, OnboardingSchemaVersion, tc.wantStep)
+		}
+		if !v2.ProviderSkipped || !v2.PendingTCCRestart || v2.TCCRestartCount != 1 || v2.TCCRestartRequestedAtUnix != v1.TCCRestartRequestedAtUnix {
+			t.Fatalf("Migrate lost fields: %+v", v2)
+		}
+		if len(v2.CompletedSandboxes) != 1 || v2.CompletedSandboxes[0] != "flyer_annotate" {
+			t.Fatalf("Migrate did not clone CompletedSandboxes: %+v", v2.CompletedSandboxes)
+		}
+		if v2.Funnel != v1.Funnel {
+			t.Fatalf("Migrate altered Funnel: got %+v want %+v", v2.Funnel, v1.Funnel)
+		}
+	}
+
+	// Negative TCCRestartCount clamps to 0.
+	if got := MigrateOnboardingV1ToV2(OnboardingState{SchemaVersion: 1, Step: OnboardingStepWelcome, TCCRestartCount: -3}); got.TCCRestartCount != 0 {
+		t.Fatalf("expected negative TCCRestartCount clamped to 0, got %d", got.TCCRestartCount)
+	}
+
+	// 2. PendingTCCRestart + ScreenGranted on Permissions advances straight to LiveTry (not ConnectAI)
+	// and preserves TCCRestartCount + TCCRestartRequestedAtUnix.
+	reqUnix := now.Add(-1 * time.Minute).Unix()
+	m := NewOnboardingMachine(OnboardingState{
+		SchemaVersion:             1,
+		Step:                      OnboardingStepPermissions,
+		PendingTCCRestart:         true,
+		TCCRestartCount:           1,
+		TCCRestartRequestedAtUnix: reqUnix,
+	}, nowFn)
+	resumed, iss := m.ApplyStartupResume("darwin", true, PermissionSnapshot{ScreenRecording: "granted", Microphone: "denied"})
+	if !resumed || iss != nil {
+		t.Fatalf("expected clean resume, got resumed=%v iss=%+v", resumed, iss)
+	}
+	st := m.State()
+	if st.Step != OnboardingStepLiveTry || st.PendingTCCRestart || st.TCCRestartCount != 1 || st.TCCRestartRequestedAtUnix != reqUnix {
+		t.Fatalf("unexpected resumed v2 state: %+v", st)
+	}
+
+	// 3. GoBack traverses v2 onboardingStepOrder backwards cleanly.
+	if got := m.GoBack(); got != OnboardingStepPermissions {
+		t.Fatalf("GoBack from LiveTry = %q, want %q", got, OnboardingStepPermissions)
+	}
+	if got := m.GoBack(); got != OnboardingStepConnectAI {
+		t.Fatalf("GoBack from Permissions = %q, want %q", got, OnboardingStepConnectAI)
+	}
+	if got := m.GoBack(); got != OnboardingStepWelcome {
+		t.Fatalf("GoBack from ConnectAI = %q, want %q", got, OnboardingStepWelcome)
+	}
+	if got := m.GoBack(); got != OnboardingStepWelcome {
+		t.Fatalf("GoBack from Welcome = %q, want %q", got, OnboardingStepWelcome)
+	}
+
+	// 4. AdvanceFromPermissionsForCapability enforces minimal capability scopes.
+	newPermMachine := func() *OnboardingMachine {
+		return NewOnboardingMachine(OnboardingState{SchemaVersion: OnboardingSchemaVersion, Step: OnboardingStepPermissions}, nowFn)
+	}
+	micOnly := PermissionSnapshot{ScreenRecording: "denied", Microphone: "granted"}
+	screenOnly := PermissionSnapshot{ScreenRecording: "granted", Microphone: "denied"}
+
+	pm := newPermMachine()
+	if step, ok := pm.AdvanceFromPermissionsForCapability(micOnly, CapabilityVoiceCard); !ok || step != OnboardingStepLiveTry {
+		t.Fatalf("VoiceCard with mic only = (%q, %v), want (live_try, true)", step, ok)
+	}
+	pm = newPermMachine()
+	if step, ok := pm.AdvanceFromPermissionsForCapability(screenOnly, CapabilityVoiceCard); ok || step != OnboardingStepPermissions {
+		t.Fatalf("VoiceCard without mic = (%q, %v), want (permissions, false)", step, ok)
+	}
+	pm = newPermMachine()
+	if step, ok := pm.AdvanceFromPermissionsForCapability(screenOnly, CapabilityScreenGuide); !ok || step != OnboardingStepLiveTry {
+		t.Fatalf("ScreenGuide with screen only = (%q, %v), want (live_try, true)", step, ok)
+	}
+	pm = newPermMachine()
+	if step, ok := pm.AdvanceFromPermissionsForCapability(micOnly, CapabilityScreenGuide); ok || step != OnboardingStepPermissions {
+		t.Fatalf("ScreenGuide without screen = (%q, %v), want (permissions, false)", step, ok)
+	}
+	pm = newPermMachine()
+	if step, ok := pm.AdvanceFromPermissionsForCapability(screenOnly, CapabilityOperate); !ok || step != OnboardingStepLiveTry {
+		t.Fatalf("Operate with screen only = (%q, %v), want (live_try, true)", step, ok)
+	}
+	pm = newPermMachine()
+	if step, ok := pm.AdvanceFromPermissionsForCapability(micOnly, CapabilityOperate); ok || step != OnboardingStepPermissions {
+		t.Fatalf("Operate without screen = (%q, %v), want (permissions, false)", step, ok)
+	}
+	pm = newPermMachine()
+	if step, ok := pm.AdvanceFromPermissionsForCapability(PermissionSnapshot{ScreenRecording: "granted", Microphone: "granted"}, OnboardingCapability("unknown")); ok || step != OnboardingStepPermissions {
+		t.Fatalf("unknown capability must fail closed, got (%q, %v)", step, ok)
+	}
+
+	// 5. Compatibility aliases match v2 step IDs.
+	if OnboardingStepProviderSetup != OnboardingStepConnectAI || OnboardingStepPractice != OnboardingStepLiveTry {
+		t.Fatal("compatibility aliases must match v2 step constants")
+	}
+
+	// 6. PendingTCCRestart with missing timestamp (<= 0) or expired timestamp returns false, nil
+	//    after clearing PendingTCCRestart even when afterTCCFlag is true.
+	for _, tc := range []struct {
+		name    string
+		reqUnix int64
+	}{
+		{"missing_timestamp", 0},
+		{"negative_timestamp", -5},
+		{"expired_timestamp", now.Add(-(DefaultTCCRestartExpiry + time.Minute)).Unix()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			em := NewOnboardingMachine(OnboardingState{
+				SchemaVersion:             OnboardingSchemaVersion,
+				Step:                      OnboardingStepPermissions,
+				PendingTCCRestart:         true,
+				TCCRestartCount:           1,
+				TCCRestartRequestedAtUnix: tc.reqUnix,
+			}, nowFn)
+			res, iss := em.ApplyStartupResume("darwin", true, PermissionSnapshot{ScreenRecording: "granted"})
+			if res || iss != nil {
+				t.Fatalf("expected (false, nil) for %s, got (%v, %+v)", tc.name, res, iss)
+			}
+			if em.State().PendingTCCRestart {
+				t.Fatalf("expected PendingTCCRestart cleared for %s", tc.name)
+			}
+		})
 	}
 }

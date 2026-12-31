@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: website-ci-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.ref == 'refs/heads/main' && 'cloudflare-pages-dive-makeup-prod' || format('website-ci-{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -42,8 +42,8 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install pnpm 10
-        run: npm install -g pnpm@10
+      - name: Install pnpm 10.34.11
+        run: npm install -g pnpm@10.34.11
 
       - name: Cache pnpm store
         uses: actions/cache@v6
@@ -61,6 +61,287 @@ jobs:
       - name: Type-check
         run: pnpm types:check
 
+      - name: Sync latest stable GitHub release manifest (monotonic)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.parse, urllib.request
+
+          MANIFEST_PATH = os.path.join("public", "releases", "latest.json")
+          REPO = "web-casa/divemakeup"
+          ALLOWED_PREFIX = f"https://github.com/{REPO}/releases/download/v"
+          SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+          SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+          SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+          SHA_ANY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+          SAFE_ASSET_PATH_RE = re.compile(
+              rf"^/{re.escape(REPO)}/releases/download/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?/[A-Za-z0-9][A-Za-z0-9._+-]*$"
+          )
+          SAFE_PAGE_PATH_RE = re.compile(
+              rf"^/{re.escape(REPO)}/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$"
+          )
+          VALID_FORMATS_BY_OS = {
+              "darwin": {"dmg", "app.tar.gz"},
+              "windows": {"setup.exe", "portable.zip", "msix"},
+              "linux": {"deb", "rpm", "pkg.tar.zst", "tar.gz"},
+          }
+          VALID_ARCH = {"arm64", "amd64"}
+
+          def parse_semver(raw):
+              if not isinstance(raw, str) or ".." in raw:
+                  return None
+              m = SEMVER_RE.fullmatch(raw.strip())
+              if not m:
+                  return None
+              return tuple(int(g, 10) for g in m.groups())
+
+          def is_safe_github_url(url, path_re):
+              if not isinstance(url, str) or not url:
+                  return False
+              if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in url):
+                  return False
+              if ".." in url or re.search(r"%2e|%2f|%5c", url, re.IGNORECASE):
+                  return False
+              parsed = urllib.parse.urlsplit(url)
+              if parsed.scheme != "https" or parsed.hostname != "github.com":
+                  return False
+              if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+                  return False
+              if parsed.query or parsed.fragment:
+                  return False
+              if not path_re.fullmatch(parsed.path):
+                  return False
+              return urllib.parse.urlunsplit(parsed) == url
+
+          def is_safe_asset_url(url):
+              return url.startswith(ALLOWED_PREFIX) and is_safe_github_url(url, SAFE_ASSET_PATH_RE) if isinstance(url, str) else False
+
+          def is_safe_release_page_url(url):
+              return is_safe_github_url(url, SAFE_PAGE_PATH_RE)
+
+          def is_valid_attached_manifest(candidate, version, best_ver):
+              if not isinstance(candidate, dict):
+                  return False
+              if candidate.get("schema_version") != 1:
+                  return False
+              if parse_semver(candidate.get("version", "")) != best_ver:
+                  return False
+              if candidate.get("tag") != f"v{version}":
+                  return False
+              expected_rel = f"https://github.com/{REPO}/releases/tag/v{version}"
+              expected_sums = f"https://github.com/{REPO}/releases/download/v{version}/SHA256SUMS.txt"
+              rel_url = candidate.get("release_url")
+              sums_url = candidate.get("checksums_url")
+              if not is_safe_release_page_url(rel_url) or rel_url != expected_rel:
+                  return False
+              if not is_safe_asset_url(sums_url) or sums_url != expected_sums:
+                  return False
+              assets = candidate.get("assets")
+              if not isinstance(assets, list) or not assets:
+                  return False
+              for a in assets:
+                  if not isinstance(a, dict):
+                      return False
+                  name = a.get("name")
+                  if not isinstance(name, str) or not SAFE_NAME_RE.fullmatch(name) or ".." in name:
+                      return False
+                  os_key = a.get("os")
+                  arch = a.get("arch")
+                  fmt = a.get("format")
+                  if os_key not in VALID_FORMATS_BY_OS or arch not in VALID_ARCH:
+                      return False
+                  if not isinstance(fmt, str) or fmt not in VALID_FORMATS_BY_OS[os_key]:
+                      return False
+                  expected_url = f"https://github.com/{REPO}/releases/download/v{version}/{name}"
+                  if not is_safe_asset_url(a.get("url")) or a.get("url") != expected_url:
+                      return False
+                  if not isinstance(a.get("sha256"), str) or not SHA_RE.fullmatch(a["sha256"]):
+                      return False
+                  if type(a.get("size_bytes")) is not int or a["size_bytes"] <= 0:
+                      return False
+                  for bf in ("artifact_signed", "payload_signed", "notarized", "primary"):
+                      if type(a.get(bf)) is not bool:
+                          return False
+              return True
+
+          def classify_asset(name):
+              lower = name.lower()
+              if name == "SHA256SUMS.txt":
+                  return ("checksum", "all", "txt", False)
+              if "darwin" in lower:
+                  os_key = "darwin"
+                  arch = "arm64" if "arm64" in lower else ("amd64" if "amd64" in lower else "all")
+                  if lower.endswith(".dmg"):
+                      return (os_key, arch, "dmg", True)
+                  if lower.endswith(".app.tar.gz"):
+                      return (os_key, arch, "app.tar.gz", False)
+                  return None
+              if "windows" in lower:
+                  os_key = "windows"
+                  arch = "arm64" if "arm64" in lower else ("amd64" if "amd64" in lower else "all")
+                  if lower.endswith("-setup.exe"):
+                      return (os_key, arch, "setup.exe", True)
+                  if lower.endswith("-portable.zip"):
+                      return (os_key, arch, "portable.zip", False)
+                  if lower.endswith(".msix"):
+                      return (os_key, arch, "msix", False)
+                  return None
+              if "linux" in lower:
+                  os_key = "linux"
+                  arch = "arm64" if "arm64" in lower else ("amd64" if "amd64" in lower else "all")
+                  if lower.endswith(".deb"):
+                      return (os_key, arch, "deb", True)
+                  if lower.endswith(".rpm"):
+                      return (os_key, arch, "rpm", False)
+                  if lower.endswith(".pkg.tar.zst"):
+                      return (os_key, arch, "pkg.tar.zst", False)
+                  if lower.endswith(".tar.gz"):
+                      return (os_key, arch, "tar.gz", False)
+                  return None
+              return None
+
+          def gh_get(url):
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "divemakeup-website-ci",
+              }
+              tok = os.environ.get("GH_TOKEN", "").strip()
+              if tok and url.startswith("https://api.github.com/"):
+                  headers["Authorization"] = f"Bearer {tok}"
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return resp.read()
+
+          with open(MANIFEST_PATH, "r", encoding="utf-8") as fh:
+              baseline = json.load(fh)
+          baseline_ver = parse_semver(baseline.get("version", "")) or (0, 0, 0)
+
+          try:
+              releases = json.loads(gh_get(f"https://api.github.com/repos/{REPO}/releases?per_page=10").decode("utf-8"))
+          except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+              print(f"WARN: failed to query GitHub releases ({exc}); keeping checked-in {MANIFEST_PATH}")
+              sys.exit(0)
+
+          best = None
+          best_ver = None
+          for rel in releases if isinstance(releases, list) else []:
+              if not isinstance(rel, dict):
+                  continue
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              sv = parse_semver(rel.get("tag_name", ""))
+              if sv is None:
+                  continue
+              if best_ver is None or sv > best_ver:
+                  best = rel
+                  best_ver = sv
+
+          if best is None or best_ver is None:
+              print(f"INFO: no stable GitHub release found; keeping checked-in {MANIFEST_PATH}")
+              sys.exit(0)
+
+          if best_ver < baseline_ver:
+              print(f"INFO: latest GitHub release {best['tag_name']} < baseline v{baseline['version']}; keeping checked-in manifest (monotonic guard).")
+              sys.exit(0)
+
+          tag = best["tag_name"]
+          version = tag[1:] if tag.startswith("v") else tag
+          rel_assets = best.get("assets") or []
+
+          # Prefer a verified release-attached latest.json if release.yml published one.
+          attached_manifest = next(
+              (a for a in rel_assets if isinstance(a, dict) and a.get("name") == "latest.json" and is_safe_asset_url(a.get("browser_download_url", ""))),
+              None,
+          )
+          if attached_manifest is not None:
+              try:
+                  candidate = json.loads(gh_get(attached_manifest["browser_download_url"]).decode("utf-8"))
+                  cand_ver = parse_semver(candidate.get("version", ""))
+                  if is_valid_attached_manifest(candidate, version, best_ver):
+                      os.makedirs(os.path.dirname(MANIFEST_PATH), exist_ok=True)
+                      with open(MANIFEST_PATH, "w", encoding="utf-8") as fh:
+                          json.dump(candidate, fh, indent=2)
+                          fh.write("\n")
+                      print(f"INFO: synced verified release latest.json for v{version} ({len(candidate['assets'])} assets).")
+                      sys.exit(0)
+                  print("WARN: attached latest.json failed strict schema validation; falling back to release asset synthesis.")
+              except Exception as exc:
+                  print(f"WARN: attached latest.json invalid ({exc}); falling back to release asset synthesis.")
+
+          # Synthesize from GitHub release asset metadata + SHA256SUMS.txt
+          checksums_asset = next(
+              (a for a in rel_assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS.txt" and is_safe_asset_url(a.get("browser_download_url", ""))),
+              None,
+          )
+          sums = {}
+          checksums_url = ""
+          if checksums_asset is not None:
+              checksums_url = checksums_asset["browser_download_url"]
+              try:
+                  raw_sums = gh_get(checksums_url).decode("utf-8", errors="ignore")
+                  for line in raw_sums.splitlines():
+                      parts = line.strip().split()
+                      if len(parts) >= 2 and SHA_ANY_RE.fullmatch(parts[0]):
+                          fname = parts[1].lstrip("*")
+                          sums[fname] = parts[0].lower()
+              except Exception as exc:
+                  print(f"WARN: could not fetch SHA256SUMS.txt ({exc})")
+
+          existing_by_name = {
+              a["name"]: a for a in baseline.get("assets", []) if isinstance(a, dict) and "name" in a
+          } if best_ver == baseline_ver else {}
+
+          assets = []
+          for a in rel_assets:
+              if not isinstance(a, dict):
+                  continue
+              name = a.get("name", "")
+              url = a.get("browser_download_url", "")
+              if not SAFE_NAME_RE.fullmatch(name) or ".." in name or not is_safe_asset_url(url):
+                  continue
+              meta = classify_asset(name)
+              if meta is None:
+                  continue
+              os_key, arch, fmt, primary = meta
+              prev = existing_by_name.get(name, {})
+              assets.append({
+                  "name": name,
+                  "os": os_key,
+                  "arch": arch,
+                  "format": fmt,
+                  "url": url,
+                  "sha256": sums.get(name, ""),
+                  "size_bytes": int(a.get("size") or 0),
+                  "artifact_signed": bool(prev.get("artifact_signed", False)),
+                  "payload_signed": bool(prev.get("payload_signed", False)),
+                  "notarized": bool(prev.get("notarized", False)),
+                  "primary": primary,
+              })
+
+          if not assets:
+              print(f"INFO: release {tag} had no matching desktop assets; keeping checked-in {MANIFEST_PATH}")
+              sys.exit(0)
+
+          if best_ver == baseline_ver and not sums and any(a.get("sha256") for a in baseline.get("assets", [])):
+              print(f"INFO: keeping checked-in v{version} manifest with populated checksums.")
+              sys.exit(0)
+
+          updated = {
+              "schema_version": 1,
+              "version": version,
+              "tag": f"v{version}",
+              "published_at": str(best.get("published_at") or ""),
+              "release_url": f"https://github.com/{REPO}/releases/tag/v{version}",
+              "checksums_url": checksums_url,
+              "assets": assets,
+          }
+          with open(MANIFEST_PATH, "w", encoding="utf-8") as fh:
+              json.dump(updated, fh, indent=2)
+              fh.write("\n")
+          print(f"INFO: synced {MANIFEST_PATH} to v{version} ({len(assets)} assets).")
+          PY
+
       - name: Static export and Cloudflare Pages post-export
         run: pnpm build
 
@@ -75,13 +356,133 @@ jobs:
             out/docs.html \
             out/docs.md \
             out/zh/docs.html \
+            out/download/index.html \
+            out/en/download/index.html \
+            out/zh/download/index.html \
+            out/zh-tw/download/index.html \
+            out/ja/download/index.html \
+            out/de/download/index.html \
+            out/ko/download/index.html \
+            out/es/download/index.html \
+            out/fr/download/index.html \
+            out/releases/latest.json \
+            out/install.md \
             out/skills/v1/release.json; do
             test -f "$required" || { echo "FAIL: missing $required" >&2; exit 1; }
           done
           python3 - <<'PY'
-          import os, re, sys
+          import json, os, re, sys, urllib.parse
 
           out_dir = "out"
+          REPO = "web-casa/divemakeup"
+          SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$")
+          SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+          SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+          SAFE_ASSET_PATH_RE = re.compile(
+              rf"^/{re.escape(REPO)}/releases/download/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?/[A-Za-z0-9][A-Za-z0-9._+-]*$"
+          )
+          SAFE_PAGE_PATH_RE = re.compile(
+              rf"^/{re.escape(REPO)}/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$"
+          )
+          VALID_FORMATS_BY_OS = {
+              "darwin": {"dmg", "app.tar.gz"},
+              "windows": {"setup.exe", "portable.zip", "msix"},
+              "linux": {"deb", "rpm", "pkg.tar.zst", "tar.gz"},
+              "checksum": {"txt"},
+          }
+          VALID_ARCH_BY_OS = {
+              "darwin": {"arm64", "amd64"},
+              "windows": {"arm64", "amd64"},
+              "linux": {"arm64", "amd64"},
+              "checksum": {"all"},
+          }
+
+          def is_safe_github_url(url, path_re):
+              if not isinstance(url, str) or not url:
+                  return False
+              if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in url):
+                  return False
+              if ".." in url or re.search(r"%2e|%2f|%5c", url, re.IGNORECASE):
+                  return False
+              parsed = urllib.parse.urlsplit(url)
+              if parsed.scheme != "https" or parsed.hostname != "github.com":
+                  return False
+              if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+                  return False
+              if parsed.query or parsed.fragment:
+                  return False
+              return bool(path_re.fullmatch(parsed.path)) and urllib.parse.urlunsplit(parsed) == url
+
+          with open(os.path.join(out_dir, "releases", "latest.json"), "r", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+              print("FAIL: invalid releases/latest.json root or schema_version", file=sys.stderr)
+              sys.exit(1)
+          version = manifest.get("version")
+          if not isinstance(version, str) or not SEMVER_RE.fullmatch(version) or ".." in version:
+              print(f"FAIL: invalid version in releases/latest.json: {version!r}", file=sys.stderr)
+              sys.exit(1)
+          tag = f"v{version}"
+          if manifest.get("tag") != tag:
+              print(f"FAIL: tag mismatch in releases/latest.json: {manifest.get('tag')!r} != {tag!r}", file=sys.stderr)
+              sys.exit(1)
+          expected_rel = f"https://github.com/{REPO}/releases/tag/{tag}"
+          if not is_safe_github_url(manifest.get("release_url"), SAFE_PAGE_PATH_RE) or manifest.get("release_url") != expected_rel:
+              print(f"FAIL: unsafe release_url in releases/latest.json: {manifest.get('release_url')!r}", file=sys.stderr)
+              sys.exit(1)
+          sums_url = manifest.get("checksums_url")
+          expected_sums = f"https://github.com/{REPO}/releases/download/{tag}/SHA256SUMS.txt"
+          if sums_url != "" and (not is_safe_github_url(sums_url, SAFE_ASSET_PATH_RE) or sums_url != expected_sums):
+              print(f"FAIL: unsafe checksums_url in releases/latest.json: {sums_url!r}", file=sys.stderr)
+              sys.exit(1)
+          assets = manifest.get("assets")
+          if not isinstance(assets, list) or not assets:
+              print("FAIL: releases/latest.json assets must be a non-empty list", file=sys.stderr)
+              sys.exit(1)
+          has_populated_checksums = any(
+              isinstance(a, dict) and a.get("os") != "checksum" and bool(a.get("sha256"))
+              for a in assets
+          )
+          for idx, a in enumerate(assets):
+              if not isinstance(a, dict):
+                  print(f"FAIL: releases/latest.json assets[{idx}] is not an object: {a!r}", file=sys.stderr)
+                  sys.exit(1)
+              name = a.get("name")
+              if not isinstance(name, str) or not SAFE_NAME_RE.fullmatch(name) or ".." in name:
+                  print(f"FAIL: releases/latest.json assets[{idx}] invalid name: {name!r}", file=sys.stderr)
+                  sys.exit(1)
+              os_key = a.get("os")
+              arch = a.get("arch")
+              fmt = a.get("format")
+              if os_key not in VALID_FORMATS_BY_OS or arch not in VALID_ARCH_BY_OS[os_key]:
+                  print(f"FAIL: releases/latest.json assets[{idx}] invalid os/arch: {os_key!r}/{arch!r}", file=sys.stderr)
+                  sys.exit(1)
+              if not isinstance(fmt, str) or fmt not in VALID_FORMATS_BY_OS[os_key]:
+                  print(f"FAIL: releases/latest.json assets[{idx}] invalid format {fmt!r} for os={os_key!r}", file=sys.stderr)
+                  sys.exit(1)
+              expected_url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+              u = a.get("url")
+              if not is_safe_github_url(u, SAFE_ASSET_PATH_RE) or u != expected_url:
+                  print(f"FAIL: unsafe asset URL in releases/latest.json assets[{idx}]: {u!r}", file=sys.stderr)
+                  sys.exit(1)
+              sha = a.get("sha256")
+              if not isinstance(sha, str) or (sha != "" and not SHA_RE.fullmatch(sha)):
+                  print(f"FAIL: invalid sha256 in releases/latest.json assets[{idx}]: {sha!r}", file=sys.stderr)
+                  sys.exit(1)
+              sz = a.get("size_bytes")
+              if type(sz) is not int or sz < 0:
+                  print(f"FAIL: invalid size_bytes in releases/latest.json assets[{idx}]: {sz!r}", file=sys.stderr)
+                  sys.exit(1)
+              if has_populated_checksums and os_key != "checksum":
+                  if not SHA_RE.fullmatch(sha) or sz <= 0:
+                      print(f"FAIL: incomplete metadata for populated manifest assets[{idx}] ({name})", file=sys.stderr)
+                      sys.exit(1)
+              for bf in ("artifact_signed", "payload_signed", "notarized", "primary"):
+                  if type(a.get(bf)) is not bool:
+                      print(f"FAIL: releases/latest.json assets[{idx}] {bf} must be a boolean", file=sys.stderr)
+                      sys.exit(1)
+          print(f"PASS: verified releases/latest.json v{version} ({len(assets)} assets).")
+
           text_exts = (".html", ".txt", ".md", ".js", ".css", ".json", ".xml")
           asset_re = re.compile(r'/(?:screenshots|shots|scenes|diagrams|brand)/[A-Za-z0-9_./-]+\.(?:png|svg|jpg|jpeg|webp|ico)')
 
@@ -114,7 +515,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           WRANGLER_SEND_METRICS: "false"
         run: |
-          npx --yes wrangler@4 pages deploy out \
+          npx --yes wrangler@4.177.0 pages deploy out \
             --project-name=dive-makeup \
             --branch=main \
             --commit-hash="${GITHUB_SHA}" \

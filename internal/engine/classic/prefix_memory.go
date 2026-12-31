@@ -158,6 +158,7 @@ type PrefixReflectRequest struct {
 	TriggerReason  string
 	Observation    domain.ObservationSnapshot
 	OmitScreenshot bool
+	RequireTools   bool
 	History        []StepTranscript
 }
 
@@ -181,6 +182,9 @@ type PrefixCallMeta struct {
 	WireImageBytes         int64
 	ImagesInWire           int
 	Target                 PlannerTargetKey
+	FallbackUsed           bool
+	ActualModel            string
+	ActualTarget           PlannerTargetKey
 	RawAssistantText       string
 	AnthropicBlocksRaw     []json.RawMessage
 }

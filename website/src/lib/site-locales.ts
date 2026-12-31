@@ -11,6 +11,7 @@ export interface SiteLocaleMeta {
   href: string;
   docsLocale: DocsLocale;
   docsHref: string;
+  downloadHref: string;
   privacyHref: string;
   supportHref: string;
   skillsHref: string;
@@ -26,6 +27,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/',
     docsLocale: 'en',
     docsHref: '/docs',
+    downloadHref: '/download',
     privacyHref: '/privacy',
     supportHref: '/support',
     skillsHref: '/skills',
@@ -39,6 +41,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/zh',
     docsLocale: 'zh',
     docsHref: '/zh/docs',
+    downloadHref: '/zh/download',
     privacyHref: '/zh/privacy',
     supportHref: '/zh/support',
     skillsHref: '/zh/skills',
@@ -52,6 +55,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/zh-tw',
     docsLocale: 'zh',
     docsHref: '/zh/docs',
+    downloadHref: '/zh-tw/download',
     privacyHref: '/zh-tw/privacy',
     supportHref: '/zh-tw/support',
     skillsHref: '/zh-tw/skills',
@@ -65,6 +69,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/ja',
     docsLocale: 'en',
     docsHref: '/docs',
+    downloadHref: '/ja/download',
     privacyHref: '/ja/privacy',
     supportHref: '/ja/support',
     skillsHref: '/ja/skills',
@@ -78,6 +83,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/de',
     docsLocale: 'en',
     docsHref: '/docs',
+    downloadHref: '/de/download',
     privacyHref: '/de/privacy',
     supportHref: '/de/support',
     skillsHref: '/de/skills',
@@ -91,6 +97,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/ko',
     docsLocale: 'en',
     docsHref: '/docs',
+    downloadHref: '/ko/download',
     privacyHref: '/ko/privacy',
     supportHref: '/ko/support',
     skillsHref: '/ko/skills',
@@ -104,6 +111,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/es',
     docsLocale: 'en',
     docsHref: '/docs',
+    downloadHref: '/es/download',
     privacyHref: '/es/privacy',
     supportHref: '/es/support',
     skillsHref: '/es/skills',
@@ -117,6 +125,7 @@ export const SITE_LOCALE_META: Record<SiteLocale, SiteLocaleMeta> = {
     href: '/fr',
     docsLocale: 'en',
     docsHref: '/docs',
+    downloadHref: '/fr/download',
     privacyHref: '/fr/privacy',
     supportHref: '/fr/support',
     skillsHref: '/fr/skills',
@@ -139,6 +148,16 @@ export function getHomeAlternates(): Record<string, string> {
     out[meta.bcp47] = meta.href;
   }
   out['x-default'] = '/';
+  return out;
+}
+
+export function getDownloadAlternates(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const locale of SITE_LOCALES) {
+    const meta = SITE_LOCALE_META[locale];
+    out[meta.bcp47] = meta.downloadHref;
+  }
+  out['x-default'] = '/download';
   return out;
 }
 

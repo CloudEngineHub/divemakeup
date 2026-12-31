@@ -168,13 +168,79 @@ jobs:
           CGO_ENABLED: "0"
         run: go test -count=1 ./...
 
-      - name: Package Windows Portable ZIP & MSIX (unsigned CI)
+      - name: Ensure Inno Setup 6 is installed
         shell: pwsh
         run: |
-          ./scripts/package_windows.ps1 -Version "0.2.0-ci" -Arch "amd64" -OutDir "dist-win" -GoBin "go" -RequireMsix
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")) {
+              if ($cand -and (Test-Path $cand)) {
+                $iscc = @{ Source = $cand }
+                break
+              }
+            }
+          }
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "First choco install attempt failed; retrying once..."
+              choco install innosetup --no-progress -y
+              if ($LASTEXITCODE -ne 0) { throw "FAIL: failed to install Inno Setup 6 via choco" }
+            }
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")) {
+              if ($cand -and (Test-Path $cand)) {
+                $iscc = @{ Source = $cand }
+                break
+              }
+            }
+          }
+          if (-not $iscc) { throw "FAIL: ISCC.exe not found after Inno Setup 6 installation" }
+          $isccDir = Split-Path -Parent $iscc.Source
+          Write-Host "Using ISCC.exe: $($iscc.Source)"
+          Add-Content -Path $env:GITHUB_PATH -Value $isccDir
+
+      - name: Package Windows Portable ZIP, MSIX & Inno Setup installer (unsigned CI)
+        shell: pwsh
+        run: |
+          ./scripts/package_windows.ps1 -Version "0.2.0-ci" -Arch "amd64" -OutDir "dist-win" -GoBin "go" -RequireMsix -RequireSetup
           if (-not (Test-Path "dist-win/DiveMakeup-0.2.0-ci-windows-amd64-portable.zip")) { exit 1 }
           if (-not (Test-Path "dist-win/DiveMakeup-0.2.0-ci-windows-amd64-unsigned.msix")) { exit 1 }
+          if (-not (Test-Path "dist-win/DiveMakeup-0.2.0-ci-windows-amd64-unsigned-setup.exe")) { exit 1 }
           if (-not (Test-Path "dist-win/SHA256SUMS-windows-amd64.txt")) { exit 1 }
+          if (-not (Test-Path "dist-win/release-meta-windows-amd64.json")) { exit 1 }
+
+      - name: Smoke-test Inno Setup silent install & clean uninstall
+        shell: pwsh
+        run: |
+          $SetupExe = (Resolve-Path "dist-win/DiveMakeup-0.2.0-ci-windows-amd64-unsigned-setup.exe").Path
+          $SmokeDir = Join-Path $env:RUNNER_TEMP "dm-inno-smoke"
+          $SmokeLog = Join-Path $env:RUNNER_TEMP "dm-inno-smoke.log"
+          if (Test-Path $SmokeDir) { Remove-Item -Recurse -Force $SmokeDir }
+          if (Test-Path $SmokeLog) { Remove-Item -Force $SmokeLog }
+
+          $inst = Start-Process -FilePath $SetupExe `
+            -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$SmokeDir`"", "/LOG=`"$SmokeLog`"") `
+            -Wait -PassThru
+          if ($inst.ExitCode -ne 0) {
+            if (Test-Path $SmokeLog) { Get-Content $SmokeLog | Select-Object -Last 60 }
+            throw "FAIL: Inno Setup silent install exited with code $($inst.ExitCode)"
+          }
+
+          $InstalledExe = Join-Path $SmokeDir "dive-launcher.exe"
+          if (-not (Test-Path $InstalledExe)) { throw "FAIL: installed dive-launcher.exe not found at $InstalledExe" }
+          $ver = (& $InstalledExe --version | Out-String).Trim()
+          Write-Host "Installed Inno Setup binary version: $ver"
+          if (-not $ver.Contains("0.2.0-ci")) { throw "FAIL: unexpected installed version '$ver'" }
+
+          $UninsExe = Join-Path $SmokeDir "unins000.exe"
+          if (-not (Test-Path $UninsExe)) { throw "FAIL: unins000.exe not found at $UninsExe" }
+          $uninst = Start-Process -FilePath $UninsExe `
+            -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") `
+            -Wait -PassThru
+          if ($uninst.ExitCode -ne 0) { throw "FAIL: Inno Setup silent uninstall exited with code $($uninst.ExitCode)" }
+          if (Test-Path $InstalledExe) { throw "FAIL: dive-launcher.exe still present after uninstall" }
+          Write-Host "PASS: Inno Setup silent install, --version check, and silent uninstall succeeded."
 
       - name: Verify headless dive-launcher.exe CLI inside portable ZIP
         shell: pwsh

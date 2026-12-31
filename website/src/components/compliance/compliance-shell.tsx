@@ -8,7 +8,7 @@ import { getDefaultLocaleHref } from '@/lib/site-nav-i18n';
 
 interface ComplianceShellProps {
   locale: SiteLocale;
-  activePage: 'privacy' | 'support' | 'skills';
+  activePage: 'download' | 'privacy' | 'support' | 'skills';
   localeHrefBuilder?: (code: SiteLocale) => string;
   localeHrefs?: Partial<Record<SiteLocale, string>>;
   children: ReactNode;

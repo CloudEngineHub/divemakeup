@@ -180,9 +180,10 @@ assert set(ent.keys()) == {
     "com.apple.security.app-sandbox",
     "com.apple.security.network.client",
     "com.apple.security.device.audio-input",
+    "com.apple.security.files.user-selected.read-only",
 }, f"unexpected MAS entitlements: {sorted(ent.keys())}"
 assert all(v is True for v in ent.values())
-print("  -> Validated Info.plist, PrivacyInfo.xcprivacy, and minimal 3-key entitlements-mas.plist.")
+print("  -> Validated Info.plist, PrivacyInfo.xcprivacy, and minimal 4-key entitlements-mas.plist.")
 PY
 
 if [[ "$IS_DARWIN" -eq 1 ]]; then

@@ -646,10 +646,11 @@ func rebindGlobalShortcutTripleRespectingIslandOnly(
 		}
 		return RebindGlobalShortcutTripleAtomically(reg, oldPTT, oldStop, oldCircle, wantPTT, wantStop, wantCircle, pttFn, stopFn, circleFn)
 	}
-	oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
 	if pausedForRecord {
+		oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
 		return "", oldStop, oldCircle, nil
 	}
+	oldPTT = strings.TrimSpace(oldPTT)
 	oldStop = strings.TrimSpace(oldStop)
 	oldCircle = strings.TrimSpace(oldCircle)
 	wantStop = strings.TrimSpace(wantStop)
@@ -657,8 +658,19 @@ func rebindGlobalShortcutTripleRespectingIslandOnly(
 	if wantStop == "" {
 		wantStop = config.DefaultEmergencyStopHotkey
 	}
-	if wantCircle != "" && config.SameHostHotkey(wantStop, wantCircle) {
-		return "", oldStop, oldCircle, errors.New("hotkeys: stop and circle-ask shortcuts must differ")
+	if err := config.ValidateEmergencyStopHotkey(wantStop); err != nil {
+		return oldPTT, oldStop, oldCircle, err
+	}
+	if wantCircle != "" {
+		if err := config.ValidateHotkey(wantCircle); err != nil {
+			return oldPTT, oldStop, oldCircle, err
+		}
+		if conflict, owner := config.DetectHotkeyConflict(wantCircle); conflict {
+			return oldPTT, oldStop, oldCircle, fmt.Errorf("%w: circle-to-ask hotkey conflicts with %s", config.ErrInvalidHotkeyFormat, owner)
+		}
+		if config.HotkeysCollide(wantStop, wantCircle) {
+			return oldPTT, oldStop, oldCircle, fmt.Errorf("%w: circle-to-ask hotkey collides with emergency stop hotkey", config.ErrHotkeyCollision)
+		}
 	}
 
 	type slot struct {
@@ -672,9 +684,14 @@ func rebindGlobalShortcutTripleRespectingIslandOnly(
 		{oldAcc: oldCircle, newAcc: wantCircle, fn: circleFn, same: sameOptionalHotkey(oldCircle, wantCircle)},
 	}
 	crossSwap := false
+	pttCollides := false
 	for i := range slots {
 		if slots[i].same || slots[i].newAcc == "" {
 			continue
+		}
+		if oldPTT != "" && config.SameHostHotkey(slots[i].newAcc, oldPTT) {
+			crossSwap = true
+			pttCollides = true
 		}
 		for j := range slots {
 			if i != j && slots[j].oldAcc != "" && config.SameHostHotkey(slots[i].newAcc, slots[j].oldAcc) {
@@ -684,6 +701,10 @@ func rebindGlobalShortcutTripleRespectingIslandOnly(
 	}
 	if crossSwap {
 		var unreg []slot
+		if pttCollides && oldPTT != "" {
+			reg.Unregister(oldPTT)
+			unreg = append(unreg, slot{oldAcc: oldPTT, fn: pttFn})
+		}
 		for _, sl := range slots {
 			if !sl.same && sl.oldAcc != "" {
 				reg.Unregister(sl.oldAcc)
@@ -702,9 +723,12 @@ func rebindGlobalShortcutTripleRespectingIslandOnly(
 				for _, old := range unreg {
 					_ = reg.Register(old.oldAcc, old.fn)
 				}
-				return "", oldStop, oldCircle, rErr
+				return oldPTT, oldStop, oldCircle, rErr
 			}
 			regNew = append(regNew, sl.newAcc)
+		}
+		if !pttCollides {
+			oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
 		}
 	} else {
 		var regNew []string
@@ -716,7 +740,7 @@ func rebindGlobalShortcutTripleRespectingIslandOnly(
 				for _, acc := range regNew {
 					reg.Unregister(acc)
 				}
-				return "", oldStop, oldCircle, rErr
+				return oldPTT, oldStop, oldCircle, rErr
 			}
 			regNew = append(regNew, sl.newAcc)
 		}
@@ -725,6 +749,7 @@ func rebindGlobalShortcutTripleRespectingIslandOnly(
 				reg.Unregister(sl.oldAcc)
 			}
 		}
+		oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
 	}
 	finalStop := oldStop
 	if !slots[0].same {
@@ -800,6 +825,399 @@ func saveConfigWithGlobalShortcutTriple(
 		if err := persistCfg(cfg); err != nil {
 			if rebound && rollbackShortcuts != nil {
 				rollbackShortcuts(prevActivePTT, prevActiveStop, prevActiveCircle)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// RebindGlobalShortcutQuadrupleAtomically performs a two-phase atomic commit across Toggle PTT,
+// Emergency Stop, optional Circle-to-Ask, and optional Dictation shortcuts (empty strings disable
+// Circle-to-Ask or Dictation). On any validation or registration failure, all newly registered
+// bindings are rolled back and all previous active bindings remain intact.
+func RebindGlobalShortcutQuadrupleAtomically(
+	reg shortcutRegistrar,
+	oldPTT, oldStop, oldCircle, oldDictation,
+	newPTT, newStop, newCircle, newDictation string,
+	pttFn, stopFn, circleFn, dictationFn func(),
+) (activePTT, activeStop, activeCircle, activeDictation string, err error) {
+	oldPTT = strings.TrimSpace(oldPTT)
+	oldStop = strings.TrimSpace(oldStop)
+	oldCircle = strings.TrimSpace(oldCircle)
+	oldDictation = strings.TrimSpace(oldDictation)
+	newPTT = strings.TrimSpace(newPTT)
+	newStop = strings.TrimSpace(newStop)
+	newCircle = strings.TrimSpace(newCircle)
+	newDictation = strings.TrimSpace(newDictation)
+
+	if newPTT == "" {
+		newPTT = config.DefaultTogglePTTHotkey
+	}
+	if newStop == "" {
+		newStop = config.DefaultEmergencyStopHotkey
+	}
+	if err := config.ValidateHotkeyQuadruple(newPTT, newStop, newCircle, newDictation); err != nil {
+		return oldPTT, oldStop, oldCircle, oldDictation, err
+	}
+
+	type bindingSlot struct {
+		oldAcc string
+		newAcc string
+		fn     func()
+		same   bool
+	}
+	slots := [4]bindingSlot{
+		{oldAcc: oldPTT, newAcc: newPTT, fn: pttFn, same: sameOptionalHotkey(oldPTT, newPTT)},
+		{oldAcc: oldStop, newAcc: newStop, fn: stopFn, same: sameOptionalHotkey(oldStop, newStop)},
+		{oldAcc: oldCircle, newAcc: newCircle, fn: circleFn, same: sameOptionalHotkey(oldCircle, newCircle)},
+		{oldAcc: oldDictation, newAcc: newDictation, fn: dictationFn, same: sameOptionalHotkey(oldDictation, newDictation)},
+	}
+
+	crossSwap := false
+	for i := range slots {
+		if slots[i].same || slots[i].newAcc == "" {
+			continue
+		}
+		for j := range slots {
+			if i != j && slots[j].oldAcc != "" && config.SameHostHotkey(slots[i].newAcc, slots[j].oldAcc) {
+				crossSwap = true
+				break
+			}
+		}
+		if crossSwap {
+			break
+		}
+	}
+
+	if crossSwap {
+		var unregisteredOld []bindingSlot
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+				unregisteredOld = append(unregisteredOld, sl)
+			}
+		}
+		var registeredNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if rErr := reg.Register(sl.newAcc, sl.fn); rErr != nil {
+				for _, acc := range registeredNew {
+					reg.Unregister(acc)
+				}
+				for _, old := range unregisteredOld {
+					_ = reg.Register(old.oldAcc, old.fn)
+				}
+				return oldPTT, oldStop, oldCircle, oldDictation, rErr
+			}
+			registeredNew = append(registeredNew, sl.newAcc)
+		}
+	} else {
+		var registeredNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if rErr := reg.Register(sl.newAcc, sl.fn); rErr != nil {
+				for _, acc := range registeredNew {
+					reg.Unregister(acc)
+				}
+				return oldPTT, oldStop, oldCircle, oldDictation, rErr
+			}
+			registeredNew = append(registeredNew, sl.newAcc)
+		}
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+			}
+		}
+	}
+
+	finalPTT := oldPTT
+	if !slots[0].same {
+		finalPTT = newPTT
+	}
+	finalStop := oldStop
+	if !slots[1].same {
+		finalStop = newStop
+	}
+	finalCircle := oldCircle
+	if !slots[2].same {
+		finalCircle = newCircle
+	}
+	finalDictation := oldDictation
+	if !slots[3].same {
+		finalDictation = newDictation
+	}
+	return finalPTT, finalStop, finalCircle, finalDictation, nil
+}
+
+// rebindGlobalShortcutQuadrupleRespectingIslandOnly mirrors rebindGlobalShortcutTripleRespectingIslandOnly
+// for all 4 global bindings (PTT, Emergency Stop, Circle-to-Ask, Dictation).
+func rebindGlobalShortcutQuadrupleRespectingIslandOnly(
+	reg shortcutRegistrar,
+	islandOnly bool,
+	pausedForRecord bool,
+	oldPTT, oldStop, oldCircle, oldDictation,
+	wantPTT, wantStop, wantCircle, wantDictation string,
+	pttFn, stopFn, circleFn, dictationFn func(),
+) (nextPTT, nextStop, nextCircle, nextDictation string, err error) {
+	if !islandOnly {
+		if pausedForRecord {
+			return oldPTT, oldStop, oldCircle, oldDictation, nil
+		}
+		return RebindGlobalShortcutQuadrupleAtomically(
+			reg,
+			oldPTT, oldStop, oldCircle, oldDictation,
+			wantPTT, wantStop, wantCircle, wantDictation,
+			pttFn, stopFn, circleFn, dictationFn,
+		)
+	}
+	if pausedForRecord {
+		oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
+		return "", oldStop, oldCircle, oldDictation, nil
+	}
+	oldPTT = strings.TrimSpace(oldPTT)
+	oldStop = strings.TrimSpace(oldStop)
+	oldCircle = strings.TrimSpace(oldCircle)
+	oldDictation = strings.TrimSpace(oldDictation)
+	wantStop = strings.TrimSpace(wantStop)
+	wantCircle = strings.TrimSpace(wantCircle)
+	wantDictation = strings.TrimSpace(wantDictation)
+	if wantStop == "" {
+		wantStop = config.DefaultEmergencyStopHotkey
+	}
+	if err := config.ValidateEmergencyStopHotkey(wantStop); err != nil {
+		return oldPTT, oldStop, oldCircle, oldDictation, err
+	}
+	if wantCircle != "" {
+		if err := config.ValidateHotkey(wantCircle); err != nil {
+			return oldPTT, oldStop, oldCircle, oldDictation, err
+		}
+		if conflict, owner := config.DetectHotkeyConflict(wantCircle); conflict {
+			return oldPTT, oldStop, oldCircle, oldDictation, fmt.Errorf("%w: circle-to-ask hotkey conflicts with %s", config.ErrInvalidHotkeyFormat, owner)
+		}
+		if config.HotkeysCollide(wantStop, wantCircle) {
+			return oldPTT, oldStop, oldCircle, oldDictation, fmt.Errorf("%w: circle-to-ask hotkey collides with emergency stop hotkey", config.ErrHotkeyCollision)
+		}
+	}
+	if wantDictation != "" {
+		if err := config.ValidateHotkey(wantDictation); err != nil {
+			return oldPTT, oldStop, oldCircle, oldDictation, err
+		}
+		if conflict, owner := config.DetectHotkeyConflict(wantDictation); conflict {
+			return oldPTT, oldStop, oldCircle, oldDictation, fmt.Errorf("%w: dictation hotkey conflicts with %s", config.ErrInvalidHotkeyFormat, owner)
+		}
+		if config.HotkeysCollide(wantStop, wantDictation) {
+			return oldPTT, oldStop, oldCircle, oldDictation, fmt.Errorf("%w: dictation hotkey collides with emergency stop hotkey", config.ErrHotkeyCollision)
+		}
+		if wantCircle != "" && config.HotkeysCollide(wantCircle, wantDictation) {
+			return oldPTT, oldStop, oldCircle, oldDictation, fmt.Errorf("%w: dictation hotkey collides with circle-to-ask hotkey", config.ErrHotkeyCollision)
+		}
+	}
+
+	type slot struct {
+		oldAcc string
+		newAcc string
+		fn     func()
+		same   bool
+	}
+	slots := [3]slot{
+		{oldAcc: oldStop, newAcc: wantStop, fn: stopFn, same: sameOptionalHotkey(oldStop, wantStop)},
+		{oldAcc: oldCircle, newAcc: wantCircle, fn: circleFn, same: sameOptionalHotkey(oldCircle, wantCircle)},
+		{oldAcc: oldDictation, newAcc: wantDictation, fn: dictationFn, same: sameOptionalHotkey(oldDictation, wantDictation)},
+	}
+	crossSwap := false
+	pttCollides := false
+	for i := range slots {
+		if slots[i].same || slots[i].newAcc == "" {
+			continue
+		}
+		if oldPTT != "" && config.SameHostHotkey(slots[i].newAcc, oldPTT) {
+			crossSwap = true
+			pttCollides = true
+		}
+		for j := range slots {
+			if i != j && slots[j].oldAcc != "" && config.SameHostHotkey(slots[i].newAcc, slots[j].oldAcc) {
+				crossSwap = true
+				break
+			}
+		}
+	}
+	if crossSwap {
+		var unreg []slot
+		if pttCollides && oldPTT != "" {
+			reg.Unregister(oldPTT)
+			unreg = append(unreg, slot{oldAcc: oldPTT, fn: pttFn})
+		}
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+				unreg = append(unreg, sl)
+			}
+		}
+		var regNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if rErr := reg.Register(sl.newAcc, sl.fn); rErr != nil {
+				for _, acc := range regNew {
+					reg.Unregister(acc)
+				}
+				for _, old := range unreg {
+					_ = reg.Register(old.oldAcc, old.fn)
+				}
+				return oldPTT, oldStop, oldCircle, oldDictation, rErr
+			}
+			regNew = append(regNew, sl.newAcc)
+		}
+		if !pttCollides {
+			oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
+		}
+	} else {
+		var regNew []string
+		for _, sl := range slots {
+			if sl.same || sl.newAcc == "" {
+				continue
+			}
+			if rErr := reg.Register(sl.newAcc, sl.fn); rErr != nil {
+				for _, acc := range regNew {
+					reg.Unregister(acc)
+				}
+				return oldPTT, oldStop, oldCircle, oldDictation, rErr
+			}
+			regNew = append(regNew, sl.newAcc)
+		}
+		for _, sl := range slots {
+			if !sl.same && sl.oldAcc != "" {
+				reg.Unregister(sl.oldAcc)
+			}
+		}
+		oldPTT = disableGlobalPTTHotkey(reg, pausedForRecord, oldPTT)
+	}
+
+	finalStop := oldStop
+	if !slots[0].same {
+		finalStop = wantStop
+	}
+	finalCircle := oldCircle
+	if !slots[1].same {
+		finalCircle = wantCircle
+	}
+	finalDictation := oldDictation
+	if !slots[2].same {
+		finalDictation = wantDictation
+	}
+	return "", finalStop, finalCircle, finalDictation, nil
+}
+
+// applyQuadrupleHotkeysWithDictationFallback attempts to bind all 4 global shortcuts.
+// When the 4th (Dictation) shortcut hits an OS-level conflict (such as macOS Finder holding
+// Cmd+Opt+Space) while PTT, Stop, and Circle-to-Ask are valid and free, it falls back
+// non-fatally to keeping PTT/Stop/Circle bound with Dictation disabled (activeDictation=""),
+// returning dictationConflict=true so callers raise IssueHotkeyUnavailable without blocking startup.
+func applyQuadrupleHotkeysWithDictationFallback(
+	reg shortcutRegistrar,
+	islandOnly bool,
+	pausedForRecord bool,
+	oldPTT, oldStop, oldCircle, oldDictation,
+	wantPTT, wantStop, wantCircle, wantDictation string,
+	pttFn, stopFn, circleFn, dictationFn func(),
+) (nextPTT, nextStop, nextCircle, nextDictation string, dictationConflict bool, err error) {
+	nextPTT, nextStop, nextCircle, nextDictation, err = rebindGlobalShortcutQuadrupleRespectingIslandOnly(
+		reg, islandOnly, pausedForRecord,
+		oldPTT, oldStop, oldCircle, oldDictation,
+		wantPTT, wantStop, wantCircle, wantDictation,
+		pttFn, stopFn, circleFn, dictationFn,
+	)
+	if err == nil || strings.TrimSpace(wantDictation) == "" || pausedForRecord {
+		return nextPTT, nextStop, nextCircle, nextDictation, false, err
+	}
+	if errors.Is(err, config.ErrInvalidHotkeyFormat) || errors.Is(err, config.ErrHotkeyCollision) || errors.Is(err, config.ErrEmptyEmergencyStopHotkey) {
+		return nextPTT, nextStop, nextCircle, nextDictation, false, err
+	}
+	fbPTT, fbStop, fbCircle, fbDictation, fbErr := rebindGlobalShortcutQuadrupleRespectingIslandOnly(
+		reg, islandOnly, pausedForRecord,
+		oldPTT, oldStop, oldCircle, oldDictation,
+		wantPTT, wantStop, wantCircle, "",
+		pttFn, stopFn, circleFn, dictationFn,
+	)
+	if fbErr != nil {
+		return nextPTT, nextStop, nextCircle, nextDictation, false, err
+	}
+	return fbPTT, fbStop, fbCircle, fbDictation, true, nil
+}
+
+// saveConfigWithGlobalShortcutQuadruple coordinates transactional 4-hotkey rebinding with config
+// persistence while preserving non-blocking saves when hotkeys are unchanged or declined by OS/Wayland.
+func saveConfigWithGlobalShortcutQuadruple(
+	prevCfg, cfg config.Config,
+	smokeExit bool,
+	readActive func() (string, string, string, string),
+	applyShortcuts func(wantPTT, wantStop, wantCircle, wantDictation string) error,
+	rollbackShortcuts func(prevPTT, prevStop, prevCircle, prevDictation string),
+	persistCfg func(config.Config) error,
+) error {
+	if smokeExit {
+		if persistCfg != nil {
+			return persistCfg(cfg)
+		}
+		return nil
+	}
+
+	wantPTT := cfg.UI.EffectiveTogglePTTHotkey()
+	wantStop := cfg.UI.EffectiveEmergencyStopHotkey()
+	wantCircle := cfg.UI.EffectiveCircleAskHotkey()
+	wantDictation := cfg.UI.EffectiveDictationHotkey()
+	prevCfgPTT := prevCfg.UI.EffectiveTogglePTTHotkey()
+	prevCfgStop := prevCfg.UI.EffectiveEmergencyStopHotkey()
+	prevCfgCircle := prevCfg.UI.EffectiveCircleAskHotkey()
+	prevCfgDictation := prevCfg.UI.EffectiveDictationHotkey()
+	hotkeysChanged := !sameOptionalHotkey(prevCfgPTT, wantPTT) ||
+		!sameOptionalHotkey(prevCfgStop, wantStop) ||
+		!sameOptionalHotkey(prevCfgCircle, wantCircle) ||
+		!sameOptionalHotkey(prevCfgDictation, wantDictation)
+
+	var prevActivePTT, prevActiveStop, prevActiveCircle, prevActiveDictation string
+	if readActive != nil {
+		prevActivePTT, prevActiveStop, prevActiveCircle, prevActiveDictation = readActive()
+	}
+
+	if !hotkeysChanged {
+		if persistCfg != nil {
+			if err := persistCfg(cfg); err != nil {
+				return err
+			}
+		}
+		activeMatches := prevActivePTT != "" && prevActiveStop != "" &&
+			sameOptionalHotkey(prevActivePTT, wantPTT) &&
+			sameOptionalHotkey(prevActiveStop, wantStop) &&
+			sameOptionalHotkey(prevActiveCircle, wantCircle) &&
+			sameOptionalHotkey(prevActiveDictation, wantDictation)
+		if !activeMatches && applyShortcuts != nil {
+			_ = applyShortcuts(wantPTT, wantStop, wantCircle, wantDictation)
+		}
+		return nil
+	}
+
+	rebound := false
+	if applyShortcuts != nil {
+		if err := applyShortcuts(wantPTT, wantStop, wantCircle, wantDictation); err != nil {
+			if !isNonFatalShortcutPlatformError(err) {
+				return err
+			}
+		} else {
+			rebound = true
+		}
+	}
+
+	if persistCfg != nil {
+		if err := persistCfg(cfg); err != nil {
+			if rebound && rollbackShortcuts != nil {
+				rollbackShortcuts(prevActivePTT, prevActiveStop, prevActiveCircle, prevActiveDictation)
 			}
 			return err
 		}

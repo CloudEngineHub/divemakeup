@@ -12,6 +12,7 @@ param(
     [string]$SignedBinDir = "",
     [switch]$BuildOnly,
     [switch]$RequireMsix,
+    [switch]$RequireSetup,
     [switch]$RequireSignature
 )
 
@@ -52,6 +53,36 @@ function Resolve-SdkToolPath([string]$ToolName) {
         return $candidates[0].FullName
     }
     return $null
+}
+
+function Resolve-IsccPath {
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    )
+    foreach ($c in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path $c)) {
+            return $c
+        }
+    }
+    return $null
+}
+
+function Test-FileAuthenticodeSigned([string]$FilePath) {
+    if (-not (Test-Path $FilePath)) {
+        return $false
+    }
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $FilePath -ErrorAction Stop
+        return ($null -ne $sig -and $null -ne $sig.SignerCertificate -and $sig.Status.ToString() -eq "Valid")
+    } catch {
+        return $false
+    }
 }
 
 $FlavorSuffix = if ($BundleMode -eq "bundled") { "-bundled" } else { "" }
@@ -186,6 +217,8 @@ try {
     if (Test-Path "README.md") { Copy-Item "README.md" (Join-Path $StageDir "README.md") -Force }
 
     $Artifacts = New-Object System.Collections.Generic.List[string]
+    $ArtifactRecords = New-Object System.Collections.Generic.List[hashtable]
+    $PayloadSigned = Test-FileAuthenticodeSigned (Join-Path $StageDir "dive-launcher.exe")
 
     # 1. Portable ZIP (containing signed EXEs when signing is configured)
     $ZipName = "$StageName-portable.zip"
@@ -194,6 +227,14 @@ try {
     Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
     Write-Host "  -> Wrote $ZipPath"
     $Artifacts.Add($ZipName)
+    $ArtifactRecords.Add(@{
+        filename        = $ZipName
+        format          = "portable-zip"
+        artifact_signed = $false
+        payload_signed  = [bool]$PayloadSigned
+        notarized       = $false
+        primary         = $false
+    })
 
     # 2. MSIX via Windows SDK MakeAppx.exe (normalized string path; Codex 7.3 P1)
     $MakeAppxPath = Resolve-SdkToolPath "makeappx.exe"
@@ -225,6 +266,14 @@ try {
         }
         Write-Host "  -> Wrote $MsixPath"
         $Artifacts.Add($MsixName)
+        $ArtifactRecords.Add(@{
+            filename        = $MsixName
+            format          = "msix"
+            artifact_signed = [bool](Test-FileAuthenticodeSigned $MsixPath)
+            payload_signed  = [bool]$PayloadSigned
+            notarized       = $false
+            primary         = $false
+        })
     } else {
         if ($RequireMsix) {
             throw "-RequireMsix specified but makeappx.exe was not found on host"
@@ -232,15 +281,91 @@ try {
         Write-Host "  -> makeappx.exe not found; skipped MSIX (portable ZIP + AppxManifest staging completed)"
     }
 
-    # Emit SHA256SUMS strictly AFTER signing finishes.
+    # 3. Inno Setup 6 Per-User Installer (setup.exe)
+    $IsccPath = Resolve-IsccPath
+    if ($IsccPath) {
+        $InnoArch = if ($Arch -eq "arm64") { "arm64" } else { "x64compatible" }
+        $SetupUnsignedSuffix = if ($HasSignCert) { "" } else { "-unsigned" }
+        $SetupBaseName = "$StageName$SetupUnsignedSuffix-setup"
+        $SetupName = "$SetupBaseName.exe"
+        $SetupPath = Join-Path $OutAbs $SetupName
+        if (Test-Path $SetupPath) { Remove-Item $SetupPath -Force }
+
+        $IssFile = Join-Path $RootDir "packaging\windows\divemakeup.iss"
+        if (-not (Test-Path $IssFile)) {
+            throw "Missing Inno Setup script: $IssFile"
+        }
+        Write-Host "  -> building Inno Setup installer ($SetupName, arch=$InnoArch)"
+        & $IsccPath `
+            "/DAppVersion=$Version" `
+            "/DAppNumericVersion=$MsixVersion" `
+            "/DAppArch=$InnoArch" `
+            "/DStageDir=$StageDir" `
+            "/DOutDir=$OutAbs" `
+            "/DOutputBaseFilename=$SetupBaseName" `
+            $IssFile
+        if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed to build $SetupName" }
+        if (-not (Test-Path $SetupPath)) { throw "ISCC.exe exited 0 but $SetupPath was not created" }
+
+        if ($HasSignCert) {
+            & $SignToolPath sign /fd SHA256 /sha1 $ImportedCertThumbprint /tr "http://timestamp.digicert.com" /td SHA256 $SetupPath
+            if ($LASTEXITCODE -ne 0) { throw "SignTool failed for $SetupName" }
+            & $SignToolPath verify /pa $SetupPath
+            if ($LASTEXITCODE -ne 0) { throw "SignTool verify failed for $SetupName" }
+        }
+        Write-Host "  -> Wrote $SetupPath"
+        $Artifacts.Add($SetupName)
+        $ArtifactRecords.Add(@{
+            filename        = $SetupName
+            format          = "setup-exe"
+            artifact_signed = [bool](Test-FileAuthenticodeSigned $SetupPath)
+            payload_signed  = [bool]$PayloadSigned
+            notarized       = $false
+            primary         = ($BundleMode -eq "thin")
+        })
+    } else {
+        if ($RequireSetup) {
+            throw "-RequireSetup specified but ISCC.exe (Inno Setup 6) was not found on host"
+        }
+        Write-Host "  -> ISCC.exe not found; skipped Inno Setup installer"
+    }
+
+    # Emit SHA256SUMS and release-meta JSON strictly AFTER all signing finishes (UTF-8 no BOM, LF).
+    $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     $SumLines = New-Object System.Collections.Generic.List[string]
-    foreach ($art in $Artifacts) {
-        $h = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $OutAbs $art)).Hash.ToLowerInvariant()
+    $MetaArtifacts = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($rec in $ArtifactRecords) {
+        $art = $rec.filename
+        $artPath = Join-Path $OutAbs $art
+        $h = (Get-FileHash -Algorithm SHA256 -Path $artPath).Hash.ToLowerInvariant()
+        $sz = [int64](Get-Item -Path $artPath).Length
         $SumLines.Add("$h  $art")
+        $MetaArtifacts.Add(@{
+            filename        = $art
+            format          = $rec.format
+            sha256          = $h
+            size_bytes      = $sz
+            artifact_signed = [bool]$rec.artifact_signed
+            payload_signed  = [bool]$rec.payload_signed
+            notarized       = [bool]$rec.notarized
+            primary         = [bool]$rec.primary
+        })
     }
     $SumPath = Join-Path $OutAbs "SHA256SUMS-windows-$Arch$FlavorSuffix.txt"
-    Set-Content -Path $SumPath -Value $SumLines -Encoding Ascii
+    [System.IO.File]::WriteAllText($SumPath, (($SumLines -join "`n") + "`n"), $Utf8NoBom)
     Write-Host "  -> Wrote $SumPath"
+
+    $MetaDoc = @{
+        schema_version = 1
+        os             = "windows"
+        arch           = $Arch
+        bundle_mode    = $BundleMode
+        version        = $Version
+        artifacts      = @($MetaArtifacts)
+    }
+    $MetaPath = Join-Path $OutAbs "release-meta-windows-$Arch$FlavorSuffix.json"
+    [System.IO.File]::WriteAllText($MetaPath, (($MetaDoc | ConvertTo-Json -Depth 6) + "`n"), $Utf8NoBom)
+    Write-Host "  -> Wrote $MetaPath"
 } finally {
     if ($ImportedCertThumbprint) {
         Remove-Item "Cert:\CurrentUser\My\$ImportedCertThumbprint" -Force -ErrorAction SilentlyContinue

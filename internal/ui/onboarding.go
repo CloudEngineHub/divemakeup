@@ -1,11 +1,18 @@
 package ui
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
+	"net/url"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -17,6 +24,254 @@ import (
 	"github.com/web-casa/divemakeup/internal/engine/tutor"
 	"github.com/web-casa/divemakeup/internal/media/speech"
 )
+
+const (
+	zeroKeyLoopbackTimeout  = 1500 * time.Millisecond
+	zeroKeyCLITimeout       = 5 * time.Second
+	zeroKeyMaxResponseBytes = 64 << 10
+)
+
+// zeroKeyLocalCandidate describes one zero-API-key AI backend discovered in the background on ConnectAI.
+type zeroKeyLocalCandidate struct {
+	Kind    string // "local_llm" | "cli_tier1" | "cli_tier2"
+	Backend string // "ollama" | "lmstudio" | "lemonade" | "omlx" | CLI agent ID
+	Name    string
+	BaseURL string
+	Model   string
+	Tier    int
+}
+
+func newZeroKeyLoopbackHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = zeroKeyLoopbackTimeout
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func readZeroKeyBoundedJSON(ctx context.Context, client *http.Client, endpoint string, out any) (int, bool) {
+	if !config.IsLoopbackEndpoint(endpoint) {
+		return 0, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, zeroKeyMaxResponseBytes))
+	if err != nil {
+		return resp.StatusCode, false
+	}
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, false
+	}
+	if out != nil && json.Unmarshal(body, out) != nil {
+		return resp.StatusCode, false
+	}
+	return resp.StatusCode, true
+}
+
+func originKeyFromLoopbackURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme + "://" + u.Host)
+}
+
+func discoverZeroKeyLocalEndpoints(ctx context.Context, saved config.LocalLLMConfig, client *http.Client) []zeroKeyLocalCandidate {
+	if client == nil {
+		client = newZeroKeyLoopbackHTTPClient(zeroKeyLoopbackTimeout)
+	}
+	type target struct {
+		backend string
+		label   string
+		baseURL string
+	}
+	candidates := []target{
+		{backend: string(config.LocalRuntimeOllama), label: "Ollama", baseURL: saved.EffectiveOllamaBaseURL()},
+		{backend: string(config.LocalRuntimeLMStudio), label: "LM Studio", baseURL: saved.EffectiveLMStudioBaseURL()},
+		{backend: string(config.LocalRuntimeLemonade), label: "Lemonade", baseURL: saved.EffectiveLemonadeBaseURL()},
+	}
+	if !saved.HasEmbeddedPortConflict() {
+		candidates = append(candidates, target{backend: string(config.LocalRuntimeOMLX), label: "oMLX", baseURL: saved.EffectiveOMLXBaseURL()})
+	}
+	seenOrigins := make(map[string]struct{}, len(candidates))
+	filtered := make([]target, 0, len(candidates))
+	for _, t := range candidates {
+		ep := strings.TrimSpace(t.baseURL)
+		if !config.IsLoopbackEndpoint(ep) {
+			continue
+		}
+		orig := originKeyFromLoopbackURL(ep)
+		if orig == "" {
+			continue
+		}
+		if _, dup := seenOrigins[orig]; dup {
+			continue
+		}
+		seenOrigins[orig] = struct{}{}
+		filtered = append(filtered, t)
+	}
+	results := make([]*zeroKeyLocalCandidate, len(filtered))
+	var wg sync.WaitGroup
+	for i, tgt := range filtered {
+		wg.Add(1)
+		go func(slot int, t target) {
+			defer wg.Done()
+			perCtx, cancel := context.WithTimeout(ctx, zeroKeyLoopbackTimeout)
+			defer cancel()
+			origin := strings.TrimRight(originKeyFromLoopbackURL(t.baseURL), "/")
+			if origin == "" {
+				return
+			}
+			switch t.backend {
+			case string(config.LocalRuntimeOllama):
+				var parsed struct {
+					Models []struct {
+						Name       string `json:"name"`
+						RemoteHost string `json:"remote_host"`
+					} `json:"models"`
+				}
+				if _, ok := readZeroKeyBoundedJSON(perCtx, client, origin+"/api/tags", &parsed); !ok {
+					return
+				}
+				model := ""
+				for _, m := range parsed.Models {
+					name := strings.TrimSpace(m.Name)
+					if name == "" || strings.TrimSpace(m.RemoteHost) != "" || strings.HasSuffix(strings.ToLower(name), ":cloud") {
+						continue
+					}
+					model = name
+					break
+				}
+				if model == "" {
+					return
+				}
+				results[slot] = &zeroKeyLocalCandidate{
+					Kind:    "local_llm",
+					Backend: t.backend,
+					Name:    t.label + " · " + model,
+					BaseURL: origin + "/v1",
+					Model:   model,
+				}
+			case string(config.LocalRuntimeLemonade):
+				var parsed struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				}
+				resolvedBase := origin + "/v1"
+				status, ok := readZeroKeyBoundedJSON(perCtx, client, resolvedBase+"/models", &parsed)
+				if !ok && status == http.StatusNotFound {
+					resolvedBase = origin + "/api/v1"
+					_, ok = readZeroKeyBoundedJSON(perCtx, client, resolvedBase+"/models", &parsed)
+				}
+				if !ok {
+					return
+				}
+				model := ""
+				for _, m := range parsed.Data {
+					if id := strings.TrimSpace(m.ID); id != "" {
+						model = id
+						break
+					}
+				}
+				if model == "" {
+					return
+				}
+				results[slot] = &zeroKeyLocalCandidate{
+					Kind:    "local_llm",
+					Backend: t.backend,
+					Name:    t.label + " · " + model,
+					BaseURL: resolvedBase,
+					Model:   model,
+				}
+			default:
+				var parsed struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				}
+				base := strings.TrimRight(t.baseURL, "/")
+				if !strings.HasSuffix(base, "/v1") {
+					base = origin + "/v1"
+				}
+				if _, ok := readZeroKeyBoundedJSON(perCtx, client, base+"/models", &parsed); !ok {
+					return
+				}
+				model := ""
+				for _, m := range parsed.Data {
+					if id := strings.TrimSpace(m.ID); id != "" {
+						model = id
+						break
+					}
+				}
+				if model == "" {
+					return
+				}
+				results[slot] = &zeroKeyLocalCandidate{
+					Kind:    "local_llm",
+					Backend: t.backend,
+					Name:    t.label + " · " + model,
+					BaseURL: base,
+					Model:   model,
+				}
+			}
+		}(i, tgt)
+	}
+	wg.Wait()
+	out := make([]zeroKeyLocalCandidate, 0, len(results))
+	for _, r := range results {
+		if r != nil {
+			out = append(out, *r)
+		}
+	}
+	return out
+}
+
+func pickBestZeroKeyBanner(candidates []zeroKeyLocalCandidate, cliAgents []OnboardingCLIAgent, isStore bool) *zeroKeyLocalCandidate {
+	for i := range candidates {
+		if candidates[i].Kind == "local_llm" {
+			cp := candidates[i]
+			return &cp
+		}
+	}
+	if isStore {
+		return nil
+	}
+	for _, ag := range cliAgents {
+		if ag.Tier == 1 && (ag.ReadOnlyVerified || ag.Installed) {
+			name := strings.TrimSpace(ag.DisplayName)
+			if name == "" {
+				name = ag.ID
+			}
+			return &zeroKeyLocalCandidate{Kind: "cli_tier1", Backend: ag.ID, Name: name, Tier: 1}
+		}
+	}
+	for _, ag := range cliAgents {
+		if ag.Tier == 2 && (ag.ReadOnlyVerified || ag.Installed) {
+			name := strings.TrimSpace(ag.DisplayName)
+			if name == "" {
+				name = ag.ID
+			}
+			return &zeroKeyLocalCandidate{Kind: "cli_tier2", Backend: ag.ID, Name: name, Tier: 2}
+		}
+	}
+	return nil
+}
 
 // 1.5px stroke linear SVG icons scoped to the v0.7.0 Onboarding wizard.
 var (
@@ -92,6 +347,9 @@ func setOnboardingPlatform(state *OnboardingUIState, id config.PlatformID) {
 	// Clear unsaved API key drafts when switching to a different platform so an existing draft
 	// cannot be sent accidentally to the newly selected vendor on Fetch models / Verify (DeepSeek P1-2).
 	if prev != "" && prev != id {
+		if prev == config.PlatformOpenRouter && state.pkceCtrl != nil {
+			state.pkceCtrl.Cancel(nil)
+		}
 		if state.APIKeyDraft != nil && state.APIKeyDraft.Peek() != "" {
 			state.APIKeyDraft.Set("")
 		}
@@ -297,11 +555,22 @@ type OnboardingUIState struct {
 
 	// Welcome-step choice between guide-only and operate, plus live execution status so the
 	// Permissions step asks for Accessibility / Input Monitoring only when they are needed.
-	HelpMode         *ui.Signal[OnboardingHelpMode]
-	FullAutoSaved    *ui.Signal[bool]
-	ExecActive       *ui.Signal[bool]
-	ExecPermNeeded   *ui.Signal[string]
-	ShowExecPermRows bool
+	HelpMode           *ui.Signal[OnboardingHelpMode]
+	SelectedCapability *ui.Signal[control.OnboardingCapability]
+	FullAutoSaved      *ui.Signal[bool]
+	ExecActive         *ui.Signal[bool]
+	ExecPermNeeded     *ui.Signal[string]
+	ShowExecPermRows   bool
+
+	// Wave B.2: Mic device selector & zero-key background auto-discovery signals.
+	MicDeviceID       *ui.Signal[string]
+	MicDevices        *ui.Signal[*[]MicDeviceChoice]
+	MicDeviceMenuOpen *ui.Signal[bool]
+	MicTestRunning    *ui.Signal[bool]
+	MicTestLevel      *ui.Signal[float32]
+	MicTestStatus     *ui.Signal[string]
+	MicTestTone       *ui.Signal[string]
+	ZeroKeyCandidates *ui.Signal[[]zeroKeyLocalCandidate]
 
 	// v0.7.1 Choose-AI, role-typed models, local 5-backend, CLI discovery, text-only & practice coach signals.
 	ChooseAICard          *ui.Signal[string] // "multi_platform", "cli", "store_cloud", "local", "apikey"
@@ -388,11 +657,25 @@ type OnboardingUIState struct {
 	OnTryPrompt                       func(prompt string)
 	OnTextOnlyModeChange              func(textOnly bool)
 	OnOpenExecPermSettings            func(target string)
+	OnContinuePermsForCapability      func(cap control.OnboardingCapability)
+	OnRefreshMicDevices               func()
+	OnSelectMicDevice                 func(deviceID string)
+	OnTestMicrophone                  func()
+	OnPKCESucceeded                   func()
 
-	// Unexported UI animation & test-only layout hooks.
+	// Unexported UI animation, discovery, PKCE & test-only layout hooks.
 	manualPlatformSelected  bool
+	manualCapSelected       bool
 	showFinderRevealForTest bool
 	storeModeForTest        *bool
+	pkceBridge              func() *openRouterPKCEBridge
+	pkceCtrl                *openRouterPKCEController
+	autoDiscoverMu          sync.Mutex
+	autoDiscoverGen         uint64
+	autoDiscoverCancel      context.CancelFunc
+	disableAutoDiscovery    bool
+	autoDiscoverHTTPClient  *http.Client
+	autoDiscoverCLITimeout  time.Duration
 }
 
 // NewOnboardingUIState constructs OnboardingUIState synchronized with initial state.
@@ -407,8 +690,10 @@ func NewOnboardingUIState(langSig *ui.Signal[Language], initial control.Onboardi
 		initLocalBackend = string(config.LocalRuntimeOllama)
 	}
 	initHelpMode := HelpModeOperate
+	initCap := control.CapabilityOperate
 	if buildflags.DisableControlledExecution {
 		initHelpMode = HelpModeGuide
+		initCap = control.CapabilityScreenGuide
 	}
 	return &OnboardingUIState{
 		Lang:                  langSig,
@@ -422,10 +707,19 @@ func NewOnboardingUIState(langSig *ui.Signal[Language], initial control.Onboardi
 		CompletedSandboxes:    ui.NewSignal(&sbCopy),
 		StatusMessage:         ui.NewSignal(""),
 		HelpMode:              ui.NewSignal(initHelpMode),
+		SelectedCapability:    ui.NewSignal(initCap),
 		FullAutoSaved:         ui.NewSignal(false),
 		ExecActive:            ui.NewSignal(false),
 		ExecPermNeeded:        ui.NewSignal(""),
 		ShowExecPermRows:      runtime.GOOS == "darwin",
+		MicDeviceID:           ui.NewSignal(""),
+		MicDevices:            ui.NewSignal[*[]MicDeviceChoice](nil),
+		MicDeviceMenuOpen:     ui.NewSignal(false),
+		MicTestRunning:        ui.NewSignal(false),
+		MicTestLevel:          ui.NewSignal(float32(0)),
+		MicTestStatus:         ui.NewSignal(""),
+		MicTestTone:           ui.NewSignal(""),
+		ZeroKeyCandidates:     ui.NewSignalFunc[[]zeroKeyLocalCandidate](nil, slices.Equal),
 		ChooseAICard:          ui.NewSignal("multi_platform"),
 		ChooseAISubview:       ui.NewSignal(""),
 		SelectedPlatform:      ui.NewSignal(initPlatform),
@@ -556,6 +850,21 @@ func looksLikeProbeFailureText(msg string) bool {
 func (st *OnboardingUIState) ResetTransientForOnboarding() {
 	if st == nil {
 		return
+	}
+	st.cancelZeroKeyAutoDiscovery()
+	if st.pkceCtrl != nil {
+		st.pkceCtrl.Cancel(nil)
+	}
+	st.manualCapSelected = false
+	if st.SelectedCapability != nil {
+		if buildflags.DisableControlledExecution || st.isStoreChannel() || !st.wantsOperate() {
+			st.SelectedCapability.Set(control.CapabilityScreenGuide)
+		} else {
+			st.SelectedCapability.Set(control.CapabilityOperate)
+		}
+	}
+	if st.ZeroKeyCandidates != nil {
+		st.ZeroKeyCandidates.Set(nil)
 	}
 	if st.ChooseAICard != nil {
 		st.ChooseAICard.Set("multi_platform")
@@ -808,18 +1117,169 @@ var (
 	)
 )
 
+// effectiveOnboardingCapability returns the active minimal permission capability scope,
+// falling back to HelpMode when the user has not explicitly picked a capability pill.
+func (st *OnboardingUIState) effectiveOnboardingCapability() control.OnboardingCapability {
+	if st == nil {
+		return control.CapabilityScreenGuide
+	}
+	// Always read SelectedCapability unconditionally so enclosing ui.Dynamic tracks changes from frame 1.
+	cap := control.OnboardingCapability("")
+	if st.SelectedCapability != nil {
+		cap = st.SelectedCapability.Get()
+	}
+	if !st.manualCapSelected {
+		if st.wantsOperate() && !st.isStoreChannel() {
+			return control.CapabilityOperate
+		}
+		return control.CapabilityScreenGuide
+	}
+	if (buildflags.DisableControlledExecution || st.isStoreChannel()) && cap == control.CapabilityOperate {
+		return control.CapabilityScreenGuide
+	}
+	switch cap {
+	case control.CapabilityVoiceCard, control.CapabilityScreenGuide, control.CapabilityOperate:
+		return cap
+	default:
+		return control.CapabilityScreenGuide
+	}
+}
+
+func (st *OnboardingUIState) ensurePKCEController() *openRouterPKCEController {
+	if st == nil {
+		return nil
+	}
+	if st.pkceCtrl != nil {
+		return st.pkceCtrl
+	}
+	st.pkceCtrl = newOpenRouterPKCEController(func() *openRouterPKCEBridge {
+		if st.pkceBridge != nil {
+			return st.pkceBridge()
+		}
+		return currentLauncherPKCEBridge()
+	}, func() {
+		if st.ProviderReady != nil {
+			st.ProviderReady.Set(true)
+		}
+		lang := LangEN
+		if st.Lang != nil {
+			lang = st.Lang.Peek()
+		}
+		st.SetProbeStatus(waveB2Label(lang, "pkce_connected"), false)
+		if st.OnPKCESucceeded != nil {
+			st.OnPKCESucceeded()
+		}
+	})
+	return st.pkceCtrl
+}
+
+func (st *OnboardingUIState) cancelZeroKeyAutoDiscovery() {
+	if st == nil {
+		return
+	}
+	st.autoDiscoverMu.Lock()
+	st.autoDiscoverGen++
+	cancel := st.autoDiscoverCancel
+	st.autoDiscoverCancel = nil
+	st.autoDiscoverMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (st *OnboardingUIState) startZeroKeyAutoDiscovery(ctx *ui.Context) {
+	if st == nil || st.disableAutoDiscovery {
+		return
+	}
+	st.autoDiscoverMu.Lock()
+	if st.autoDiscoverCancel != nil {
+		st.autoDiscoverCancel()
+		st.autoDiscoverCancel = nil
+	}
+	st.autoDiscoverGen++
+	myGen := st.autoDiscoverGen
+	bgCtx, cancel := context.WithCancel(context.Background())
+	st.autoDiscoverCancel = cancel
+	client := st.autoDiscoverHTTPClient
+	cliTimeout := st.autoDiscoverCLITimeout
+	if cliTimeout <= 0 {
+		cliTimeout = zeroKeyCLITimeout
+	}
+	st.autoDiscoverMu.Unlock()
+
+	var saved config.LocalLLMConfig
+	if st.SavedLocalLLM != nil {
+		saved = st.SavedLocalLLM.Peek()
+	}
+	isStore := st.isStoreChannel()
+	discoverCLI := st.OnDiscoverCLI
+
+	post := func(fn func()) {
+		if bgCtx.Err() != nil {
+			return
+		}
+		if ctx != nil {
+			ctx.Post(fn)
+			return
+		}
+		fn()
+	}
+
+	go func() {
+		defer func() {
+			st.autoDiscoverMu.Lock()
+			if st.autoDiscoverGen == myGen {
+				st.autoDiscoverCancel = nil
+			}
+			st.autoDiscoverMu.Unlock()
+			cancel()
+		}()
+		found := discoverZeroKeyLocalEndpoints(bgCtx, saved, client)
+		if bgCtx.Err() != nil {
+			return
+		}
+		post(func() {
+			st.autoDiscoverMu.Lock()
+			current := st.autoDiscoverGen == myGen
+			st.autoDiscoverMu.Unlock()
+			if !current || st.Step == nil || st.Step.Peek() != control.OnboardingStepConnectAI {
+				return
+			}
+			if st.ZeroKeyCandidates != nil {
+				st.ZeroKeyCandidates.Set(found)
+			}
+		})
+	}()
+
+	if !isStore && discoverCLI != nil {
+		go func() {
+			cliCtx, cliCancel := context.WithTimeout(bgCtx, cliTimeout)
+			defer cliCancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				discoverCLI(false)
+			}()
+			select {
+			case <-done:
+			case <-cliCtx.Done():
+			}
+		}()
+	}
+}
+
 // onboardingStageIndex maps control.OnboardingStep onto the 4-stage Deep-Dive Gauge
-// in OnboardingMachine's exact linear progression order:
-// 0 = Welcome, 1 = Permissions, 2 = Choose AI, 3 = Practice, 4 = Complete (all 4 checkmarks done).
+// in v2 OnboardingMachine's exact linear progression order:
+// 0 = Welcome, 1 = Connect AI, 2 = Permissions, 3 = Live Try, 4 = Complete (all 4 checkmarks done).
 func onboardingStageIndex(step control.OnboardingStep) int {
 	switch step {
 	case control.OnboardingStepWelcome:
 		return 0
-	case control.OnboardingStepPermissions:
+	case control.OnboardingStepConnectAI:
 		return 1
-	case control.OnboardingStepProviderSetup:
+	case control.OnboardingStepPermissions:
 		return 2
-	case control.OnboardingStepPractice:
+	case control.OnboardingStepLiveTry:
 		return 3
 	default:
 		return 4
@@ -827,14 +1287,14 @@ func onboardingStageIndex(step control.OnboardingStep) int {
 }
 
 // onboardingWayfindingStep maps control.OnboardingStep onto the 3 horizontal Terminal Wayfinding stops:
-// 0 = Permissions (Welcome / Permissions), 1 = Connect AI (ProviderSetup), 2 = Try One (Practice), 3 = all done (Complete).
+// 0 = Connect AI (Welcome / ConnectAI), 1 = Permissions, 2 = Try One (LiveTry), 3 = all done (Complete).
 func onboardingWayfindingStep(step control.OnboardingStep) int {
 	switch step {
-	case control.OnboardingStepWelcome, control.OnboardingStepPermissions:
+	case control.OnboardingStepWelcome, control.OnboardingStepConnectAI:
 		return 0
-	case control.OnboardingStepProviderSetup:
+	case control.OnboardingStepPermissions:
 		return 1
-	case control.OnboardingStepPractice:
+	case control.OnboardingStepLiveTry:
 		return 2
 	default:
 		return 3
@@ -848,8 +1308,8 @@ func renderWayfindingRouteBar(step control.OnboardingStep, lang Language) {
 		Num   string
 		Label string
 	}{
-		{"1", v090Label(lang, "onb_route_2")},
-		{"2", v090Label(lang, "onb_route_1")},
+		{"1", v090Label(lang, "onb_route_1")},
+		{"2", v090Label(lang, "onb_route_2")},
 		{"3", v090Label(lang, "onb_route_3")},
 	}
 	ui.Row().Style(
@@ -1052,6 +1512,90 @@ func renderChooseAIMainGrid(state *OnboardingUIState, lang Language, ctx *ui.Con
 			ui.Text(v.OnbChooseAISub).Style(s.FontSize(14), s.TextColor(tokInkSecondary))
 		})
 		renderOnboardingMascot(state, 56, state.keyPageMood)
+	})
+
+	// Zero-key background discovery banner (hidden when nothing is detected so 720x620 stays zero-scroll).
+	ui.Dynamic(func() {
+		var cands []zeroKeyLocalCandidate
+		if state.ZeroKeyCandidates != nil {
+			cands = state.ZeroKeyCandidates.Get()
+		}
+		var agents []OnboardingCLIAgent
+		if state.CLIAgents != nil {
+			agents = state.CLIAgents.Get()
+		}
+		best := pickBestZeroKeyBanner(cands, agents, isStore)
+		if best == nil {
+			return
+		}
+		cand := *best
+		bannerBg := tokStatusOKBg
+		bannerFg := tokStatusOKFg
+		bannerBorder := s.LightDark(s.Hex("#A7F3D0"), s.RGBA(16, 185, 129, 0.35))
+		subText := cand.Name
+		btnLbl := waveB2Label(lang, "zero_key_enable_btn")
+		if cand.Kind == "cli_tier2" {
+			bannerBg = tokStatusWarnBg
+			bannerFg = tokStatusWarnFg
+			bannerBorder = s.LightDark(s.Hex("#FCD34D"), s.RGBA(251, 191, 36, 0.35))
+			subText = cand.Name + " · " + waveB2Label(lang, "zero_key_cli_tier2_hint")
+			btnLbl = v.OnbCTACLI
+		}
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.MaxWidth(580),
+			s.Padding(s.Pad(6, 12)),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Radius(r.Card),
+			s.Background(bannerBg),
+			s.BorderWidth(1),
+			s.BorderColor(bannerBorder),
+		).Label(waveB2Label(lang, "zero_key_banner_title")).Children(func() {
+			ui.Icon(iconSparkles).Style(s.Width(15), s.Height(15), s.TextColor(bannerFg), s.NoShrink(true))
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+				ui.Text(waveB2Label(lang, "zero_key_banner_title")).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(bannerFg), s.SingleLine(true), s.Ellipsis("…"))
+				ui.Text(subText).Style(s.FontSize(11.5), s.TextColor(bannerFg), s.SingleLine(true), s.Ellipsis("…"))
+			})
+			ui.Row().Style(stylePrimaryPillBtn, s.Padding(s.Pad(5, 12)), s.NoShrink(true)).Label(btnLbl).OnClick(func() {
+				state.cancelZeroKeyAutoDiscovery()
+				switch cand.Kind {
+				case "local_llm":
+					if state.SelectedLocalBackend != nil {
+						state.SelectedLocalBackend.Set(cand.Backend)
+					}
+					if state.LocalEndpointDraft != nil {
+						state.LocalEndpointDraft.Set(cand.BaseURL)
+					}
+					if state.SelectedLocalModel != nil && cand.Model != "" {
+						state.SelectedLocalModel.Set(cand.Model)
+					}
+					if state.OnApplyLocalBackend != nil {
+						state.OnApplyLocalBackend(cand.Backend, cand.BaseURL, "", cand.Model)
+					}
+					if state.ProviderReady != nil {
+						state.ProviderReady.Set(true)
+					}
+					if state.OnContinueProvider != nil {
+						state.OnContinueProvider()
+					}
+				case "cli_tier1":
+					if state.SelectedCLIID != nil {
+						state.SelectedCLIID.Set(cand.Backend)
+					}
+					state.ChooseAISubview.Set("cli")
+					notifyOnboardingSelectCLI(state, cand.Backend, false, "")
+				case "cli_tier2":
+					// Preserve explicit Tier-2 opt-in confirmation; never auto-enable Tier 2.
+					if state.CLITier2OptIn != nil {
+						state.CLITier2OptIn.Set(false)
+					}
+					state.ChooseAISubview.Set("cli")
+				}
+			}).Children(func() {
+				ui.Text(btnLbl).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
+			})
+		})
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.MaxWidth(580), s.Gap(8)).Children(func() {
@@ -1404,10 +1948,13 @@ func renderChooseAIAPIKeySubviewFor(state *OnboardingUIState, lang Language, ctx
 			}
 		})
 
-		// Lock-icon OS Keychain local destination statement.
-		ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+		// Lock-icon OS Keychain local destination statement (with inline OpenRouter PKCE control when selected).
+		ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 			ui.Icon(iconLock).Style(s.Width(13), s.Height(13), s.TextColor(tokInkMuted), s.NoShrink(true))
 			ui.Text(v.OnbKeychainNote).Style(s.FontSize(MinBodyFontSize), s.TextColor(tokInkMuted), s.Grow(1), s.MinWidth(0))
+			if platform == config.PlatformOpenRouter {
+				renderOpenRouterPKCEInlineAction(ctx, lang, state.ensurePKCEController(), state.OnOpenURL)
+			}
 		})
 	})
 
@@ -2388,7 +2935,7 @@ func renderOnboardingFooter(state *OnboardingUIState, lang Language, step contro
 				if state.OnStart != nil {
 					state.OnStart()
 				} else {
-					state.Step.Set(control.OnboardingStepPermissions)
+					state.Step.Set(control.OnboardingStepConnectAI)
 				}
 			}).Children(func() {
 				ui.Text(c.OnbStartBtn).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
@@ -2622,10 +3169,37 @@ func renderOnboardingFooter(state *OnboardingUIState, lang Language, step contro
 		}
 
 	case control.OnboardingStepPermissions:
+		selectedCap := state.effectiveOnboardingCapability()
 		srRaw := state.ScreenPermStatus.Get()
+		micRaw := state.MicPermStatus.Get()
 		srNotRequired := strings.EqualFold(strings.TrimSpace(srRaw), "not_required")
 		srGranted := strings.EqualFold(strings.TrimSpace(srRaw), "granted") || srNotRequired
-		showRestart := !srGranted && (state.ShowRestartButton.Get() || runtime.GOOS == "darwin")
+		micGranted := strings.EqualFold(strings.TrimSpace(micRaw), "granted") || strings.EqualFold(strings.TrimSpace(micRaw), "not_required")
+		textOnly := state.TextOnlyMode != nil && state.TextOnlyMode.Get()
+		needsScreen := selectedCap != control.CapabilityVoiceCard
+		showRestart := needsScreen && !srGranted && (state.ShowRestartButton.Get() || runtime.GOOS == "darwin")
+		handleContinue := func() {
+			if state.OnContinuePermsForCapability != nil {
+				state.OnContinuePermsForCapability(selectedCap)
+				return
+			}
+			if selectedCap == control.CapabilityVoiceCard {
+				if micGranted || textOnly {
+					if state.StatusMessage != nil {
+						state.StatusMessage.Set("")
+					}
+					state.Step.Set(control.OnboardingStepLiveTry)
+					return
+				}
+				if state.StatusMessage != nil {
+					state.StatusMessage.Set(waveB2Label(lang, "cap_mic_required"))
+				}
+				return
+			}
+			if state.OnContinuePerms != nil {
+				state.OnContinuePerms()
+			}
+		}
 		ui.Row().Style(onbFooterRow).Children(func() {
 			renderBackCircleButton(c.OnbBackBtn, state.OnBack)
 			ui.Row().Style(styleTextLinkBtn, s.Padding(s.Pad(6, 8))).Label(c.OnbSkipOfflineBtn).OnClick(func() {
@@ -2656,19 +3230,11 @@ func renderOnboardingFooter(state *OnboardingUIState, lang Language, step contro
 				}).Children(func() {
 					ui.Text(restartLbl).Style(s.FontSize(MinBodyFontSize), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
 				})
-				ui.Row().Style(styleTextLinkBtn, s.Padding(s.Pad(6, 8))).Label(c.OnbNextBtn).OnClick(func() {
-					if state.OnContinuePerms != nil {
-						state.OnContinuePerms()
-					}
-				}).Children(func() {
+				ui.Row().Style(styleTextLinkBtn, s.Padding(s.Pad(6, 8))).Label(c.OnbNextBtn).OnClick(handleContinue).Children(func() {
 					ui.Text(c.OnbNextBtn).Style(s.FontSize(MinBodyFontSize), s.FontWeight(s.Medium), s.TextColor(tokInkSecondary), s.NoWrap(true))
 				})
 			} else {
-				ui.Row().Style(stylePrimaryPillBtn).Label(c.OnbNextBtn).OnClick(func() {
-					if state.OnContinuePerms != nil {
-						state.OnContinuePerms()
-					}
-				}).Children(func() {
+				ui.Row().Style(stylePrimaryPillBtn).Label(c.OnbNextBtn).OnClick(handleContinue).Children(func() {
 					ui.Text(c.OnbNextBtn).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(tokOnPrimary), s.NoWrap(true))
 				})
 			}
@@ -2695,7 +3261,7 @@ func renderOnboardingFooter(state *OnboardingUIState, lang Language, step contro
 				if state.OnResetGuide != nil {
 					state.OnResetGuide()
 				} else {
-					state.Step.Set(control.OnboardingStepPermissions)
+					state.Step.Set(control.OnboardingStepConnectAI)
 				}
 			}).Children(func() {
 				ui.Text(c.OnbResetGuideBtn).Style(s.FontSize(14), s.FontWeight(s.Medium), s.TextColor(tokInkMuted), s.NoWrap(true))
@@ -2893,6 +3459,23 @@ func RenderOnboarding(state *OnboardingUIState) {
 		})
 	}
 
+	// Launch cancellable zero-key discovery whenever entering ConnectAI; cancel on leaving step.
+	if state.Step != nil {
+		ui.Watch(func() control.OnboardingStep { return state.Step.Get() }, func(next, prev control.OnboardingStep) {
+			if next == control.OnboardingStepConnectAI && prev != control.OnboardingStepConnectAI {
+				state.startZeroKeyAutoDiscovery(ctx)
+			} else if next != control.OnboardingStepConnectAI && prev == control.OnboardingStepConnectAI {
+				state.cancelZeroKeyAutoDiscovery()
+				if state.pkceCtrl != nil {
+					state.pkceCtrl.Cancel(ctx)
+				}
+			}
+		})
+		if state.Step.Peek() == control.OnboardingStepConnectAI {
+			state.startZeroKeyAutoDiscovery(ctx)
+		}
+	}
+
 	reduceFn := func() bool {
 		return state.ReduceMotion != nil && state.ReduceMotion.Get()
 	}
@@ -2966,92 +3549,136 @@ func RenderOnboarding(state *OnboardingUIState) {
 
 							case control.OnboardingStepPermissions:
 								v := v070For(lang)
-								operate := state.wantsOperate()
+								selectedCap := state.effectiveOnboardingCapability()
+								operate := selectedCap == control.CapabilityOperate
+								needsScreen := selectedCap != control.CapabilityVoiceCard
 								densePerms := operate && state.ShowExecPermRows
 								permSub := c.OnbPermBody
+								permHeading := c.OnbPermHeading
 								switch {
 								case operate:
 									permSub = firstRunLabel(lang, "perm_body_operate")
+								case !needsScreen:
+									permHeading, permSub = onboardingCapabilityCopy(lang, control.CapabilityVoiceCard)
 								case textOnly:
 									permSub = v.OnbPermTextOnlyBody
 								}
-								renderOnboardingHeading(c.OnbPermHeading, permSub)
+								if densePerms {
+									ui.Column().Style(s.Gap(2), s.Align(s.Center)).Children(func() {
+										ui.Text(permHeading).Style(onbHeroHeading, s.FontSize(20))
+										ui.Text(permSub).Style(onbHeroSub, s.FontSize(12.5), s.LineHeight(1.25))
+									})
+								} else {
+									renderOnboardingHeading(permHeading, permSub)
+								}
 
 								srRaw := state.ScreenPermStatus.Get()
 								micRaw := state.MicPermStatus.Get()
 								srNotRequired := strings.EqualFold(strings.TrimSpace(srRaw), "not_required")
 								srGranted := strings.EqualFold(strings.TrimSpace(srRaw), "granted") || srNotRequired
 								micGranted := strings.EqualFold(strings.TrimSpace(micRaw), "granted") || strings.EqualFold(strings.TrimSpace(micRaw), "not_required")
-								showRestart := !srGranted && (state.ShowRestartButton.Get() || runtime.GOOS == "darwin")
+								showRestart := needsScreen && !srGranted && (state.ShowRestartButton.Get() || runtime.GOOS == "darwin")
 								srPillText := localizedPermissionStatus(lang, srRaw)
 								if showRestart {
 									srPillText = c.PermNeedsRestart
 								}
 
-								permCardStyle := onbCenteredCard
-								tileFn := renderFluentTile
-								rowLabelGap := float32(3)
-								btnPad := s.Padding(s.Pad(6, 14))
-								if densePerms {
-									permCardStyle = s.Of(onbCenteredCard, s.Padding(s.Pad(8, 14)), s.Gap(5))
-									tileFn = renderFluentTileCompact
-									rowLabelGap = 1
-									btnPad = s.Padding(s.Pad(4, 10))
+								// Capability-scoped minimal permission selector (VoiceCard = mic only; ScreenGuide = mic+screen; Operate = +accessibility).
+								caps := []control.OnboardingCapability{control.CapabilityVoiceCard, control.CapabilityScreenGuide}
+								if !buildflags.DisableControlledExecution && !state.isStoreChannel() {
+									caps = append(caps, control.CapabilityOperate)
+								}
+								ui.Row().Style(s.Width(s.Fill), s.MaxWidth(560), s.Gap(6), s.Justify(s.Center), s.Wrap(true)).Children(func() {
+									for _, cp := range caps {
+										capVal := cp
+										title, _ := onboardingCapabilityCopy(lang, capVal)
+										active := selectedCap == capVal
+										bg, bc, fg := tokSurface, tokBorder, tokInkSecondary
+										if active {
+											bg, bc, fg = tokAccentSoft, tokAccent, tokAccentInk
+										}
+										ui.Row().Style(
+											s.Padding(s.Pad(2, 9)),
+											s.Radius(999),
+											s.Background(bg),
+											s.BorderWidth(1),
+											s.BorderColor(bc),
+											s.Cursor(s.CursorPointer),
+											motionState,
+										).Label(title).AccessSelected(active).OnClick(func() {
+											state.manualCapSelected = true
+											if state.SelectedCapability != nil {
+												state.SelectedCapability.Set(capVal)
+											}
+										}).Children(func() {
+											ui.Text(title).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(fg), s.NoWrap(true))
+										})
+									}
+								})
+
+								permCardStyle := s.Of(onbCenteredCard, s.Padding(s.Pad(6, 12)), s.Gap(3))
+								tileFn := renderFluentTileCompact
+								rowLabelGap := float32(1)
+								btnPad := s.Padding(s.Pad(3, 9))
+								if !densePerms && textOnly {
+									permCardStyle = s.Of(onbCenteredCard, s.Padding(s.Pad(10, 16)), s.Gap(7))
 								}
 
 								ui.Column().Style(permCardStyle).Children(func() {
-									// Screen Recording row.
-									ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center)).Children(func() {
-										tileFn(icoNavScreen)
-										ui.Column().Style(s.Gap(rowLabelGap), s.Align(s.Start), s.Grow(1), s.MinWidth(0)).Children(func() {
-											ui.Text(c.OnbScreenStatus).Style(styleBodyLabel)
-											renderStatusPill(func() string { return srPillText }, func() statusTone {
-												if showRestart {
-													return toneWarn
-												}
-												return permStatusTone(srRaw)
+									if needsScreen {
+										// Screen Recording row.
+										ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center)).Children(func() {
+											tileFn(icoNavScreen)
+											ui.Column().Style(s.Gap(rowLabelGap), s.Align(s.Start), s.Grow(1), s.MinWidth(0)).Children(func() {
+												ui.Text(c.OnbScreenStatus).Style(styleBodyLabel)
+												renderStatusPill(func() string { return srPillText }, func() statusTone {
+													if showRestart {
+														return toneWarn
+													}
+													return permStatusTone(srRaw)
+												})
 											})
-										})
-										if !srNotRequired {
-											ui.Row().Style(styleGhostPillBtn, btnPad).Label(c.OnbOpenScreenBtn).OnClick(func() {
-												if state.OnOpenScreenSetting != nil {
-													state.OnOpenScreenSetting()
-												}
-											}).Children(func() {
-												ui.Text(c.OnbOpenScreenBtn).Style(s.FontSize(MinBodyFontSize), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
-											})
-										}
-									})
-
-									// Inline recovery guidance & macOS Finder reveal helper when denied/pending.
-									if !srGranted {
-										ui.Row().Style(
-											s.Width(s.Fill), s.Padding(s.Pad(6, 10)), s.Gap(8), s.Radius(10),
-											s.Align(s.Center), s.Background(tokStatusWarnBg),
-										).Children(func() {
-											ui.Text(v.OnbPermFinderHelp).Style(s.FontSize(MinBodyFontSize), s.TextColor(tokStatusWarnFg), s.Grow(1), s.MinWidth(0))
-											if state.showFinderReveal() {
-												revealLbl := v.OnbPermRevealFinder
-												ui.Row().Style(
-													s.Padding(s.Pad(4, 10)), s.Gap(6), s.Radius(8), s.Align(s.Center),
-													s.Background(tokSurface), s.BorderWidth(1), s.BorderColor(tokBorder),
-													s.Cursor(s.CursorPointer), s.NoShrink(true),
-												).Label(revealLbl).OnClick(func() {
-													if state.OnRevealAppInFinder != nil {
-														state.OnRevealAppInFinder()
+											if !srNotRequired {
+												ui.Row().Style(styleGhostPillBtn, btnPad).Label(c.OnbOpenScreenBtn).OnClick(func() {
+													if state.OnOpenScreenSetting != nil {
+														state.OnOpenScreenSetting()
 													}
 												}).Children(func() {
-													ui.Icon(iconOnbFolder).Style(s.Width(14), s.Height(14), s.TextColor(tokAccentInk), s.NoShrink(true))
-													ui.Text(revealLbl).Style(s.FontSize(MinBodyFontSize), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
+													ui.Text(c.OnbOpenScreenBtn).Style(s.FontSize(MinBodyFontSize), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
 												})
 											}
 										})
-									}
 
-									renderGlacierDivider()
+										// Inline recovery guidance & macOS Finder reveal helper when denied/pending.
+										if !srGranted {
+											ui.Row().Style(
+												s.Width(s.Fill), s.Padding(s.Pad(4, 9)), s.Gap(8), s.Radius(10),
+												s.Align(s.Center), s.Background(tokStatusWarnBg),
+											).Children(func() {
+												ui.Text(v.OnbPermFinderHelp).Style(s.FontSize(12), s.TextColor(tokStatusWarnFg), s.Grow(1), s.MinWidth(0))
+												if state.showFinderReveal() {
+													revealLbl := v.OnbPermRevealFinder
+													ui.Row().Style(
+														s.Padding(s.Pad(3, 9)), s.Gap(5), s.Radius(8), s.Align(s.Center),
+														s.Background(tokSurface), s.BorderWidth(1), s.BorderColor(tokBorder),
+														s.Cursor(s.CursorPointer), s.NoShrink(true),
+													).Label(revealLbl).OnClick(func() {
+														if state.OnRevealAppInFinder != nil {
+															state.OnRevealAppInFinder()
+														}
+													}).Children(func() {
+														ui.Icon(iconOnbFolder).Style(s.Width(13), s.Height(13), s.TextColor(tokAccentInk), s.NoShrink(true))
+														ui.Text(revealLbl).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
+													})
+												}
+											})
+										}
 
-									if densePerms {
-										renderOnboardingExecPermRows(state, lang)
+										renderGlacierDivider()
+
+										if densePerms {
+											renderOnboardingExecPermRows(state, lang)
+										}
 									}
 
 									// Microphone row (adapts to TextOnlyMode).
@@ -3070,8 +3697,8 @@ func RenderOnboarding(state *OnboardingUIState) {
 											}
 										})
 										if micGranted && !textOnly {
-											ui.Box().Style(s.Width(28), s.Height(28), s.Radius(14), s.Align(s.Center), s.Justify(s.Center), s.Background(tokStatusOKBg)).Children(func() {
-												ui.Icon(iconCheck).Style(s.Width(14), s.Height(14), s.TextColor(tokStatusOKFg))
+											ui.Box().Style(s.Width(26), s.Height(26), s.Radius(13), s.Align(s.Center), s.Justify(s.Center), s.Background(tokStatusOKBg)).Children(func() {
+												ui.Icon(iconCheck).Style(s.Width(13), s.Height(13), s.TextColor(tokStatusOKFg))
 											})
 										} else if !textOnly {
 											ui.Row().Style(styleGhostPillBtn, btnPad).Label(c.OnbOpenMicBtn).OnClick(func() {
@@ -3083,6 +3710,11 @@ func RenderOnboarding(state *OnboardingUIState) {
 											})
 										}
 									})
+
+									// Microphone input device selector (strictly physical/virtual mics, no silent loopback).
+									if !textOnly && state.MicDeviceID != nil {
+										renderMicDeviceMenu(lang, state.MicDeviceID, state.MicDevices, state.MicDeviceMenuOpen, ActiveRadiusSpec(), state.OnSelectMicDevice, state.OnRefreshMicDevices)
+									}
 
 									renderGlacierDivider()
 

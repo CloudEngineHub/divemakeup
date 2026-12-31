@@ -17,6 +17,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	mygoadapter "github.com/web-casa/divemakeup/internal/adapters/mygo"
 	"github.com/web-casa/divemakeup/internal/approvalui"
 	"github.com/web-casa/divemakeup/internal/broker"
 	"github.com/web-casa/divemakeup/internal/brokerhost"
@@ -463,6 +464,16 @@ func run() int {
 	var liveBroker atomic.Pointer[brokerhost.HostedBroker]
 	var approvalCtrl *approvalui.InProcessController
 	if !*mcpStdio {
+		orchCfg.Secrets = mygoadapter.NewSecretStore(config.DefaultServiceID)
+		releaseMutex, alreadyRunning, mutexErr := acquireDesktopGUIMutex()
+		if mutexErr != nil {
+			logger.Warn("failed to acquire desktop single-instance mutex; continuing", "err", mutexErr)
+		} else if alreadyRunning {
+			logger.Info("another Dive Makeup desktop instance is already running for this user; exiting")
+			return 0
+		} else {
+			defer releaseMutex()
+		}
 		approvalCtrl = approvalui.NewInProcessController(approvalui.InProcessCallbacks{
 			SubmitDecision: func(callCtx context.Context, dec approvalui.InProcessDecision) error {
 				hb := liveBroker.Load()
@@ -480,6 +491,13 @@ func run() int {
 					SubmittedAt:        dec.SubmittedAt,
 				})
 				return err
+			},
+			MarkShown: func(_ context.Context, req ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error) {
+				hb := liveBroker.Load()
+				if hb == nil {
+					return ipc.ApprovalMarkShownResponse{}, errors.New("broker not initialized")
+				}
+				return hb.ProlongApprovalInProcess(req)
 			},
 			ReportWindowBounds: func(_ string, _ uint64, rect domain.Rect) {
 				if hb := liveBroker.Load(); hb != nil {

@@ -22,8 +22,8 @@ import (
 )
 
 func TestMCPServerVersionAndOpenURLAppField(t *testing.T) {
-	if mcpserver.ServerVersion != "0.11.2" {
-		t.Fatalf("expected ServerVersion 0.11.2, got %q", mcpserver.ServerVersion)
+	if mcpserver.ServerVersion != "0.12.0" {
+		t.Fatalf("expected ServerVersion 0.12.0, got %q", mcpserver.ServerVersion)
 	}
 
 	var mu sync.Mutex
@@ -1794,5 +1794,144 @@ func TestIssue54ProposeActionAutoObserveRetriesOnceOnObservationStale(t *testing
 	defer mu.Unlock()
 	if obsCount != 1 || len(props) != 1 {
 		t.Fatalf("epoch change on re-acquire must abort retry: obs=%d props=%d", obsCount, len(props))
+	}
+}
+
+func TestWaveA5ApprovalTimeoutAndDictationFallbackCodes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu       sync.Mutex
+		released int
+		propRes  domain.ActionResult
+		propErr  error
+	)
+	backend := &recordingMCPBackend{
+		onAcquireLease: func(string) (ipc.LeaseResponse, error) {
+			return ipc.LeaseResponse{Acquired: true, SessionID: "sess-a5-mcp", Epoch: 1, LeaseGen: 1}, nil
+		},
+		onReleaseLease: func(context.Context) (ipc.LeaseResponse, error) {
+			mu.Lock()
+			released++
+			mu.Unlock()
+			return ipc.LeaseResponse{Acquired: false}, nil
+		},
+		onObserve: func(ipc.BrokerObserveRequest) (ipc.BrokerObserveResponse, error) {
+			return ipc.BrokerObserveResponse{ObservationID: "obs-a5-mcp"}, nil
+		},
+		onPropose: func(p domain.ActionProposal) (domain.ActionResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if propErr != nil {
+				return domain.ActionResult{}, propErr
+			}
+			r := propRes
+			if r.ActionID == "" {
+				r.ActionID = p.ActionID
+			}
+			return r, nil
+		},
+	}
+
+	srv, err := mcpserver.NewServer(backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	st, ct := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, st, nil); err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-a5", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	// 1. ApprovalRequired returns non-blocking and retains auto-scoped lease.
+	mu.Lock()
+	propRes = domain.ActionResult{Epoch: 1, Outcome: domain.OutcomeNotStarted, ApprovalRequired: true, ChallengeID: "ch-nb-1"}
+	propErr = nil
+	mu.Unlock()
+	resNB, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 20, "y": 20},
+	})
+	if err != nil || resNB == nil || resNB.IsError {
+		t.Fatalf("expected non-blocking approval result, got res=%+v err=%v", resNB, err)
+	}
+	mu.Lock()
+	gotRel := released
+	mu.Unlock()
+	if gotRel != 0 {
+		t.Fatalf("auto-scoped lease must stay held while approval is pending, got released=%d", gotRel)
+	}
+
+	// 2. ErrCodeApprovalTimeout is recoverable (retryable=true) and releases auto-scoped lease.
+	mu.Lock()
+	propErr = &ipc.RemoteError{Code: domain.ErrCodeApprovalTimeout, Message: "approval timed out"}
+	mu.Unlock()
+	resTO, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "click", "x": 20, "y": 20},
+	})
+	if err != nil || resTO == nil || resTO.IsError {
+		t.Fatalf("expected recoverable approval timeout result, got res=%+v err=%v", resTO, err)
+	}
+	var outTO mcpserver.ProposeActionOutput
+	rawTO, _ := json.Marshal(resTO.StructuredContent)
+	if err := json.Unmarshal(rawTO, &outTO); err != nil {
+		t.Fatalf("unmarshal timeout output: %v", err)
+	}
+	if outTO.ErrorCode != domain.ErrCodeApprovalTimeout || !outTO.Retryable || !strings.Contains(strings.ToLower(outTO.SuggestedAction), "fresh action_id") {
+		t.Fatalf("unexpected approval timeout output: %+v", outTO)
+	}
+	mu.Lock()
+	gotRel = released
+	mu.Unlock()
+	if gotRel != 1 {
+		t.Fatalf("expected auto-scoped lease released on approval timeout, got %d", gotRel)
+	}
+
+	// 3. ErrCodeDictationFallbackCard is recoverable (retryable=false) with fallback guidance and releases lease.
+	mu.Lock()
+	propErr = &ipc.RemoteError{Code: domain.ErrCodeDictationFallbackCard, Message: "blocked on secure input"}
+	mu.Unlock()
+	resFB, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "text", "text": "hello"},
+	})
+	if err != nil || resFB == nil || resFB.IsError {
+		t.Fatalf("expected recoverable dictation fallback result, got res=%+v err=%v", resFB, err)
+	}
+	var outFB mcpserver.ProposeActionOutput
+	rawFB, _ := json.Marshal(resFB.StructuredContent)
+	if err := json.Unmarshal(rawFB, &outFB); err != nil {
+		t.Fatalf("unmarshal fallback output: %v", err)
+	}
+	if outFB.ErrorCode != domain.ErrCodeDictationFallbackCard || outFB.Retryable || !strings.Contains(strings.ToLower(outFB.SuggestedAction), "fallback") {
+		t.Fatalf("unexpected dictation fallback output: %+v", outFB)
+	}
+	mu.Lock()
+	gotRel = released
+	mu.Unlock()
+	if gotRel != 2 {
+		t.Fatalf("expected auto-scoped lease released on dictation fallback, got %d", gotRel)
+	}
+
+	// 4. Client context cancellation / error releases auto-scoped lease cleanly.
+	mu.Lock()
+	propErr = context.Canceled
+	mu.Unlock()
+	_, _ = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "divemakeup_propose_action",
+		Arguments: map[string]any{"kind": "move", "x": 10, "y": 10},
+	})
+	mu.Lock()
+	gotRel = released
+	mu.Unlock()
+	if gotRel != 3 {
+		t.Fatalf("expected auto-scoped lease released on cancelled propose, got %d", gotRel)
 	}
 }

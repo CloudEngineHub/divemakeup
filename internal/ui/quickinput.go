@@ -102,9 +102,14 @@ type QuickInputState struct {
 	OnUndoLastTask         func()
 	OnToggleVoice          func()
 	OnOpenControlCenter    func()
+	OnOpenCopilotNotes     func()
 	OnCircleAsk            func()
 	HasCircleAsk           *ui.Signal[bool]
 	OnClearCircleAsk       func()
+	DroppedAttachments     *ui.Signal[*[]DroppedAttachment]
+	OnDropPaths            func(paths []string)
+	OnConfirmAttachment    func(id string)
+	OnRemoveAttachment     func(id string)
 	ParallelQAText         *ui.Signal[string]
 	OnDraftNonEmpty        func()
 	OnStop                 func()
@@ -173,11 +178,179 @@ func NewQuickInputStateWithLang(langSig *ui.Signal[Language]) *QuickInputState {
 		VoiceEnabled:        ui.NewSignal(true),
 		ShowTaskPanelFooter: ui.NewSignal(false),
 		HasCircleAsk:        ui.NewSignal(false),
+		DroppedAttachments:  ui.NewSignal[*[]DroppedAttachment](nil),
 		ParallelQAText:      ui.NewSignal(""),
 		QuickSettings:       NewQuickSettingsStateWithLang(langSig),
 		EscCtrl:             NewTwoStageEscController(nil),
 		lastNonSettings:     IslandModePrompt,
 	}
+}
+
+// SetDroppedAttachments replaces the staged immutable attachment chips on the UI thread.
+func (st *QuickInputState) SetDroppedAttachments(atts []DroppedAttachment) {
+	if st == nil || st.DroppedAttachments == nil {
+		return
+	}
+	if len(atts) == 0 {
+		st.DroppedAttachments.Set(nil)
+		return
+	}
+	cp := make([]DroppedAttachment, len(atts))
+	for i, a := range atts {
+		cp[i] = a.Clone()
+	}
+	st.DroppedAttachments.Set(&cp)
+}
+
+// AppendDroppedAttachments appends validated staged chips atomically respecting
+// MaxDroppedFiles, MaxDroppedTotalBytes (8 MiB), and MaxDroppedBatchImagePixels.
+// It returns rejection descriptions for any attachments dropped due to current batch usage.
+func (st *QuickInputState) AppendDroppedAttachments(added []DroppedAttachment) []string {
+	if st == nil || len(added) == 0 {
+		return nil
+	}
+	cur := st.DroppedAttachmentsSnapshot()
+	totalBytes := 0
+	var totalImagePixels int64
+	for _, a := range cur {
+		totalBytes += a.SizeBytes
+		if a.Kind == "image" {
+			totalImagePixels += a.Pixels
+		}
+	}
+	merged := make([]DroppedAttachment, 0, min(len(cur)+len(added), MaxDroppedFiles))
+	merged = append(merged, cur...)
+	var rejects []string
+	for _, a := range added {
+		name := sanitizeDroppedAttrName(a.Basename)
+		if len(merged) >= MaxDroppedFiles {
+			rejects = append(rejects, fmt.Sprintf("%s: exceeds max %d files", name, MaxDroppedFiles))
+			continue
+		}
+		if a.SizeBytes < 0 || totalBytes+a.SizeBytes > MaxDroppedTotalBytes {
+			rejects = append(rejects, fmt.Sprintf("%s: exceeds 8 MiB batch limit", name))
+			continue
+		}
+		if a.Kind == "image" && (a.Pixels < 0 || totalImagePixels+a.Pixels > MaxDroppedBatchImagePixels) {
+			rejects = append(rejects, fmt.Sprintf("%s: exceeds batch image pixel limit", name))
+			continue
+		}
+		merged = append(merged, a.Clone())
+		totalBytes += a.SizeBytes
+		if a.Kind == "image" {
+			totalImagePixels += a.Pixels
+		}
+	}
+	st.SetDroppedAttachments(merged)
+	return rejects
+}
+
+// DroppedAttachmentsSnapshot returns an independent copy of currently staged attachments.
+func (st *QuickInputState) DroppedAttachmentsSnapshot() []DroppedAttachment {
+	if st == nil || st.DroppedAttachments == nil {
+		return nil
+	}
+	ptr := st.DroppedAttachments.Peek()
+	if ptr == nil || len(*ptr) == 0 {
+		return nil
+	}
+	cp := make([]DroppedAttachment, len(*ptr))
+	for i, a := range *ptr {
+		cp[i] = a.Clone()
+	}
+	return cp
+}
+
+// DroppedAttachmentsUsage returns the current count and total bytes of staged attachments.
+func (st *QuickInputState) DroppedAttachmentsUsage() (count, totalBytes int) {
+	for _, a := range st.DroppedAttachmentsSnapshot() {
+		count++
+		totalBytes += a.SizeBytes
+	}
+	return count, totalBytes
+}
+
+func (st *QuickInputState) droppedAttachmentsReactive() []DroppedAttachment {
+	if st == nil || st.DroppedAttachments == nil {
+		return nil
+	}
+	ptr := st.DroppedAttachments.Get()
+	if ptr == nil || len(*ptr) == 0 {
+		return nil
+	}
+	cp := make([]DroppedAttachment, len(*ptr))
+	for i, a := range *ptr {
+		cp[i] = a.Clone()
+	}
+	return cp
+}
+
+func (st *QuickInputState) droppedAttachmentCount(reactive bool) int {
+	if st == nil || st.DroppedAttachments == nil {
+		return 0
+	}
+	var ptr *[]DroppedAttachment
+	if reactive {
+		ptr = st.DroppedAttachments.Get()
+	} else {
+		ptr = st.DroppedAttachments.Peek()
+	}
+	if ptr == nil {
+		return 0
+	}
+	return len(*ptr)
+}
+
+// ConfirmDroppedAttachmentRisk marks the matching staged attachment as explicitly confirmed.
+func (st *QuickInputState) ConfirmDroppedAttachmentRisk(id string) {
+	cur := st.DroppedAttachmentsSnapshot()
+	if len(cur) == 0 {
+		return
+	}
+	changed := false
+	for i := range cur {
+		if cur[i].ID == id && !cur[i].RiskConfirmed {
+			cur[i].RiskConfirmed = true
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	st.SetDroppedAttachments(cur)
+	if !HasUnconfirmedSensitive(cur) && st.ErrorText != nil && st.Lang != nil {
+		if st.ErrorText.Peek() == v092Label(st.Lang.Peek(), "file_drop_sensitive_block") {
+			st.ErrorText.Set("")
+		}
+	}
+}
+
+// RemoveDroppedAttachment removes a single staged attachment chip by ID.
+func (st *QuickInputState) RemoveDroppedAttachment(id string) {
+	cur := st.DroppedAttachmentsSnapshot()
+	if len(cur) == 0 {
+		return
+	}
+	next := make([]DroppedAttachment, 0, len(cur))
+	for _, a := range cur {
+		if a.ID != id {
+			next = append(next, a)
+		}
+	}
+	st.SetDroppedAttachments(next)
+	if !HasUnconfirmedSensitive(next) && st.ErrorText != nil && st.Lang != nil {
+		if st.ErrorText.Peek() == v092Label(st.Lang.Peek(), "file_drop_sensitive_block") {
+			st.ErrorText.Set("")
+		}
+	}
+}
+
+// ClearDroppedAttachments clears all staged attachment chips after successful dispatch.
+func (st *QuickInputState) ClearDroppedAttachments() {
+	if st == nil || st.DroppedAttachments == nil {
+		return
+	}
+	st.DroppedAttachments.Set(nil)
 }
 
 // SetExecProgress updates the honest live step route on the QuickInput UI thread (zero fake total steps).
@@ -625,6 +798,13 @@ func (st *QuickInputState) desiredSize(reactive bool) (int, int) {
 	if hasCircle && mode != IslandModeSettings {
 		h += islandSheetOuterGap + 34
 	}
+	if nAtt := st.droppedAttachmentCount(reactive); nAtt > 0 && mode != IslandModeSettings {
+		rows := 1
+		if nAtt > 2 {
+			rows = 2
+		}
+		h += islandSheetOuterGap + 30*rows + 4
+	}
 	hasParallelQA := false
 	if st.ParallelQAText != nil {
 		if reactive {
@@ -846,6 +1026,20 @@ func RenderQuickInput(state *QuickInputState) {
 		}
 		if state.LastSubmittedText != nil {
 			state.LastSubmittedText.Set(raw)
+		}
+		// Never dispatch staged sensitive attachments until every flagged chip receives explicit confirmation.
+		if HasUnconfirmedSensitive(state.DroppedAttachmentsSnapshot()) {
+			lang := LangEN
+			if state.Lang != nil {
+				lang = state.Lang.Get()
+			}
+			if state.ErrorText != nil {
+				state.ErrorText.Set(v092Label(lang, "file_drop_sensitive_block"))
+			}
+			if state.LastSubmittedText != nil {
+				state.LastSubmittedText.Set("")
+			}
+			return
 		}
 		state.Draft.Set("")
 		if state.OnSubmit != nil {
@@ -1289,6 +1483,37 @@ func RenderQuickInput(state *QuickInputState) {
 						ui.Icon(iconX).Style(s.Width(10), s.Height(10), s.TextColor(tokStatusDangerFg))
 					})
 				})
+			})
+		})
+
+		// Staged immutable file-drop chips (never auto-uploaded; sensitive chips require explicit risk confirmation).
+		ui.Show(func() bool {
+			if state.Mode != nil && state.Mode.Get() == IslandModeSettings {
+				return false
+			}
+			return state.droppedAttachmentCount(true) > 0
+		}, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(s.Pad(0, 4))).Children(func() {
+				renderDroppedAttachmentChips(
+					func() []DroppedAttachment {
+						return state.droppedAttachmentsReactive()
+					},
+					state.Lang,
+					func(id string) {
+						if state.OnConfirmAttachment != nil {
+							state.OnConfirmAttachment(id)
+							return
+						}
+						state.ConfirmDroppedAttachmentRisk(id)
+					},
+					func(id string) {
+						if state.OnRemoveAttachment != nil {
+							state.OnRemoveAttachment(id)
+							return
+						}
+						state.RemoveDroppedAttachment(id)
+					},
+				)
 			})
 		})
 
@@ -1808,6 +2033,20 @@ func RenderQuickInput(state *QuickInputState) {
 						})
 					})
 					ui.Spacer()
+					if state.OnOpenCopilotNotes != nil {
+						notesLbl := v092Label(lang, "menu_copilot_notes")
+						ui.Row().Style(
+							styleTextLinkBtn,
+							s.Padding(s.Pad(4, 8)),
+							s.NoShrink(true),
+						).Label(notesLbl).OnClick(func() {
+							if state.OnOpenCopilotNotes != nil {
+								state.OnOpenCopilotNotes()
+							}
+						}).Children(func() {
+							ui.Text(notesLbl).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokAccentInk), s.NoWrap(true))
+						})
+					}
 					allSetLbl := v090Label(lang, "tp_all_settings")
 					ui.Row().Style(
 						styleTextLinkBtn,

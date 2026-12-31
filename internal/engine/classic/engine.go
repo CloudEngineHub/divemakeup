@@ -400,6 +400,7 @@ func (e *Engine) ResumeFromCheckpoint(ctx context.Context, cp CheckpointState, s
 		verifiedMutatingSteps:        cp.VerifiedMutatingSteps,
 		totalImageBytesSent:          cp.TotalImageBytesSent,
 		uniqueImagesSent:             cp.UniqueImagesSent,
+		unresolvedSideEffectFailure:  cloneUnresolvedSideEffectFailure(cp.UnresolvedSideEffectFailure),
 		cp:                           cp,
 	}
 	return e.runInternal(ctx, cp.TaskID, cp.Prompt, startEpoch, cp.NextSeq, cp.Transcript, rs)

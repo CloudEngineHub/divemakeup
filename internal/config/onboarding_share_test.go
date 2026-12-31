@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -184,5 +185,103 @@ func TestOnboardingStoreAtomicCorruptAndExpiry(t *testing.T) {
 	resetSt, recovered, err := st.Load()
 	if err != nil || !recovered || resetSt.Step != control.OnboardingStepWelcome {
 		t.Fatalf("expected safe corrupt recovery, got st=%+v recovered=%v err=%v", resetSt, recovered, err)
+	}
+}
+
+func TestOnboardingStoreV1MigrationAndForwardVersion(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "DiveMakeup", "onboarding.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	st, err := NewOnboardingStore(path)
+	if err != nil {
+		t.Fatalf("NewOnboardingStore: %v", err)
+	}
+
+	// 1. Valid v1 JSON migrates losslessly to v2 and persists migrated v2 atomically.
+	v1Raw := `{
+		"schema_version": 1,
+		"step": "provider_setup",
+		"completed": false,
+		"provider_skipped": true,
+		"pending_tcc_restart": true,
+		"tcc_restart_count": 1,
+		"tcc_restart_requested_at_unix": 1767146400,
+		"completed_sandboxes": ["flyer_annotate"],
+		"funnel": {"shown_count": 2, "step_transitions": 5}
+	}`
+	if err := os.WriteFile(path, []byte(v1Raw), 0o600); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+	migrated, recovered, err := st.Load()
+	if err != nil || recovered {
+		t.Fatalf("expected lossless v1->v2 migration, got recovered=%v err=%v", recovered, err)
+	}
+	if migrated.SchemaVersion != 2 || migrated.Step != control.OnboardingStepConnectAI ||
+		!migrated.ProviderSkipped || !migrated.PendingTCCRestart ||
+		migrated.TCCRestartCount != 1 || migrated.TCCRestartRequestedAtUnix != 1767146400 ||
+		!slices.Equal(migrated.CompletedSandboxes, []string{"flyer_annotate"}) ||
+		migrated.Funnel.ShownCount != 2 || migrated.Funnel.StepTransitions != 5 {
+		t.Fatalf("unexpected migrated onboarding state: %+v", migrated)
+	}
+	persistedBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile after migration: %v", err)
+	}
+	persisted := string(persistedBytes)
+	if !strings.Contains(persisted, `"schema_version": 2`) || !strings.Contains(persisted, `"step": "connect_ai"`) {
+		t.Fatalf("expected persisted v2 onboarding.json, got:\n%s", persisted)
+	}
+
+	// 2. Forward schema (>2) with future fields MUST NOT be quarantined or modified.
+	futureRaw := `{"schema_version":99,"step":"future_step","future_flag":true}`
+	if err := os.WriteFile(path, []byte(futureRaw), 0o600); err != nil {
+		t.Fatalf("WriteFile future: %v", err)
+	}
+	defSt, recovered, err := st.Load()
+	if !errors.Is(err, ErrUnsupportedSchemaVersion) || recovered || defSt.Step != control.OnboardingStepWelcome {
+		t.Fatalf("expected non-destructive ErrUnsupportedSchemaVersion, got st=%+v recovered=%v err=%v", defSt, recovered, err)
+	}
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("forward schema file must remain intact on disk: %v", err)
+	}
+	if string(afterBytes) != futureRaw {
+		t.Fatalf("forward schema file was modified: got %q want %q", string(afterBytes), futureRaw)
+	}
+
+	// 3. Forward schema containing a forbidden secret key still gets quarantined.
+	if err := os.WriteFile(path, []byte(`{"schema_version":99,"api_key":"sk-leak"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile future secret: %v", err)
+	}
+	_, recovered, err = st.Load()
+	if err != nil || !recovered {
+		t.Fatalf("expected forward schema with secret key to quarantine, got recovered=%v err=%v", recovered, err)
+	}
+
+	// 4. v2 file using legacy v1 step string quarantines as corrupt.
+	if err := os.WriteFile(path, []byte(`{"schema_version":2,"step":"provider_setup"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile bad v2: %v", err)
+	}
+	_, recovered, err = st.Load()
+	if err != nil || !recovered {
+		t.Fatalf("expected v2 with legacy step string to quarantine, got recovered=%v err=%v", recovered, err)
+	}
+
+	// 5. v1 file with unknown field or trailing JSON quarantines as corrupt.
+	if err := os.WriteFile(path, []byte(`{"schema_version":1,"step":"practice","unknown":1}`), 0o600); err != nil {
+		t.Fatalf("WriteFile bad v1: %v", err)
+	}
+	_, recovered, err = st.Load()
+	if err != nil || !recovered {
+		t.Fatalf("expected v1 with unknown field to quarantine, got recovered=%v err=%v", recovered, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"schema_version":1,"step":"practice"} {}`), 0o600); err != nil {
+		t.Fatalf("WriteFile trailing v1: %v", err)
+	}
+	_, recovered, err = st.Load()
+	if err != nil || !recovered {
+		t.Fatalf("expected v1 with trailing json to quarantine, got recovered=%v err=%v", recovered, err)
 	}
 }

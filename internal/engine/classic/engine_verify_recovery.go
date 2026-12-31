@@ -11,6 +11,7 @@ import (
 	"image/jpeg"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,6 +86,7 @@ func isSideEffectActionKind(kind domain.ActionKind) bool {
 		domain.ActionText,
 		domain.ActionPress,
 		domain.ActionHotkey,
+		domain.ActionRelease,
 		domain.ActionOpenApp,
 		domain.ActionOpenURL,
 		domain.ActionFocusWindow:
@@ -92,6 +94,107 @@ func isSideEffectActionKind(kind domain.ActionKind) bool {
 	default:
 		return false
 	}
+}
+
+func actionTargetFingerprint(act domain.Action, prop domain.ActionProposal, winID string) string {
+	w := strings.TrimSpace(winID)
+	switch act.Kind {
+	case domain.ActionClick, domain.ActionDoubleClick, domain.ActionRightClick:
+		if prop.TargetRole != "" || prop.TargetName != "" || prop.NeighborFingerprint != "" {
+			return fmt.Sprintf("ax:%s|%s|%s|%s", w,
+				normalizeNeighborLabel(prop.TargetRole),
+				normalizeNeighborLabel(prop.TargetName),
+				strings.TrimSpace(prop.NeighborFingerprint))
+		}
+		if act.TargetPoint.Valid() {
+			return fmt.Sprintf("pt:%s|%.0f,%.0f", w, act.TargetPoint.X, act.TargetPoint.Y)
+		}
+		return "pt:" + w
+	case domain.ActionDrag:
+		return fmt.Sprintf("drag:%s|%.0f,%.0f->%.0f,%.0f", w,
+			act.TargetPoint.X, act.TargetPoint.Y, act.EndPoint.X, act.EndPoint.Y)
+	case domain.ActionScroll:
+		if act.CoordinateLess || (act.TargetPoint.X == 0 && act.TargetPoint.Y == 0) {
+			return "scroll:" + w + "|less"
+		}
+		return fmt.Sprintf("scroll:%s|%.0f,%.0f", w, act.TargetPoint.X, act.TargetPoint.Y)
+	case domain.ActionText:
+		sum := sha256.Sum256([]byte(strings.ReplaceAll(strings.TrimSpace(act.Text), "\r\n", "\n")))
+		return "text:" + w + "|" + hex.EncodeToString(sum[:8])
+	case domain.ActionPress, domain.ActionHotkey:
+		return "key:" + w + "|" + strings.ToLower(strings.Join(act.Keys, "+"))
+	case domain.ActionOpenApp:
+		return "app:" + strings.ToLower(strings.TrimSpace(act.Text))
+	case domain.ActionOpenURL:
+		return "url:" + sanitizeMilestoneURL(strings.TrimSpace(act.Text))
+	case domain.ActionFocusWindow:
+		return "win:" + strings.TrimSpace(act.TargetWindowID)
+	case domain.ActionRelease:
+		return "release:" + w
+	default:
+		return string(act.Kind) + ":" + w
+	}
+}
+
+func parsePointFingerprint(fp string) (winID string, x, y float64, ok bool) {
+	if !strings.HasPrefix(fp, "pt:") {
+		return "", 0, 0, false
+	}
+	rest := strings.TrimPrefix(fp, "pt:")
+	sep := strings.LastIndexByte(rest, '|')
+	if sep < 0 {
+		return "", 0, 0, false
+	}
+	winID = rest[:sep]
+	coords := strings.Split(rest[sep+1:], ",")
+	if len(coords) != 2 {
+		return "", 0, 0, false
+	}
+	px, err1 := strconv.ParseFloat(coords[0], 64)
+	py, err2 := strconv.ParseFloat(coords[1], 64)
+	if err1 != nil || err2 != nil || !isFiniteFloat(px) || !isFiniteFloat(py) {
+		return "", 0, 0, false
+	}
+	return winID, px, py, true
+}
+
+const sideEffectRetryPointTolPx = 32.0
+
+func actionMatchesUnresolvedFailure(u UnresolvedSideEffectFailure, act domain.Action, prop domain.ActionProposal, winID string) bool {
+	if u.RecoveryMode == "missing_local_app" && act.Kind == domain.ActionOpenURL {
+		return true
+	}
+	if u.RecoveryMode == "no_visual_delta_click" && isDiscretePointerClick(act.Kind) {
+		w1 := ""
+		if strings.HasPrefix(u.TargetFingerprint, "ax:") {
+			rest := strings.TrimPrefix(u.TargetFingerprint, "ax:")
+			if sep := strings.IndexByte(rest, '|'); sep >= 0 {
+				w1 = rest[:sep]
+			}
+		} else if pw, _, _, ok := parsePointFingerprint(u.TargetFingerprint); ok {
+			w1 = pw
+		}
+		if w1 == "" || w1 == strings.TrimSpace(winID) {
+			return true
+		}
+	}
+	if domain.ActionKind(strings.TrimSpace(u.ActionKind)) != act.Kind {
+		return false
+	}
+	candFP := actionTargetFingerprint(act, prop, winID)
+	if u.TargetFingerprint == "" && candFP == "" {
+		return true
+	}
+	if u.TargetFingerprint == candFP {
+		return true
+	}
+	// Allow slight coordinate drift correction (<= 32px) within the same window for pure-coordinate pointer retries.
+	if w1, x1, y1, ok1 := parsePointFingerprint(u.TargetFingerprint); ok1 {
+		if w2, x2, y2, ok2 := parsePointFingerprint(candFP); ok2 && w1 == w2 && math.Hypot(x1-x2, y1-y2) <= sideEffectRetryPointTolPx {
+			return true
+		}
+	}
+	return false
 }
 
 type screenPerceptualDigest struct {

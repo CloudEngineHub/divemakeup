@@ -61,6 +61,7 @@ var (
 	ErrBrokerDraining               = errors.New("broker: safety broker is draining for shutdown (latched fail-closed)")
 	ErrWindowLockActionOutsideScope = errors.New("window_lock_action_outside_scope")
 	ErrWindowLockFocusDrifted       = errors.New("window_lock_focus_drifted")
+	ErrDictationFallbackCard        = errors.New("broker: dictation safe insert blocked; use fallback card")
 )
 
 // Compile-time check that SafetyBroker satisfies ports.ActionProposer without leaking secrets.
@@ -210,6 +211,7 @@ type actionRecord struct {
 	epoch                uint64
 	irreversible         bool
 	principalID          string
+	principalRole        domain.PrincipalRole
 	principalInstanceGen uint64
 	leaseGen             uint64
 	challengeID          string
@@ -248,7 +250,10 @@ type pendingChallenge struct {
 	needsHand        bool
 	irreversible     bool
 	target           approvalTarget
+	createdAt        time.Time // monotonic clock preserved
+	proposalDeadline time.Time
 	expiresAt        time.Time // monotonic clock preserved
+	prolongedOnce    bool
 	proposal         domain.ActionProposal
 	consumed         bool
 }

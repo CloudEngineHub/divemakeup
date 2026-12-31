@@ -1100,6 +1100,49 @@ func (c *SessionCore) ResumePausedSession() (resumed bool, err error) {
 	return true, nil
 }
 
+// isExecTaskActive returns whether an external multi-step controlled execution task
+// is currently running or being submitted.
+func (c *SessionCore) isExecTaskActive() bool {
+	if c == nil {
+		return false
+	}
+	fn, ok := c.isExecTaskActiveFn.Load().(func() bool)
+	return ok && fn != nil && fn()
+}
+
+// StopListening performs a manual microphone mute / audio-uplink stop cleanly.
+// Unlike StopSession or InterruptReply, StopListening NEVER revokes the execution epoch,
+// NEVER clears execution overlays, and NEVER cancels an active multi-step controlled
+// execution task or its in-flight final action verification.
+func (c *SessionCore) StopListening(source PTTSource) bool {
+	if c == nil {
+		return false
+	}
+	if source == PTTSourceNone {
+		source = PTTSourceAny
+	}
+	aborted := c.AbortPTT(source, 0, false)
+	if !aborted && c.PTTLeaseSnapshot().Active {
+		// Another PTT source owns the active lease; do not disturb its buffers or mute state.
+		return false
+	}
+	c.opMu.Lock()
+	eng := c.activeEngine
+	ep := c.epochs.Current()
+	c.opMu.Unlock()
+	if eng != nil {
+		eng.SetMicMutedHint(context.Background(), true)
+	}
+	if !aborted && eng != nil {
+		// Ensure buffered hands-free frames are discarded on manual mute even if the lease
+		// was already transitioning, without bumping epochs or disrupting exec verification.
+		c.resetHandsFreeBuffers(ep)
+		c.state.SetMedia(control.MediaMuted)
+		return true
+	}
+	return aborted
+}
+
 // InterruptReply pauses the current model response (mutes TTS, clears overlays, bumps epoch)
 // while keeping the active session alive for the next user turn.
 func (c *SessionCore) InterruptReply(source control.StopSource, detail string) control.StopReport {
@@ -1244,7 +1287,7 @@ func (c *SessionCore) buildEngineCallbacks(sandboxID, sessionID string) tutor.Ca
 				if c.decisionLog != nil {
 					c.decisionLog.Record(tc, dec)
 				}
-				if dec.Action == tutor.TurnInterruptAssistant && moment == tutor.MomentBothSpeaking {
+				if dec.Action == tutor.TurnInterruptAssistant && moment == tutor.MomentBothSpeaking && !c.isExecTaskActive() {
 					c.InterruptReply(control.StopSourceNewPTT, "turn_judge_overlap_interrupt")
 				}
 			}
@@ -1297,7 +1340,7 @@ func (c *SessionCore) buildEngineCallbacks(sandboxID, sessionID string) tutor.Ca
 				if c.decisionLog != nil {
 					c.decisionLog.Record(tc, dec)
 				}
-				if dec.Action == tutor.TurnInterruptAssistant && moment == tutor.MomentBothSpeaking {
+				if dec.Action == tutor.TurnInterruptAssistant && moment == tutor.MomentBothSpeaking && !c.isExecTaskActive() {
 					c.InterruptReply(control.StopSourceNewPTT, "turn_judge_overlap_interrupt")
 				}
 			}
@@ -1320,7 +1363,9 @@ func (c *SessionCore) buildEngineCallbacks(sandboxID, sessionID string) tutor.Ca
 			if led != nil && pol != nil {
 				led.Record(pol.SessionID(), ep, tutor.LedgerTurnCompleted, "", "ok", 0, 1)
 			}
-			if sandboxID != "" {
+			// Realtime OnTurnComplete is strictly decoupled from multi-step controlled execution
+			// lifecycle: never revoke epochs, stop the session, or cancel an active exec task.
+			if sandboxID != "" && !c.isExecTaskActive() {
 				// Sandbox previews render inside a standalone canvas with zero OS menu-bar inset.
 				c.VerifySandbox(sandboxID, domain.Point{})
 			}

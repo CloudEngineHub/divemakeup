@@ -4,7 +4,6 @@ import { useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { SiteHeader } from '@/components/layout/site-header';
 import { SiteFooter } from '@/components/layout/site-footer';
-import { latestReleaseUrl } from '@/lib/shared';
 import { SITE_LOCALE_META, type SiteLocale } from '@/lib/site-locales';
 import type { HomeLocaleCopy } from '@/lib/home-i18n-types';
 import type { TheaterCopy } from '@/lib/dive-scenarios';
@@ -81,7 +80,7 @@ export function DiveHome({
     <div className="dm-page min-h-screen bg-dm-canvas text-dm-ink">
       <SiteHeader locale={locale} activePage="home" />
 
-      <HomeHero dive={dive} />
+      <HomeHero dive={dive} downloadHref={meta.downloadHref} />
 
       <section id="live-demo" className="scroll-mt-20 px-5 pt-16 pb-20 sm:px-6">
         <div className="mx-auto max-w-[1160px]">
@@ -235,7 +234,7 @@ export function DiveHome({
         </div>
       </Section>
 
-      <Downloads copy={copy.downloads} docsHref={meta.docsHref} />
+      <Downloads copy={copy.downloads} docsHref={meta.docsHref} downloadHref={meta.downloadHref} />
 
       <Section id="faq" title={copy.faq.title}>
         <div className="mx-auto mt-8 max-w-[760px] divide-y divide-dm-border border-y border-dm-border">
@@ -384,7 +383,7 @@ function McpCard({ title, body, note, copyLabel, copiedLabel }: { title: string;
 
 type DownloadCopy = DiveHomeSharedCopy['downloads'];
 
-function Downloads({ copy, docsHref }: { copy: DownloadCopy; docsHref: string }) {
+function Downloads({ copy, docsHref, downloadHref }: { copy: DownloadCopy; docsHref: string; downloadHref: string }) {
   const systems = [['macos', 'macOS 14+'], ['windows', 'Windows 10/11'], ['linux', 'Linux']] as const;
   return (
     <section id="platforms" className="scroll-mt-16 bg-dm-soft px-5 py-20 sm:px-6 sm:py-24">
@@ -393,11 +392,11 @@ function Downloads({ copy, docsHref }: { copy: DownloadCopy; docsHref: string })
         <p className="mx-auto mt-3 max-w-xl text-[16px] text-dm-muted">{copy.subtitle}</p>
         <div className="mt-10 grid gap-4 text-left md:grid-cols-3">
           {systems.map(([key, label]) => (
-            <a key={key} href={latestReleaseUrl} target="_blank" rel="noreferrer" className="dm-card dm-card-link flex flex-col p-6">
+            <Link key={key} href={`${downloadHref}?os=${key}`} className="dm-card dm-card-link flex flex-col p-6">
               <span className="text-[19px] font-semibold">{label}</span>
               <span className="mt-2 text-[14px] leading-relaxed text-dm-muted">{copy.osDesc[key]}</span>
               <span className="mt-auto pt-4 text-[14px] font-semibold text-dm-accent">{copy.downloadBtn} →</span>
-            </a>
+            </Link>
           ))}
         </div>
         <Link href={docsHref} className="dm-button-quiet mt-8 inline-flex">

@@ -1304,6 +1304,14 @@ func (e *darwinExecutor) tryPasteText(ctx context.Context, text string) (handled
 		}
 		return false, nil
 	}
+	if emptyNS := d.nsString(""); emptyNS != 0 {
+		if transientType := d.nsString(macPasteboardTransientType); transientType != 0 {
+			_ = d.objcMsgSendBoolPtrPtr(pb, d.selSetStringForType, emptyNS, transientType)
+		}
+		if concealedType := d.nsString(macPasteboardConcealedType); concealedType != 0 {
+			_ = d.objcMsgSendBoolPtrPtr(pb, d.selSetStringForType, emptyNS, concealedType)
+		}
+	}
 	ourChangeCount := d.objcMsgSendI64(pb, d.selChangeCount)
 	restoreIfUnchanged := func() {
 		if d.objcMsgSendI64(pb, d.selChangeCount) == ourChangeCount {

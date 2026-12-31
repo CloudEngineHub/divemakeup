@@ -525,6 +525,10 @@ type UIConfig struct {
 	EmergencyStopHotkey           string           `json:"emergency_stop_hotkey,omitempty"`
 	CircleAskHotkey               string           `json:"circle_ask_hotkey,omitempty"`
 	CircleAskHotkeyDisabled       bool             `json:"circle_ask_hotkey_disabled,omitempty"`
+	DictationHotkey               string           `json:"dictation_hotkey,omitempty"`
+	DictationHotkeyDisabled       bool             `json:"dictation_hotkey_disabled,omitempty"`
+	DictationPolishMode           string           `json:"dictation_polish_mode,omitempty"`
+	Glossary                      []GlossaryEntry  `json:"glossary,omitempty"`
 	SpeculativeModelPrefill       bool             `json:"speculative_model_prefill,omitempty"`
 	MouseTakeoverMode             string           `json:"mouse_takeover_mode,omitempty"`
 	GentleMouseDeadZonePx         int              `json:"gentle_mouse_dead_zone_px,omitempty"`
@@ -657,6 +661,37 @@ func (u UIConfig) EffectiveCircleAskHotkey() string {
 		return ""
 	}
 	return DefaultCircleAskHotkey
+}
+
+// EffectiveDictationHotkey returns the configured dictation hotkey, "" when disabled
+// (or when an unset default collides with PTT/Emergency Stop/Circle-to-Ask),
+// or DefaultDictationHotkey.
+func (u UIConfig) EffectiveDictationHotkey() string {
+	if u.DictationHotkeyDisabled {
+		return ""
+	}
+	if s := strings.TrimSpace(u.DictationHotkey); s != "" {
+		return s
+	}
+	if HotkeysCollide(u.EffectiveTogglePTTHotkey(), DefaultDictationHotkey) ||
+		HotkeysCollide(u.EffectiveEmergencyStopHotkey(), DefaultDictationHotkey) {
+		return ""
+	}
+	if ca := u.EffectiveCircleAskHotkey(); ca != "" && HotkeysCollide(ca, DefaultDictationHotkey) {
+		return ""
+	}
+	return DefaultDictationHotkey
+}
+
+// EffectiveDictationPolishMode returns the normalized dictation polish mode
+// (defaulting unknown or empty values to DictationPolishSmartScene).
+func (u UIConfig) EffectiveDictationPolishMode() string {
+	return NormalizeDictationPolishMode(u.DictationPolishMode)
+}
+
+// EffectiveGlossary returns the normalized, bounded, deduplicated personal glossary.
+func (u UIConfig) EffectiveGlossary() []GlossaryEntry {
+	return NormalizeGlossary(u.Glossary)
 }
 
 // ProviderConfig selects the cloud, custom, or local sandbox simulator backend without ever storing raw API keys.
@@ -1067,6 +1102,7 @@ func (c Config) Clone() Config {
 	out.Budget.IdleSleepSeconds = cloneIntPtr(c.Budget.IdleSleepSeconds)
 	out.Budget.IdleTimeoutMinutes = cloneIntPtr(c.Budget.IdleTimeoutMinutes)
 	out.UI.EarconsEnabled = cloneBoolPtr(c.UI.EarconsEnabled)
+	out.UI.Glossary = slices.Clone(c.UI.Glossary)
 	return out
 }
 
@@ -1316,7 +1352,7 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("%w: unsupported action_feedback_motion %q", ErrInvalidConfig, c.UI.ActionFeedbackMotion)
 	}
-	if err := ValidateHotkeyTriple(c.UI.TogglePTTHotkey, c.UI.EmergencyStopHotkey, c.UI.CircleAskHotkey, c.UI.CircleAskHotkeyDisabled); err != nil {
+	if err := ValidateHotkeyQuadruple(c.UI.TogglePTTHotkey, c.UI.EmergencyStopHotkey, c.UI.EffectiveCircleAskHotkey(), c.UI.EffectiveDictationHotkey()); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	if c.UI.GentleMouseDeadZonePx < 0 || c.UI.GentleMouseDeadZonePx > MaxGentleMouseDeadZonePx {

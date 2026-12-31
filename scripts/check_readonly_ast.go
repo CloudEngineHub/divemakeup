@@ -342,24 +342,7 @@ func main() {
 			collectStringConsts(f, consts)
 			totalFiles++
 		}
-		bindings := newDualUseBindings()
-		if *mode == "readonly-ffi" {
-			for _, f := range parsed {
-				collectDualUseBindings(f, consts, bindings)
-			}
-		}
-		for _, f := range parsed {
-			switch *mode {
-			case "pure-core":
-				violations = append(violations, inspectPureCoreFile(fset, f, consts)...)
-			case "mygo-ui-allowlist":
-				violations = append(violations, inspectMyGoUIAllowlistFile(fset, f, consts, *store)...)
-			case "uiclient-readonly":
-				violations = append(violations, inspectUIClientReadOnlyFile(fset, f, consts)...)
-			default:
-				violations = append(violations, inspectReadOnlyFFIFile(fset, f, consts, bindings)...)
-			}
-		}
+		violations = append(violations, inspectPackage(fset, parsed, consts, *mode, *store)...)
 	}
 
 	if totalFiles == 0 {
@@ -503,6 +486,7 @@ type dualUseBindings struct {
 	internAtomProcs map[string]struct{}
 	getWinPropVars  map[string]struct{}
 	getWinPropProcs map[string]struct{}
+	spiProcVars     map[string]struct{}
 }
 
 func newDualUseBindings() *dualUseBindings {
@@ -511,7 +495,58 @@ func newDualUseBindings() *dualUseBindings {
 		internAtomProcs: make(map[string]struct{}),
 		getWinPropVars:  map[string]struct{}{"XGetWindowProperty": {}},
 		getWinPropProcs: make(map[string]struct{}),
+		spiProcVars:     make(map[string]struct{}),
 	}
+}
+
+func inspectPackage(fset *token.FileSet, files []*ast.File, consts map[string]string, mode string, store bool) []string {
+	bindings := newDualUseBindings()
+	for _, f := range files {
+		if mode == "readonly-ffi" {
+			collectDualUseBindings(f, consts, bindings)
+		} else {
+			collectSPIProcVars(f, consts, bindings.spiProcVars)
+		}
+	}
+	var violations []string
+	for _, f := range files {
+		switch mode {
+		case "pure-core":
+			violations = append(violations, inspectPureCoreFile(fset, f, consts, bindings.spiProcVars)...)
+		case "mygo-ui-allowlist":
+			violations = append(violations, inspectMyGoUIAllowlistFile(fset, f, consts, store, bindings.spiProcVars)...)
+		case "uiclient-readonly":
+			violations = append(violations, inspectUIClientReadOnlyFile(fset, f, consts, bindings.spiProcVars)...)
+		default:
+			violations = append(violations, inspectReadOnlyFFIFile(fset, f, consts, bindings)...)
+		}
+	}
+	return violations
+}
+
+func isSystemParametersInfoLookup(expr ast.Expr, consts map[string]string) bool {
+	sym, ok := matchFFILookupSymbol(expr, consts)
+	return ok && sym == "SystemParametersInfoW"
+}
+
+func collectSPIProcVars(f *ast.File, consts map[string]string, out map[string]struct{}) {
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.ValueSpec:
+			for i, name := range node.Names {
+				if i < len(node.Values) && isSystemParametersInfoLookup(node.Values[i], consts) {
+					out[name.Name] = struct{}{}
+				}
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range node.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && i < len(node.Rhs) && isSystemParametersInfoLookup(node.Rhs[i], consts) {
+					out[id.Name] = struct{}{}
+				}
+			}
+		}
+		return true
+	})
 }
 
 func extractAddrTargetName(expr ast.Expr) string {
@@ -572,6 +607,8 @@ func collectDualUseBindings(f *ast.File, consts map[string]string, b *dualUseBin
 						b.internAtomProcs[name.Name] = struct{}{}
 					case "XGetWindowProperty":
 						b.getWinPropProcs[name.Name] = struct{}{}
+					case "SystemParametersInfoW":
+						b.spiProcVars[name.Name] = struct{}{}
 					}
 				}
 			}
@@ -584,6 +621,8 @@ func collectDualUseBindings(f *ast.File, consts map[string]string, b *dualUseBin
 							b.internAtomProcs[id.Name] = struct{}{}
 						case "XGetWindowProperty":
 							b.getWinPropProcs[id.Name] = struct{}{}
+						case "SystemParametersInfoW":
+							b.spiProcVars[id.Name] = struct{}{}
 						}
 					}
 				}
@@ -735,7 +774,7 @@ func inspectReadOnlyFFIFile(fset *token.FileSet, f *ast.File, consts map[string]
 		return true
 	})
 
-	errs = append(errs, inspectFile(fset, f, consts)...)
+	errs = append(errs, inspectFile(fset, f, consts, bindings.spiProcVars)...)
 	return errs
 }
 
@@ -749,15 +788,14 @@ func callName(fun ast.Expr) string {
 	return ""
 }
 
-func inspectFile(fset *token.FileSet, f *ast.File, consts map[string]string) []string {
+func inspectFile(fset *token.FileSet, f *ast.File, consts map[string]string, spiProcVars map[string]struct{}) []string {
 	var errs []string
 	intConsts := make(map[string]int64)
 	collectIntConsts(f, intConsts)
 
-	// Collect any variables bound to SystemParametersInfoW so we can enforce that EVERY
-	// invocation passes ONLY the read-only constant SPI_GETSCREENSAVERRUNNING (0x0072) and fWinIni=0
-	// (Pi Shard A P1-3: prevents dual-use SystemParametersInfoW from ever performing SPI_SET_* writes).
-	spiProcVars := make(map[string]struct{})
+	// Enforce that EVERY variable bound to SystemParametersInfoW across the package is ONLY used
+	// directly as <ident>.Call(0x0072, ..., 0) (SPI_GETSCREENSAVERRUNNING, fWinIni=0) and NEVER
+	// escapes as a value, argument, return value, struct/map/slice element, method value, or rebind.
 	const spiGetScreensaverRunningVal = int64(0x0072)
 
 	// Allow only direct calls inside the two internal wrapper definitions (registerLibFuncSafe,
@@ -779,35 +817,28 @@ func inspectFile(fset *token.FileSet, f *ast.File, consts map[string]string) []s
 		"loadCFStringSymbol":  1,
 	}
 
-	// Track direct call-target nodes and helper definition names so aliasing an FFI lookup
-	// function or local helper (e.g. f := mod.NewProc or f := registerLibFuncSafe) is rejected.
+	// Track direct call-target nodes, helper definition names, and legal SystemParametersInfoW
+	// identifier sites (own declaration LHS or X of <ident>.Call(...)).
 	directCallFuns := make(map[ast.Node]struct{})
 	directCallIdents := make(map[*ast.Ident]struct{})
 	declFuncIdents := make(map[*ast.Ident]struct{})
-	isSystemParametersInfoLookup := func(expr ast.Expr) bool {
-		ce, ok := expr.(*ast.CallExpr)
-		if !ok {
-			return false
-		}
-		argIdx, tracked := ffiLookupArgIdx[callName(ce.Fun)]
-		if !tracked || argIdx >= len(ce.Args) {
-			return false
-		}
-		sym, ok := evalStringExpr(ce.Args[argIdx], consts)
-		return ok && sym == "SystemParametersInfoW"
-	}
+	allowedSPIIdents := make(map[*ast.Ident]struct{})
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.ValueSpec:
 			for i, name := range node.Names {
-				if i < len(node.Values) && isSystemParametersInfoLookup(node.Values[i]) {
-					spiProcVars[name.Name] = struct{}{}
+				if i < len(node.Values) {
+					if isSystemParametersInfoLookup(node.Values[i], consts) {
+						allowedSPIIdents[name] = struct{}{}
+					}
+				} else if _, isSPI := spiProcVars[name.Name]; isSPI {
+					allowedSPIIdents[name] = struct{}{}
 				}
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range node.Lhs {
-				if id, ok := lhs.(*ast.Ident); ok && i < len(node.Rhs) && isSystemParametersInfoLookup(node.Rhs[i]) {
-					spiProcVars[id.Name] = struct{}{}
+				if id, ok := lhs.(*ast.Ident); ok && i < len(node.Rhs) && isSystemParametersInfoLookup(node.Rhs[i], consts) {
+					allowedSPIIdents[id] = struct{}{}
 				}
 			}
 		case *ast.CallExpr:
@@ -817,6 +848,13 @@ func inspectFile(fset *token.FileSet, f *ast.File, consts map[string]string) []s
 				directCallIdents[fn] = struct{}{}
 			case *ast.SelectorExpr:
 				directCallIdents[fn.Sel] = struct{}{}
+				if fn.Sel.Name == "Call" {
+					if id, ok := fn.X.(*ast.Ident); ok {
+						if _, isSPI := spiProcVars[id.Name]; isSPI {
+							allowedSPIIdents[id] = struct{}{}
+						}
+					}
+				}
 			}
 		case *ast.FuncDecl:
 			declFuncIdents[node.Name] = struct{}{}
@@ -908,6 +946,12 @@ func inspectFile(fset *token.FileSet, f *ast.File, consts map[string]string) []s
 					errs = append(errs, fmt.Sprintf("%s: non-call reference/alias to FFI lookup %q is forbidden", pos, node.Name))
 				}
 			}
+			if _, isSPI := spiProcVars[node.Name]; isSPI {
+				if _, ok := allowedSPIIdents[node]; !ok {
+					pos := fset.Position(node.Pos())
+					errs = append(errs, fmt.Sprintf("%s: non-call reference/alias/escape of SystemParametersInfoW proc variable %q is forbidden", pos, node.Name))
+				}
+			}
 
 		case *ast.BasicLit:
 			if node.Kind == token.STRING {
@@ -933,7 +977,7 @@ func inspectFile(fset *token.FileSet, f *ast.File, consts map[string]string) []s
 					if _, isSPI := spiProcVars[id.Name]; isSPI {
 						validateSPICall(node.Pos(), node.Args)
 					}
-				} else if isSystemParametersInfoLookup(sel.X) {
+				} else if isSystemParametersInfoLookup(sel.X, consts) {
 					validateSPICall(node.Pos(), node.Args)
 				}
 			}
@@ -971,7 +1015,7 @@ func isForbiddenPureCoreImport(path string) bool {
 		strings.HasPrefix(path, "github.com/ebitengine/purego/")
 }
 
-func inspectPureCoreFile(fset *token.FileSet, f *ast.File, consts map[string]string) []string {
+func inspectPureCoreFile(fset *token.FileSet, f *ast.File, consts map[string]string, spiProcVars map[string]struct{}) []string {
 	var errs []string
 	for _, imp := range f.Imports {
 		path, err := strconv.Unquote(imp.Path.Value)
@@ -984,7 +1028,7 @@ func inspectPureCoreFile(fset *token.FileSet, f *ast.File, consts map[string]str
 		}
 	}
 	// Also forbid any write/injection symbol identifiers or string literals.
-	errs = append(errs, inspectFile(fset, f, consts)...)
+	errs = append(errs, inspectFile(fset, f, consts, spiProcVars)...)
 	return errs
 }
 
@@ -1017,7 +1061,7 @@ var forbiddenMyGoCapabilities = map[string]struct{}{
 	"Location":        {},
 }
 
-func inspectMyGoUIAllowlistFile(fset *token.FileSet, f *ast.File, consts map[string]string, store bool) []string {
+func inspectMyGoUIAllowlistFile(fset *token.FileSet, f *ast.File, consts map[string]string, store bool, spiProcVars map[string]struct{}) []string {
 	var errs []string
 	mygoAliases := make(map[string]string) // local package identifier -> import path
 
@@ -1105,7 +1149,7 @@ func inspectMyGoUIAllowlistFile(fset *token.FileSet, f *ast.File, consts map[str
 		return true
 	})
 
-	errs = append(errs, inspectFile(fset, f, consts)...)
+	errs = append(errs, inspectFile(fset, f, consts, spiProcVars)...)
 	return errs
 }
 
@@ -1144,7 +1188,7 @@ var forbiddenUIClientFSFuncs = map[string]struct{}{
 	"Link":      {},
 }
 
-func inspectUIClientReadOnlyFile(fset *token.FileSet, f *ast.File, consts map[string]string) []string {
+func inspectUIClientReadOnlyFile(fset *token.FileSet, f *ast.File, consts map[string]string, spiProcVars map[string]struct{}) []string {
 	var errs []string
 	ipcAliases := make(map[string]struct{})
 	osAliases := make(map[string]struct{})
@@ -1238,7 +1282,7 @@ func inspectUIClientReadOnlyFile(fset *token.FileSet, f *ast.File, consts map[st
 		}
 		return true
 	})
-	errs = append(errs, inspectFile(fset, f, consts)...)
+	errs = append(errs, inspectFile(fset, f, consts, spiProcVars)...)
 	return errs
 }
 
@@ -1541,6 +1585,54 @@ func runSelfTests() error {
 			wantFailure: false,
 		},
 		{
+			name:        "forbids_system_parameters_info_arg_escape",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); func sink(x any) {}; func f() { sink(spi) }`,
+			wantFailure: true,
+		},
+		{
+			name:        "forbids_system_parameters_info_return_escape",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); func f() any { return spi }`,
+			wantFailure: true,
+		},
+		{
+			name:        "forbids_system_parameters_info_alias_escape",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); func f() { x := spi; _ = x }`,
+			wantFailure: true,
+		},
+		{
+			name:        "forbids_system_parameters_info_struct_field_escape",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); type t struct{ p any }; func f() { _ = t{p: spi} }`,
+			wantFailure: true,
+		},
+		{
+			name:        "forbids_system_parameters_info_map_value_escape",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); func f() { _ = map[string]any{"k": spi} }`,
+			wantFailure: true,
+		},
+		{
+			name:        "forbids_system_parameters_info_slice_elem_escape",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); func f() { _ = []any{spi} }`,
+			wantFailure: true,
+		},
+		{
+			name:        "forbids_system_parameters_info_method_value_escape",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); func f() { fn := spi.Call; _ = fn }`,
+			wantFailure: true,
+		},
+		{
+			name:        "forbids_system_parameters_info_rebind",
+			mode:        "readonly-ffi",
+			src:         `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW"); var other any; func f() { spi = other }`,
+			wantFailure: true,
+		},
+		{
 			name:        "pkg_var_after_registerLibFuncSafe_rejected",
 			mode:        "readonly-ffi",
 			src:         `package p; func registerLibFuncSafe(a any, b uintptr, c string) error { return nil }; var dyn string; var bad = mod.NewProc(dyn)`,
@@ -1646,22 +1738,86 @@ func runSelfTests() error {
 		}
 		consts := make(map[string]string)
 		collectStringConsts(f, consts)
-		var violations []string
-		switch tc.mode {
-		case "pure-core":
-			violations = inspectPureCoreFile(fset, f, consts)
-		case "mygo-ui-allowlist":
-			violations = inspectMyGoUIAllowlistFile(fset, f, consts, tc.store)
-		case "uiclient-readonly":
-			violations = inspectUIClientReadOnlyFile(fset, f, consts)
-		default:
-			bindings := newDualUseBindings()
-			collectDualUseBindings(f, consts, bindings)
-			violations = inspectReadOnlyFFIFile(fset, f, consts, bindings)
-		}
+		violations := inspectPackage(fset, []*ast.File{f}, consts, tc.mode, tc.store)
 		failed := len(violations) > 0
 		if failed != tc.wantFailure {
 			return fmt.Errorf("fixture %s: got failed=%v (violations=%s), want %v",
+				tc.name, failed, strings.Join(violations, "; "), tc.wantFailure)
+		}
+	}
+
+	if err := runMultiFileSelfTests(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func runMultiFileSelfTests() error {
+	type fileFixture struct {
+		name string
+		src  string
+	}
+	cases := []struct {
+		name        string
+		mode        string
+		store       bool
+		files       []fileFixture
+		wantFailure bool
+	}{
+		{
+			name: "cross_file_spi_write_action_rejected",
+			mode: "readonly-ffi",
+			files: []fileFixture{
+				{name: "a.go", src: `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW")`},
+				{name: "b.go", src: `package p; func f() { _, _, _ = spi.Call(0x0014, 0, 0, 0) }`},
+			},
+			wantFailure: true,
+		},
+		{
+			name: "cross_file_spi_arg_escape_rejected",
+			mode: "readonly-ffi",
+			files: []fileFixture{
+				{name: "a.go", src: `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW")`},
+				{name: "b.go", src: `package p; func sink(x any) {}; func f() { sink(spi) }`},
+			},
+			wantFailure: true,
+		},
+		{
+			name: "cross_file_spi_return_escape_rejected",
+			mode: "readonly-ffi",
+			files: []fileFixture{
+				{name: "a.go", src: `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW")`},
+				{name: "b.go", src: `package p; func f() any { return spi }`},
+			},
+			wantFailure: true,
+		},
+		{
+			name: "cross_file_spi_readonly_allowed",
+			mode: "readonly-ffi",
+			files: []fileFixture{
+				{name: "a.go", src: `package p; import "syscall"; var u = syscall.NewLazyDLL("user32.dll"); var spi = u.NewProc("SystemParametersInfoW")`},
+				{name: "b.go", src: `package p; func f(ptr uintptr) { const spiGet = 0x0072; _, _, _ = spi.Call(spiGet, 0, ptr, 0) }`},
+			},
+			wantFailure: false,
+		},
+	}
+
+	for _, tc := range cases {
+		fset := token.NewFileSet()
+		parsed := make([]*ast.File, 0, len(tc.files))
+		consts := make(map[string]string)
+		for _, ff := range tc.files {
+			f, err := parser.ParseFile(fset, ff.name, ff.src, 0)
+			if err != nil {
+				return fmt.Errorf("parse multi-file fixture %s/%s: %w", tc.name, ff.name, err)
+			}
+			parsed = append(parsed, f)
+			collectStringConsts(f, consts)
+		}
+		violations := inspectPackage(fset, parsed, consts, tc.mode, tc.store)
+		failed := len(violations) > 0
+		if failed != tc.wantFailure {
+			return fmt.Errorf("multi-file fixture %s: got failed=%v (violations=%s), want %v",
 				tc.name, failed, strings.Join(violations, "; "), tc.wantFailure)
 		}
 	}

@@ -1,6 +1,6 @@
 import { SITE_LOCALE_META, type SiteLocale } from './site-locales';
 
-export type SiteActivePage = 'home' | 'skills' | 'privacy' | 'support';
+export type SiteActivePage = 'home' | 'download' | 'skills' | 'privacy' | 'support';
 
 export interface SiteNavCopy {
   nav: {
@@ -33,6 +33,8 @@ export function getDefaultLocaleHref(code: SiteLocale, activePage: SiteActivePag
   switch (activePage) {
     case 'home':
       return item.href;
+    case 'download':
+      return item.downloadHref;
     case 'skills':
       return item.skillsHref;
     case 'privacy':

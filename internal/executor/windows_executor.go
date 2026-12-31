@@ -107,6 +107,7 @@ var (
 	procEnumClipboardFormats       = modUser32.NewProc("EnumClipboardFormats")
 	procCountClipboardFormats      = modUser32.NewProc("CountClipboardFormats")
 	procGetClipboardSequenceNumber = modUser32.NewProc("GetClipboardSequenceNumber")
+	procRegisterClipboardFormatW   = modUser32.NewProc("RegisterClipboardFormatW")
 	procGlobalAlloc                = modKernel32.NewProc("GlobalAlloc")
 	procGlobalLock                 = modKernel32.NewProc("GlobalLock")
 	procGlobalUnlock               = modKernel32.NewProc("GlobalUnlock")
@@ -115,7 +116,29 @@ var (
 	procShellExecuteW              = modShell32.NewProc("ShellExecuteW")
 	winDpiInitOnce                 sync.Once
 	winQoSInitOnce                 sync.Once
+	winClipboardFmtOnce            sync.Once
+	winFmtExcludeMonitor           uint32
+	winFmtCanIncludeHistory        uint32
 )
+
+func ensureWinPrivacyClipboardFormats() (excludeMonitor, canIncludeHistory uint32) {
+	winClipboardFmtOnce.Do(func() {
+		if procRegisterClipboardFormatW.Find() != nil {
+			return
+		}
+		if p, err := windows.UTF16PtrFromString(winClipboardExcludeMonitorFormat); err == nil {
+			if r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(p))); r != 0 {
+				winFmtExcludeMonitor = uint32(r)
+			}
+		}
+		if p, err := windows.UTF16PtrFromString(winClipboardCanIncludeHistoryFormat); err == nil {
+			if r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(p))); r != 0 {
+				winFmtCanIncludeHistory = uint32(r)
+			}
+		}
+	})
+	return winFmtExcludeMonitor, winFmtCanIncludeHistory
+}
 
 // winMouseInput matches Win32 MOUSEINPUT on 64-bit Windows (windows/amd64 & windows/arm64).
 type winMouseInput struct {
@@ -907,16 +930,31 @@ func (e *windowsExecutor) ExecuteWithProgress(ctx context.Context, act domain.Ac
 		return domain.OutcomeSubmitted, broker.ExecProgress{}, nil
 
 	case domain.ActionText:
+		var checkPID uint32
+		if act.TargetPID > 0 {
+			checkPID = uint32(act.TargetPID)
+		}
 		if act.Text != "" && strings.TrimSpace(act.TargetWindowID) != "" {
 			hwnd, hErr := parseWindowsHWND(act.TargetWindowID)
 			if hErr != nil {
 				return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("windows text: %w", hErr)
 			}
+			var actualPID uint32
+			_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&actualPID)))
 			if act.TargetPID > 0 {
-				var actualPID uint32
-				_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&actualPID)))
 				if actualPID == 0 || actualPID != uint32(act.TargetPID) {
 					return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("windows text: hwnd pid mismatch (want=%d got=%d)", act.TargetPID, actualPID)
+				}
+			}
+			if actualPID > 0 {
+				checkPID = actualPID
+			}
+			if checkPID > 0 {
+				if blocked, targetRID, selfRID, pErr := probeWindowsHigherIntegrity(checkPID); pErr != nil || blocked {
+					if pErr != nil {
+						return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("%w (target_pid=%d probe_err=%v)", ErrTargetElevatedUIPI, checkPID, pErr)
+					}
+					return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("%w (target_pid=%d target_rid=0x%x self_rid=0x%x)", ErrTargetElevatedUIPI, checkPID, targetRID, selfRID)
 				}
 			}
 			fg, _, _ := procGetForegroundWindow.Call()
@@ -928,6 +966,22 @@ func (e *windowsExecutor) ExecuteWithProgress(ctx context.Context, act domain.Ac
 					return domain.OutcomeUnknown, broker.ExecProgress{ProgressUnconfirmed: true}, errors.New("windows uia: set_value timed out after commit; refusing physical fallback")
 				default:
 					return domain.OutcomeFailed, broker.ExecProgress{}, errors.New("windows text: target window is not foreground and UIA direct SetValue could not handle it")
+				}
+			}
+		} else if act.Text != "" {
+			if checkPID == 0 {
+				if fg, _, _ := procGetForegroundWindow.Call(); fg != 0 {
+					var fgPID uint32
+					_, _, _ = procGetWindowThreadProcessId.Call(fg, uintptr(unsafe.Pointer(&fgPID)))
+					checkPID = fgPID
+				}
+			}
+			if checkPID > 0 {
+				if blocked, targetRID, selfRID, pErr := probeWindowsHigherIntegrity(checkPID); pErr != nil || blocked {
+					if pErr != nil {
+						return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("%w (target_pid=%d probe_err=%v)", ErrTargetElevatedUIPI, checkPID, pErr)
+					}
+					return domain.OutcomeFailed, broker.ExecProgress{}, fmt.Errorf("%w (target_pid=%d target_rid=0x%x self_rid=0x%x)", ErrTargetElevatedUIPI, checkPID, targetRID, selfRID)
 				}
 			}
 		}
@@ -1204,7 +1258,30 @@ func readWinClipboardTextLocked() (text string, ok bool) {
 	return string(utf16.Decode(units[:n])), true
 }
 
-func writeWinClipboardTextLocked(text string) bool {
+func setWinClipboardDWORDLocked(fmtID uint32, val uint32) bool {
+	if fmtID == 0 {
+		return false
+	}
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, 4)
+	if hMem == 0 {
+		return false
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		_, _, _ = procGlobalFree.Call(hMem)
+		return false
+	}
+	*(*uint32)(unsafe.Pointer(ptr)) = val
+	_, _, _ = procGlobalUnlock.Call(hMem)
+	if r, _, _ := procSetClipboardData.Call(uintptr(fmtID), hMem); r == 0 {
+		_, _, _ = procGlobalFree.Call(hMem)
+		return false
+	}
+	// OS owns hMem after SetClipboardData succeeds.
+	return true
+}
+
+func writeWinClipboardTextLocked(text string, excludeFromHistory bool) bool {
 	u16 := utf16.Encode([]rune(text))
 	u16 = append(u16, 0)
 	byteLen := uintptr(len(u16) * 2)
@@ -1230,6 +1307,11 @@ func writeWinClipboardTextLocked(text string) bool {
 		return false
 	}
 	// OS owns hMem after SetClipboardData succeeds.
+	if excludeFromHistory {
+		excludeMonitorFmt, canIncludeHistoryFmt := ensureWinPrivacyClipboardFormats()
+		_ = setWinClipboardDWORDLocked(excludeMonitorFmt, 0)
+		_ = setWinClipboardDWORDLocked(canIncludeHistoryFmt, 0)
+	}
 	return true
 }
 
@@ -1245,7 +1327,7 @@ func restoreWinClipboardIfUnchanged(ctx context.Context, ourSeq uint32, hadPrior
 		return
 	}
 	if hadPrior {
-		_ = writeWinClipboardTextLocked(priorText)
+		_ = writeWinClipboardTextLocked(priorText, false)
 	} else {
 		_, _, _ = procEmptyClipboard.Call()
 	}
@@ -1300,9 +1382,9 @@ func (e *windowsExecutor) tryPasteText(ctx context.Context, text string, extra u
 		}
 	}
 
-	if !writeWinClipboardTextLocked(text) {
+	if !writeWinClipboardTextLocked(text, true) {
 		if hadPrior {
-			_ = writeWinClipboardTextLocked(priorText)
+			_ = writeWinClipboardTextLocked(priorText, false)
 		}
 		_, _, _ = procCloseClipboard.Call()
 		return false, nil

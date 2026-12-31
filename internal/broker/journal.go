@@ -23,13 +23,15 @@ var (
 
 // JournalEntry records one executed desktop action and its optional deterministic inverse action.
 type JournalEntry struct {
-	ActionID      string
-	Epoch         uint64
-	Kind          domain.ActionKind
-	Summary       string
-	Reversible    bool
-	InverseAction *domain.Action
-	RecordedAt    time.Time
+	ActionID            string
+	Epoch               uint64
+	Kind                domain.ActionKind
+	Summary             string
+	Reversible          bool
+	DictationSafeInsert bool
+	TargetRevision      uint64
+	InverseAction       *domain.Action
+	RecordedAt          time.Time
 }
 
 // ActionJournal maintains a bounded thread-safe LIFO stack of executed actions for safe reverse-order Undo.
@@ -292,11 +294,12 @@ func buildJournalEntry(
 ) JournalEntry {
 	act := proposal.Action
 	entry := JournalEntry{
-		ActionID:   proposal.ActionID,
-		Epoch:      proposal.Epoch,
-		Kind:       act.Kind,
-		Summary:    journalSummaryForAction(act),
-		RecordedAt: recordedAt,
+		ActionID:            proposal.ActionID,
+		Epoch:               proposal.Epoch,
+		Kind:                act.Kind,
+		Summary:             journalSummaryForAction(act),
+		DictationSafeInsert: proposal.DictationSafeInsert,
+		RecordedAt:          recordedAt,
 	}
 	if act.Irreversible || act.Hold {
 		return entry
@@ -305,6 +308,9 @@ func buildJournalEntry(
 		resolvedWin.IsSecureInput ||
 		resolvedWin.SensitiveApp ||
 		privacy.DefaultPolicy().ClassifyWindow(resolvedWin).HardFloor
+	if proposal.DictationSafeInsert && (act.Kind != domain.ActionText || privacy.DefaultPolicy().ClassifyWindow(resolvedWin).Matched) {
+		return entry
+	}
 	scrollWinID := strings.TrimSpace(act.TargetWindowID)
 	if scrollWinID == "" {
 		scrollWinID = strings.TrimSpace(resolvedWin.WindowID)

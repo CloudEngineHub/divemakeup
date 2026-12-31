@@ -295,6 +295,15 @@ func (a *DesktopApp) postWindowLockHint(msg string) {
 
 func (a *DesktopApp) applyLauncherLocalSTT(st uiclient.LauncherState) LocalSTTSnapshot {
 	a.setMCPLauncherPath(st.LauncherExePath)
+	registerActiveLauncherClientGetter(func() *uiclient.LauncherClient {
+		if a == nil {
+			return nil
+		}
+		a.ipcMu.Lock()
+		defer a.ipcMu.Unlock()
+		return a.launcherClient
+	})
+	a.syncWaveB2UIHooks()
 	snap := LocalSTTSnapshot{
 		Supported:         !buildflags.IsStoreBuild(),
 		LauncherConnected: true,
@@ -727,10 +736,136 @@ func (a *DesktopApp) retryLiveSessionWithDraftSync(ctx context.Context, focusSet
 	return a.Core.StartLiveSession(ctx)
 }
 
-func (a *DesktopApp) refreshMicDevicesAsync() {
-	if a == nil || a.opts.SmokeExit || a.Settings == nil {
+func (a *DesktopApp) syncWaveB2UIHooks() {
+	if a == nil || a.Dispatcher == nil {
 		return
 	}
+	curDev := ""
+	if a.Core != nil {
+		curDev = strings.TrimSpace(a.Core.Config().Audio.MicDeviceID)
+	}
+	if a.Onboarding != nil {
+		a.Dispatcher.Post(WindowRoleOnboarding, func() {
+			if a.Onboarding == nil {
+				return
+			}
+			if a.Onboarding.pkceBridge == nil && !buildflags.IsStoreBuild() {
+				a.Onboarding.pkceBridge = currentLauncherPKCEBridge
+			}
+			if a.Onboarding.OnRefreshMicDevices == nil {
+				a.Onboarding.OnRefreshMicDevices = func() { a.refreshMicDevicesAsync() }
+			}
+			if a.Onboarding.OnSelectMicDevice == nil {
+				a.Onboarding.OnSelectMicDevice = func(id string) { a.selectMicDeviceAsync(id) }
+			}
+			if a.Onboarding.OnTestMicrophone == nil {
+				a.Onboarding.OnTestMicrophone = func() { a.runMicTestAsync() }
+			}
+			if a.Onboarding.OnContinuePermsForCapability == nil && a.Core != nil {
+				a.Onboarding.OnContinuePermsForCapability = func(cap control.OnboardingCapability) {
+					step, ok, err := a.Core.CheckAndAdvanceOnboardingPermissionsForCapability(cap)
+					if err != nil {
+						a.Onboarding.StatusMessage.Set(waveB2Label(a.Onboarding.Lang.Get(), "onb_persist_err"))
+						return
+					}
+					if ok {
+						a.Onboarding.StatusMessage.Set("")
+						a.Onboarding.Step.Set(step)
+						return
+					}
+					if cap == control.CapabilityVoiceCard {
+						a.Onboarding.StatusMessage.Set(waveB2Label(a.Onboarding.Lang.Get(), "cap_mic_required"))
+						return
+					}
+					if a.Onboarding.OnContinuePerms != nil {
+						a.Onboarding.OnContinuePerms()
+					}
+				}
+			}
+			if a.Onboarding.MicDeviceID != nil && strings.TrimSpace(a.Onboarding.MicDeviceID.Peek()) == "" && curDev != "" {
+				a.Onboarding.MicDeviceID.Set(curDev)
+			}
+		})
+	}
+	if a.QuickInput != nil && a.QuickInput.QuickSettings != nil {
+		a.Dispatcher.Post(WindowRoleQuickInput, func() {
+			if a.QuickInput == nil || a.QuickInput.QuickSettings == nil {
+				return
+			}
+			qs := a.QuickInput.QuickSettings
+			if qs.OnRefreshMicDevices == nil {
+				qs.OnRefreshMicDevices = func() { a.refreshMicDevicesAsync() }
+			}
+			if qs.OnSelectMicDevice == nil {
+				qs.OnSelectMicDevice = func(id string) { a.selectMicDeviceAsync(id) }
+			}
+			if qs.MicDeviceID != nil && strings.TrimSpace(qs.MicDeviceID.Peek()) == "" && curDev != "" {
+				qs.MicDeviceID.Set(curDev)
+			}
+		})
+	}
+}
+
+func (a *DesktopApp) selectMicDeviceAsync(deviceID string) {
+	if a == nil {
+		return
+	}
+	clean := strings.TrimSpace(deviceID)
+	if clean != "" && config.IsForbiddenAudioDeviceID(clean) {
+		return
+	}
+	prev := ""
+	if a.Core != nil {
+		prev = strings.TrimSpace(a.Core.Config().Audio.MicDeviceID)
+	}
+	postID := func(id string) {
+		if a.Dispatcher == nil {
+			return
+		}
+		if a.Settings != nil {
+			a.Dispatcher.Post(WindowRoleSettings, func() {
+				if a.Settings != nil && a.Settings.MicDeviceID != nil && a.Settings.MicDeviceID.Peek() != id {
+					a.Settings.MicDeviceID.Set(id)
+				}
+			})
+		}
+		if a.Onboarding != nil {
+			a.Dispatcher.Post(WindowRoleOnboarding, func() {
+				if a.Onboarding != nil && a.Onboarding.MicDeviceID != nil && a.Onboarding.MicDeviceID.Peek() != id {
+					a.Onboarding.MicDeviceID.Set(id)
+				}
+			})
+		}
+		if a.QuickInput != nil && a.QuickInput.QuickSettings != nil {
+			a.Dispatcher.Post(WindowRoleQuickInput, func() {
+				if a.QuickInput != nil && a.QuickInput.QuickSettings != nil && a.QuickInput.QuickSettings.MicDeviceID != nil && a.QuickInput.QuickSettings.MicDeviceID.Peek() != id {
+					a.QuickInput.QuickSettings.MicDeviceID.Set(id)
+				}
+			})
+		}
+	}
+	go func() {
+		if a.Core != nil {
+			if err := a.Core.SetMicDeviceID(clean); err != nil {
+				if a.Logger != nil {
+					a.Logger.Warn("persist mic device id failed", "err", err)
+				}
+				postID(prev)
+				return
+			}
+		}
+		if a.micAdapter != nil {
+			a.micAdapter.SetDeviceID(clean)
+		}
+		postID(clean)
+	}()
+}
+
+func (a *DesktopApp) refreshMicDevicesAsync() {
+	if a == nil || a.opts.SmokeExit {
+		return
+	}
+	a.syncWaveB2UIHooks()
 	go func() {
 		mics, err := mygoadapter.ListMicrophones(nil)
 		if err != nil {
@@ -747,12 +882,30 @@ func (a *DesktopApp) refreshMicDevicesAsync() {
 			choices = append(choices, MicDeviceChoice{ID: m.ID, Name: m.Name})
 		}
 		if a.Dispatcher != nil {
-			a.Dispatcher.Post(WindowRoleSettings, func() {
-				if a.Settings != nil && a.Settings.MicDevices != nil {
-					cp := choices
-					a.Settings.MicDevices.Set(&cp)
-				}
-			})
+			if a.Settings != nil {
+				a.Dispatcher.Post(WindowRoleSettings, func() {
+					if a.Settings != nil && a.Settings.MicDevices != nil {
+						cp := choices
+						a.Settings.MicDevices.Set(&cp)
+					}
+				})
+			}
+			if a.Onboarding != nil {
+				a.Dispatcher.Post(WindowRoleOnboarding, func() {
+					if a.Onboarding != nil && a.Onboarding.MicDevices != nil {
+						cp := choices
+						a.Onboarding.MicDevices.Set(&cp)
+					}
+				})
+			}
+			if a.QuickInput != nil && a.QuickInput.QuickSettings != nil {
+				a.Dispatcher.Post(WindowRoleQuickInput, func() {
+					if a.QuickInput != nil && a.QuickInput.QuickSettings != nil && a.QuickInput.QuickSettings.MicDevices != nil {
+						cp := choices
+						a.QuickInput.QuickSettings.MicDevices.Set(&cp)
+					}
+				})
+			}
 		}
 	}()
 }
@@ -811,6 +964,27 @@ func (a *DesktopApp) runMicTestAsync() {
 				}
 			})
 		}
+		if a.Onboarding != nil {
+			a.Dispatcher.Post(WindowRoleOnboarding, func() {
+				if a.Onboarding == nil {
+					return
+				}
+				if a.Onboarding.MicTestRunning != nil {
+					a.Onboarding.MicTestRunning.Set(running)
+				}
+				if a.Onboarding.MicTestLevel != nil {
+					a.Onboarding.MicTestLevel.Set(level)
+				}
+				if updateMsg {
+					if a.Onboarding.MicTestStatus != nil {
+						a.Onboarding.MicTestStatus.Set(status)
+					}
+					if a.Onboarding.MicTestTone != nil {
+						a.Onboarding.MicTestTone.Set(tone)
+					}
+				}
+			})
+		}
 	}
 	devID := ""
 	if a.Core != nil {
@@ -841,24 +1015,10 @@ func (a *DesktopApp) runMicTestAsync() {
 				postState(true, float32(rms), "", "", false)
 			}
 		}
-		res, err := mygoadapter.ProbeMicrophoneLocal(ctx, targetID, mygoadapter.DefaultMicProbeDuration, nil, onLevel)
-		if err != nil && targetID != "" && !config.IsForbiddenAudioDeviceID(targetID) {
-			// Fallback to OS default microphone if the saved USB/Bluetooth mic was unplugged.
-			res, err = mygoadapter.ProbeMicrophoneLocal(ctx, "", mygoadapter.DefaultMicProbeDuration, nil, onLevel)
-		}
 		lang := a.currentLangSnapshot()
-		if err != nil {
-			postState(false, 0, v0715Label(lang, "mic_test_failed"), "err", true)
-			return
-		}
-		switch {
-		case res.Silent:
-			postState(false, float32(res.PeakRMS), v0715Label(lang, "mic_test_silent"), "warn", true)
-		case res.LowVolume:
-			postState(false, float32(res.PeakRMS), v0715Label(lang, "mic_test_low_volume"), "warn", true)
-		default:
-			postState(false, float32(res.PeakRMS), v0715Label(lang, "mic_test_ok"), "ok", true)
-		}
+		// Strictly probe targetID with zero silent fallback to the OS default microphone.
+		diag, _ := a.micAdapter.ProbeDeviceStrict(ctx, targetID, mygoadapter.DefaultMicProbeDuration, lang, onLevel)
+		postState(false, float32(diag.Result.PeakRMS), diag.Message, diag.Tone, true)
 	}(devID)
 }
 

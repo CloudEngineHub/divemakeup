@@ -286,3 +286,183 @@ func RunReadOnlyScreenVisionQA(
 	}
 	return replyText, nil
 }
+
+// RunReadOnlyTextCompletion sends a text-only completion request (e.g., voice dictation polish
+// or Copilot Notes summarization) through the configured read-only HTTP AI target using the
+// same endpoint policy, zero-key-leak cleanup, and thinking-block stripping as vision QA.
+func RunReadOnlyTextCompletion(
+	ctx context.Context,
+	cfg config.Config,
+	secrets config.SecretReader,
+	sysPrompt, userPrompt string,
+	maxTokens int,
+	httpClient *http.Client,
+) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmedUser := strings.TrimSpace(userPrompt)
+	if trimmedUser == "" {
+		return "", errors.New("readonly_text: empty prompt")
+	}
+	if maxTokens <= 0 || maxTokens > 2048 {
+		maxTokens = 512
+	}
+	target, ok := resolveReadOnlyQATarget(cfg, secrets)
+	if !ok {
+		return "", errAINotConnected
+	}
+	defer config.ZeroBytes(target.apiKey)
+
+	cleanBase, err := config.VerifyCustomHTTPEndpointWithPolicy(target.baseURL, cfg.Privacy.AllowLANPlaintextHTTP)
+	if err != nil {
+		return "", errors.New("readonly_text: endpoint rejected by policy")
+	}
+	cleanBase = strings.TrimRight(cleanBase, "/")
+	trimmedSys := strings.TrimSpace(sysPrompt)
+
+	var (
+		endpoint         string
+		bodyObj          map[string]any
+		thinkingInjected bool
+	)
+	switch {
+	case target.isGemini:
+		endpoint = fmt.Sprintf("%s/models/%s:generateContent", cleanBase, target.model)
+		bodyObj = map[string]any{
+			"contents": []map[string]any{
+				{
+					"role":  "user",
+					"parts": []map[string]any{{"text": trimmedUser}},
+				},
+			},
+			"generationConfig": map[string]any{
+				"maxOutputTokens": maxTokens,
+				"temperature":     0.2,
+			},
+		}
+		if trimmedSys != "" {
+			bodyObj["systemInstruction"] = map[string]any{
+				"parts": []map[string]any{{"text": trimmedSys}},
+			}
+		}
+	case target.protocol == config.CustomProtocolAnthropic:
+		if strings.HasSuffix(cleanBase, "/messages") {
+			endpoint = cleanBase
+		} else {
+			endpoint = cleanBase + "/messages"
+		}
+		bodyObj = map[string]any{
+			"model":       target.model,
+			"max_tokens":  maxTokens,
+			"temperature": 0.2,
+			"messages": []map[string]any{
+				{"role": "user", "content": trimmedUser},
+			},
+		}
+		if trimmedSys != "" {
+			bodyObj["system"] = trimmedSys
+		}
+	case target.protocol == config.CustomProtocolOpenAIResponses:
+		if strings.HasSuffix(cleanBase, "/responses") {
+			endpoint = cleanBase
+		} else {
+			endpoint = cleanBase + "/responses"
+		}
+		bodyObj = map[string]any{
+			"model":             target.model,
+			"max_output_tokens": maxTokens,
+			"temperature":       0.2,
+			"input": []map[string]any{
+				{
+					"role":    "user",
+					"content": []map[string]any{{"type": "input_text", "text": trimmedUser}},
+				},
+			},
+		}
+		if trimmedSys != "" {
+			bodyObj["instructions"] = trimmedSys
+		}
+	default:
+		if strings.HasSuffix(cleanBase, "/chat/completions") {
+			endpoint = cleanBase
+		} else {
+			endpoint = cleanBase + "/chat/completions"
+		}
+		msgs := make([]map[string]any, 0, 2)
+		if trimmedSys != "" {
+			msgs = append(msgs, map[string]any{"role": "system", "content": trimmedSys})
+		}
+		msgs = append(msgs, map[string]any{"role": "user", "content": trimmedUser})
+		bodyObj = map[string]any{
+			"model":       target.model,
+			"max_tokens":  maxTokens,
+			"temperature": 0.2,
+			"messages":    msgs,
+		}
+		thinkingInjected = config.ApplyDisableThinkingForModel(bodyObj, endpoint, target.model, cfg.LocalLLM)
+	}
+
+	cli := httpClient
+	if cli == nil {
+		cli = newVisionProbeHTTPClient()
+	}
+	send := func(obj map[string]any) (int, []byte, error) {
+		payload, mErr := json.Marshal(obj)
+		if mErr != nil {
+			return 0, nil, errors.New("readonly_text: request encode failed")
+		}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if rErr != nil {
+			return 0, nil, errors.New("readonly_text: request build failed")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if trimmedKey := bytes.TrimSpace(target.apiKey); len(trimmedKey) > 0 {
+			switch {
+			case target.isGemini:
+				req.Header.Set("x-goog-api-key", string(trimmedKey))
+			case target.protocol == config.CustomProtocolAnthropic:
+				req.Header.Set("x-api-key", string(trimmedKey))
+				req.Header.Set("anthropic-version", "2023-06-01")
+			default:
+				req.Header.Set("Authorization", "Bearer "+string(trimmedKey))
+			}
+		}
+		resp, dErr := cli.Do(req)
+		if dErr != nil {
+			if ctx.Err() != nil {
+				return 0, nil, ctx.Err()
+			}
+			return 0, nil, errors.New("readonly_text: request failed")
+		}
+		defer resp.Body.Close()
+		raw, ioErr := io.ReadAll(io.LimitReader(resp.Body, readOnlyVisionQAMaxResponseBytes+1))
+		if ioErr != nil || len(raw) > readOnlyVisionQAMaxResponseBytes {
+			return resp.StatusCode, nil, errors.New("readonly_text: response read failed")
+		}
+		return resp.StatusCode, raw, nil
+	}
+
+	statusCode, raw, err := send(bodyObj)
+	if err != nil {
+		return "", err
+	}
+	if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) &&
+		thinkingInjected && ctx.Err() == nil {
+		config.StripInjectedDisableThinkingPayload(bodyObj, !config.IsOpenCodeEndpoint(endpoint))
+		statusCode, raw, err = send(bodyObj)
+		if err != nil {
+			return "", err
+		}
+	}
+	if statusCode < 200 || statusCode >= 300 {
+		return "", fmt.Errorf("readonly_text: unexpected status %d", statusCode)
+	}
+
+	replyText := config.StripThinkBlocksOutsideQuotes(extractVisionProbeReplyText(raw))
+	replyText = strings.TrimSpace(replyText)
+	if replyText == "" {
+		return "", errors.New("readonly_text: empty reply")
+	}
+	return replyText, nil
+}

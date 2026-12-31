@@ -58,12 +58,18 @@ type DaemonConfig struct {
 	InProcessApprovalReady   bool
 }
 
+// NotesClearer removes persisted meeting notes on explicit user-confirmed data clear.
+type NotesClearer interface {
+	ClearAll() (int, error)
+}
+
 // Daemon hosts the sole trusted SafetyBroker alongside its authenticated local IPC server.
 type Daemon struct {
 	broker        *SafetyBroker
 	auth          *ipc.Authenticator
 	server        *ipc.Server
 	store         *store.Store
+	notesClearer  NotesClearer
 	allowedBinDir string
 	ticketDir     string
 
@@ -276,6 +282,13 @@ func (d *Daemon) Authenticator() *ipc.Authenticator { return d.auth }
 
 // Server returns the underlying AF_UNIX IPC server.
 func (d *Daemon) Server() *ipc.Server { return d.server }
+
+// SetNotesClearer installs the meeting-notes clearer invoked by user-confirmed MsgDataClear("meeting_notes").
+func (d *Daemon) SetNotesClearer(nc NotesClearer) {
+	d.mu.Lock()
+	d.notesClearer = nc
+	d.mu.Unlock()
+}
 
 // LauncherConnected reports whether the bootstrapped RoleLauncher has authenticated at least once (Codex P1-16).
 func (d *Daemon) LauncherConnected() bool { return d.launcherConnected.Load() }
@@ -789,9 +802,6 @@ func (d *Daemon) handleIPCInner(ctx context.Context, vp ipc.VerifiedPrincipal, m
 		if vp.Role != domain.RoleUI {
 			return nil, ipc.ErrForbiddenRole
 		}
-		if d.store == nil {
-			return nil, errors.New("broker: durable task store not configured")
-		}
 		var req ipc.DataClearRequest
 		if err := decodeStrictPayload(payload, &req); err != nil {
 			return nil, fmt.Errorf("broker: decode data clear request: %w", err)
@@ -799,7 +809,27 @@ func (d *Daemon) handleIPCInner(ctx context.Context, vp ipc.VerifiedPrincipal, m
 		if !req.UserConfirmed {
 			return nil, errors.New("broker: data clear requires explicit user confirmation")
 		}
-		scope := store.ClearScope(strings.TrimSpace(req.Scope))
+		scopeRaw := strings.TrimSpace(req.Scope)
+		if scopeRaw == "meeting_notes" {
+			d.mu.Lock()
+			nc := d.notesClearer
+			d.mu.Unlock()
+			if nc == nil {
+				return nil, errors.New("broker: meeting notes clearer not configured")
+			}
+			deleted, err := nc.ClearAll()
+			if err != nil {
+				return nil, errors.New("broker: failed to clear meeting notes")
+			}
+			return ipc.DataClearResponse{
+				Scope:        "meeting_notes",
+				DeletedCount: int64(deleted),
+			}, nil
+		}
+		if d.store == nil {
+			return nil, errors.New("broker: durable task store not configured")
+		}
+		scope := store.ClearScope(scopeRaw)
 		switch scope {
 		case store.ScopeSharedMemory, store.ScopePermanentMemory, store.ScopeTaskNotes, store.ScopeSessionHistory, store.ScopeLogs:
 		default:
@@ -1000,6 +1030,16 @@ func (d *Daemon) handleIPCInner(ctx context.Context, vp ipc.VerifiedPrincipal, m
 			d.onApprovalFocus(req.Focused)
 		}
 		return nil, nil
+
+	case ipc.MsgApprovalMarkShown:
+		if vp.Role != domain.RoleApproval {
+			return nil, ipc.ErrForbiddenRole
+		}
+		var req ipc.ApprovalMarkShownRequest
+		if err := decodeStrictPayload(payload, &req); err != nil {
+			return nil, fmt.Errorf("broker: decode approval mark shown: %w", err)
+		}
+		return d.broker.ProlongChallengeForApproval(vp, req)
 
 	case ipc.MsgApprovalDecision:
 		var req ipc.ApprovalDecisionPayload

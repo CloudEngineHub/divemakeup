@@ -24,7 +24,7 @@ const (
 	qsAccessIdleTrim = 128
 	// MaxCustomInstructionsRunes caps user-entered guidance instructions safely.
 	MaxCustomInstructionsRunes = 2000
-	defaultQuickSettingsVer    = "v0.11.2"
+	defaultQuickSettingsVer    = "v0.12.0"
 )
 
 // QuickSettingsPage identifies the active page inside the inline Quick Settings drawer.
@@ -98,10 +98,15 @@ type QuickSettingsState struct {
 	// Row 3: Voice & Sound
 	VoiceEnabled               *ui.Signal[bool]
 	MicPermissionOK            *ui.Signal[bool]
+	MicDeviceID                *ui.Signal[string]
+	MicDevices                 *ui.Signal[*[]MicDeviceChoice]
+	MicDeviceMenuOpen          *ui.Signal[bool]
 	MicTestRunning             *ui.Signal[bool]
 	MicTestLevel               *ui.Signal[float32]
 	MicTestStatus              *ui.Signal[string]
 	MicTestTone                *ui.Signal[string]
+	OnRefreshMicDevices        func()
+	OnSelectMicDevice          func(deviceID string)
 	OnTestMicrophone           func()
 	AutoListen                 *ui.Signal[bool]
 	SystemAudioEnabled         *ui.Signal[bool]
@@ -192,6 +197,9 @@ func NewQuickSettingsStateWithLang(langSig *ui.Signal[Language]) *QuickSettingsS
 		Skills:               ui.NewSignalFunc[[]QuickSettingsSkillItem](nil, slices.Equal),
 		VoiceEnabled:         ui.NewSignal(true),
 		MicPermissionOK:      ui.NewSignal(false),
+		MicDeviceID:          ui.NewSignal(""),
+		MicDevices:           ui.NewSignal[*[]MicDeviceChoice](nil),
+		MicDeviceMenuOpen:    ui.NewSignal(false),
 		MicTestRunning:       ui.NewSignal(false),
 		MicTestLevel:         ui.NewSignal(float32(0)),
 		MicTestStatus:        ui.NewSignal(""),
@@ -424,9 +432,9 @@ func QuickSettingsDesiredHeightWithConfirm(page QuickSettingsPage, masReadOnly b
 		return 370
 	case QSVoice:
 		if !buildflags.IsStoreBuild() {
-			return 344
+			return 396
 		}
-		return 310
+		return 362
 	case QSSafety:
 		if masReadOnly {
 			return 190
@@ -1114,6 +1122,105 @@ var (
 	)
 )
 
+// buildMicDeviceOptions returns sanitized microphone choices (filtering out system/loopback IDs).
+func buildMicDeviceOptions(lang Language, curDev string, listPtr *[]MicDeviceChoice) (codes []string, names map[string]string) {
+	curDev = strings.TrimSpace(curDev)
+	codes = []string{""}
+	names = map[string]string{"": v0715Label(lang, "mic_device_default")}
+	foundCur := curDev == ""
+	if listPtr != nil {
+		for _, d := range *listPtr {
+			id := strings.TrimSpace(d.ID)
+			if id == "" || config.IsForbiddenAudioDeviceID(id) {
+				continue
+			}
+			if _, exists := names[id]; exists {
+				continue
+			}
+			label := strings.TrimSpace(d.Name)
+			if label == "" {
+				label = id
+			}
+			codes = append(codes, id)
+			names[id] = label
+			if id == curDev {
+				foundCur = true
+			}
+		}
+	}
+	if !foundCur && curDev != "" {
+		codes = append(codes, curDev)
+		names[curDev] = strings.ReplaceAll(v0715Label(lang, "mic_device_unavailable_fmt"), "%s", curDev)
+	}
+	return codes, names
+}
+
+// renderMicDeviceMenu renders a solid-surface dropdown selector for physical/virtual microphones.
+func renderMicDeviceMenu(lang Language, devID *ui.Signal[string], devices *ui.Signal[*[]MicDeviceChoice], menuOpen *ui.Signal[bool], rad RadiusSpec, onSelect func(string), onRefresh func()) {
+	if devID == nil {
+		return
+	}
+	if menuOpen == nil {
+		menuOpen = ui.NewSignal(false)
+	}
+	curDev := strings.TrimSpace(devID.Get())
+	var listPtr *[]MicDeviceChoice
+	if devices != nil {
+		listPtr = devices.Get()
+	}
+	codes, names := buildMicDeviceOptions(lang, curDev, listPtr)
+	curLabel := names[curDev]
+	if curLabel == "" {
+		curLabel = curDev
+	}
+	ariaLbl := v0715Label(lang, "mic_device_label")
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+		ui.Text(ariaLbl).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.NoWrap(true))
+		ui.Spacer()
+		sel := ui.SelectBaseOpen(devID, menuOpen)
+		sel.Trigger.
+			Style(styleGhostPillBtn, s.Padding(s.Pad(2, 8)), s.Gap(4), s.Align(s.Center), s.Radius(rad.Button), s.MaxWidth(175)).
+			Label(ariaLbl + ": " + curLabel).
+			OnChange(func() {
+				next := strings.TrimSpace(devID.Peek())
+				if config.IsForbiddenAudioDeviceID(next) {
+					devID.Set("")
+					return
+				}
+				if onSelect != nil {
+					onSelect(next)
+				}
+			}).
+			Children(func() {
+				ui.Text(curLabel).Style(s.FontSize(CaptionFontSize), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0))
+				ui.Icon(qsChevronUpDown).Style(s.Width(12), s.Height(12), s.TextColor(tokInkMuted), s.NoShrink(true))
+			})
+		sel.Popup(func(panel ui.Element) {
+			panel.Style(qsMenuStyle, s.MaxWidth(240))
+			for _, code := range codes {
+				val := code
+				name := names[val]
+				sel.Item(val).Label(name).Style(qsOptionStyle).Children(func() {
+					ui.Box().Style(s.Width(14), s.NoShrink(true)).Children(func() {
+						if val == curDev {
+							ui.Icon(iconCheck).Style(s.Width(14), s.Height(14), s.TextColor(tokAccentInk))
+						}
+					})
+					ui.Text(name).Style(s.FontSize(12.5), s.TextColor(tokInkPrimary), s.SingleLine(true), s.Ellipsis("…"))
+				})
+			}
+		})
+		if onRefresh != nil {
+			refLbl := v0715Label(lang, "mic_refresh_btn")
+			ui.Row().Style(styleGhostPillBtn, s.Padding(s.Pad(4, 8)), s.Radius(rad.Button), s.NoShrink(true)).Label(refLbl).OnClick(func() {
+				onRefresh()
+			}).Children(func() {
+				ui.Icon(iconRefresh).Style(s.Width(12), s.Height(12), s.TextColor(tokInkSecondary))
+			})
+		}
+	})
+}
+
 func renderQSVoice(state *QuickSettingsState, rad RadiusSpec) {
 	lang := state.effectiveLang()
 	v := v070For(lang)
@@ -1143,6 +1250,10 @@ func renderQSVoice(state *QuickSettingsState, rad RadiusSpec) {
 				ui.Text(micLbl).Style(s.FontSize(14), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.Grow(1))
 				ui.Text(micStatus).Style(s.FontSize(CaptionFontSize), s.FontWeight(s.Semibold), s.TextColor(micColor))
 			})
+			// Mic input device selector
+			if state.MicDeviceID != nil {
+				renderMicDeviceMenu(lang, state.MicDeviceID, state.MicDevices, state.MicDeviceMenuOpen, rad, state.OnSelectMicDevice, state.OnRefreshMicDevices)
+			}
 			// Voice enabled toggle
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 				ui.Text(voiceLbl).Style(s.FontSize(14), s.FontWeight(s.Medium), s.TextColor(tokInkPrimary), s.Grow(1))

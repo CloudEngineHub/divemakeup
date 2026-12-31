@@ -199,17 +199,26 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 		if onModeChange != nil {
 			modeErr = onModeChange("read_only")
 		}
-		b.SetReadOnlyLocked(true)
+		if err := b.SetPolicyState(b.ApprovalTier(), true); err != nil {
+			b.SetReadOnlyLocked(true)
+			b.BumpPolicyRevision()
+		}
 		b.mu.Lock()
 		b.writeOwnerID = ""
 		b.writeOwnerRole = ""
 		b.writeOwnerInstGen = 0
 		b.writeOwnerDisconnecting = false
 		b.writeOwnerAutoScoped = false
+		b.sessionAllowedApps = nil
+		b.taskUserIntent = UserIntentFlags{}
 		b.leaseGen++
 		b.mu.Unlock()
+		timing := b.HandleTakeover(domain.RevokeModeSwitch, "switched to read-only in approval window")
 		if modeErr != nil {
 			return failApprovedWithCode(fmt.Sprintf("switched to read-only mode (persist failed: %v)", modeErr), domain.ErrCodeReadOnlyMode, 0, modeErr)
+		}
+		if timing.CleanupErr != nil {
+			return failApprovedWithCode(fmt.Sprintf("switched to read-only mode (cleanup failed: %v)", timing.CleanupErr), domain.ErrCodeReadOnlyMode, 0, timing.CleanupErr)
 		}
 		return failApprovedWithCode("switched to read-only mode in approval window", domain.ErrCodeReadOnlyMode, 0, nil)
 	}
@@ -292,6 +301,72 @@ func (b *SafetyBroker) SubmitApproval(ctx context.Context, approver ipc.Verified
 	}
 	b.ReleaseAutoScopedLeaseIfIdle(ch.principalID, ch.principalInstGen, ch.leaseGen)
 	return res, err
+}
+
+// ProlongChallengeForApproval applies at most one monotonic floor extension when the isolated
+// RoleApproval window actually becomes visible on screen. The extended deadline is never shorter
+// than the existing deadline and never exceeds proposal.Deadline or createdAt + 90s.
+func (b *SafetyBroker) ProlongChallengeForApproval(vp ipc.VerifiedPrincipal, req ipc.ApprovalMarkShownRequest) (ipc.ApprovalMarkShownResponse, error) {
+	if vp.PrincipalID == "" || vp.Role != domain.RoleApproval {
+		return ipc.ApprovalMarkShownResponse{}, ErrApprovalRoleRequired
+	}
+	if b.draining.Load() {
+		return ipc.ApprovalMarkShownResponse{}, ErrBrokerDraining
+	}
+	challengeID := strings.TrimSpace(req.ChallengeID)
+	if challengeID == "" || req.Epoch == 0 {
+		return ipc.ApprovalMarkShownResponse{}, ErrInvalidApproval
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.nowFn()
+	ch, ok := b.challenges[challengeID]
+	if !ok || ch.consumed || len(req.ChallengeNonce) != len(ch.challengeNonce) ||
+		subtle.ConstantTimeCompare([]byte(req.ChallengeNonce), []byte(ch.challengeNonce)) != 1 {
+		return ipc.ApprovalMarkShownResponse{}, ErrInvalidApproval
+	}
+	if req.Epoch != ch.epoch || !b.epochs.IsValid(ch.epoch) || ch.policyRevision != b.policyRevision.Load() {
+		return ipc.ApprovalMarkShownResponse{}, ErrInvalidApproval
+	}
+	if now.After(ch.expiresAt) {
+		return ipc.ApprovalMarkShownResponse{}, ErrInvalidApproval
+	}
+	rec, hasRec := b.actions[ch.actionID]
+	if !hasRec || rec.state != actionPending || rec.challengeID != ch.challengeID {
+		return ipc.ApprovalMarkShownResponse{}, ErrInvalidApproval
+	}
+	if ch.prolongedOnce {
+		return ipc.ApprovalMarkShownResponse{
+			ChallengeID:     ch.challengeID,
+			ExpiresAtUnixMs: ch.expiresAt.UTC().UnixMilli(),
+			Extended:        false,
+		}, nil
+	}
+
+	floor := now.Add(10 * time.Second)
+	absAnchor := ch.createdAt
+	if absAnchor.IsZero() {
+		absAnchor = now
+	}
+	absCap := absAnchor.Add(90 * time.Second)
+	if floor.After(absCap) {
+		floor = absCap
+	}
+	if !ch.proposalDeadline.IsZero() && floor.After(ch.proposalDeadline) {
+		floor = ch.proposalDeadline
+	}
+	extended := false
+	if floor.After(ch.expiresAt) {
+		ch.expiresAt = floor
+		extended = true
+		ch.prolongedOnce = true
+	}
+	return ipc.ApprovalMarkShownResponse{
+		ChallengeID:     ch.challengeID,
+		ExpiresAtUnixMs: ch.expiresAt.UTC().UnixMilli(),
+		Extended:        extended,
+	}, nil
 }
 
 // HasPendingChallenge reports whether an unconsumed, non-expired pending challenge exists
@@ -420,22 +495,24 @@ func (b *SafetyBroker) mintChallenge(
 	}
 
 	ch := &pendingChallenge{
-		challengeID:    hex.EncodeToString(idBytes),
-		challengeNonce: hex.EncodeToString(nonceBytes),
-		sessionID:      proposal.SessionID,
-		epoch:          proposal.Epoch,
-		leaseGen:       leaseGen,
-		principalID:    proposal.PrincipalID,
-		principalRole:  proposal.PrincipalRole,
-		actionID:       proposal.ActionID,
-		actionDigest:   digest,
-		policyRevision: policyRev,
-		effectiveRisk:  risk,
-		needsHand:      needsHand,
-		irreversible:   irreversible,
-		target:         target,
-		expiresAt:      expiresAt,
-		proposal:       cloneProposal(proposal),
+		challengeID:      hex.EncodeToString(idBytes),
+		challengeNonce:   hex.EncodeToString(nonceBytes),
+		sessionID:        proposal.SessionID,
+		epoch:            proposal.Epoch,
+		leaseGen:         leaseGen,
+		principalID:      proposal.PrincipalID,
+		principalRole:    proposal.PrincipalRole,
+		actionID:         proposal.ActionID,
+		actionDigest:     digest,
+		policyRevision:   policyRev,
+		effectiveRisk:    risk,
+		needsHand:        needsHand,
+		irreversible:     irreversible,
+		target:           target,
+		createdAt:        now,
+		proposalDeadline: proposal.Deadline,
+		expiresAt:        expiresAt,
+		proposal:         cloneProposal(proposal),
 	}
 
 	b.mu.Lock()

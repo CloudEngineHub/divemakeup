@@ -98,15 +98,15 @@ func TestV0110_SystemAudioToggleUIAndPersistence(t *testing.T) {
 		if hasQS {
 			t.Fatal("Store build MUST hide system audio toggle in QuickSettings")
 		}
-		if got := QuickSettingsDesiredHeightWithConfirm(QSVoice, true, false, false, false); got != 310 {
-			t.Fatalf("Store QSVoice height = %d, want 310", got)
+		if got := QuickSettingsDesiredHeightWithConfirm(QSVoice, true, false, false, false); got != 362 {
+			t.Fatalf("Store QSVoice height = %d, want 362", got)
 		}
 	} else {
 		if !hasQS {
 			t.Fatal("Direct build MUST render system audio toggle in QuickSettings")
 		}
-		if got := QuickSettingsDesiredHeightWithConfirm(QSVoice, false, false, false, false); got != 344 {
-			t.Fatalf("Direct QSVoice height = %d, want 344", got)
+		if got := QuickSettingsDesiredHeightWithConfirm(QSVoice, false, false, false, false); got != 396 {
+			t.Fatalf("Direct QSVoice height = %d, want 396", got)
 		}
 	}
 
@@ -323,8 +323,8 @@ func (f *fakeUILiveStream) Close() error {
 
 func TestV0110_Shard2_UIFixes(t *testing.T) {
 	// [P2-5] Version badge matches AppVersion.
-	if defaultQuickSettingsVer != "v0.11.2" {
-		t.Fatalf("defaultQuickSettingsVer = %q, want v0.11.2", defaultQuickSettingsVer)
+	if defaultQuickSettingsVer != "v0.12.0" {
+		t.Fatalf("defaultQuickSettingsVer = %q, want v0.12.0", defaultQuickSettingsVer)
 	}
 
 	// [P2-6] CloudConsentActive / summary derives from RequiredThirdPartyAIProviders(cfg),

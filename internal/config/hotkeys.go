@@ -15,6 +15,8 @@ const (
 	DefaultEmergencyStopHotkey = "CmdOrCtrl+Alt+Shift+E"
 	// DefaultCircleAskHotkey is the default global Circle-to-Ask red-ink accelerator.
 	DefaultCircleAskHotkey = "CmdOrCtrl+Shift+C"
+	// DefaultDictationHotkey is the default global dictation accelerator.
+	DefaultDictationHotkey = "CmdOrCtrl+Alt+Space"
 	// MaxGentleMouseDeadZonePx caps opt-in mouse jitter filtering to a tiny safe dead-zone (Codex P0-1).
 	MaxGentleMouseDeadZonePx = 24
 )
@@ -59,6 +61,10 @@ var reservedOSHotkeys = map[string]string{
 	"win+l":        "Windows Lock Screen",
 	"alt+tab":      "Windows App Switcher",
 	"alt+f4":       "Windows Close Window",
+	"alt+space":    "Windows Window Menu",
+	// NOTE: "alt+cmd+space" (macOS Finder Search Window) is intentionally omitted here
+	// because DetectHotkeyConflict is enforced as a hard validation error on expanded
+	// CmdOrCtrl variants, and DefaultDictationHotkey is "CmdOrCtrl+Alt+Space".
 }
 
 // ValidateHotkey validates accelerator syntax (at least one modifier + one non-empty primary key).
@@ -97,6 +103,9 @@ func canonicalizeHotkeyVariants(spec string) ([]string, error) {
 	key := strings.ToLower(strings.TrimSpace(parts[len(parts)-1]))
 	if key == "" || len(key) > 16 {
 		return nil, fmt.Errorf("%w: invalid primary key %q", ErrInvalidHotkeyFormat, key)
+	}
+	if _, isMod := hotkeyModAliases[key]; isMod {
+		return nil, fmt.Errorf("%w: primary key %q cannot be a modifier", ErrInvalidHotkeyFormat, key)
 	}
 	if alias, ok := hotkeyKeyAliases[key]; ok {
 		key = alias
@@ -242,30 +251,63 @@ func ValidateHotkeyTriple(togglePTT, emergencyStop, circleAsk string, circleAskD
 	if stop == "" {
 		stop = DefaultEmergencyStopHotkey
 	}
-	if err := ValidateHotkeyPair(ptt, stop); err != nil {
-		return err
-	}
-	if circleAskDisabled {
-		return nil
-	}
-	ca := strings.TrimSpace(circleAsk)
-	if ca == "" {
-		if HotkeysCollide(ptt, DefaultCircleAskHotkey) || HotkeysCollide(stop, DefaultCircleAskHotkey) {
-			return nil
+	ca := ""
+	if !circleAskDisabled {
+		ca = strings.TrimSpace(circleAsk)
+		if ca == "" && !HotkeysCollide(ptt, DefaultCircleAskHotkey) && !HotkeysCollide(stop, DefaultCircleAskHotkey) {
+			ca = DefaultCircleAskHotkey
 		}
-		ca = DefaultCircleAskHotkey
 	}
-	if err := ValidateHotkey(ca); err != nil {
+	return ValidateHotkeyQuadruple(ptt, stop, ca, "")
+}
+
+// ValidateHotkeyQuadruple validates TogglePTTHotkey, EmergencyStopHotkey, and optional
+// CircleAskHotkey / DictationHotkey (empty strings mean disabled/omitted) against syntax,
+// OS-reserved shortcuts, and all pairwise collisions.
+func ValidateHotkeyQuadruple(ptt, stop, circle, dictation string) error {
+	p := strings.TrimSpace(ptt)
+	s := strings.TrimSpace(stop)
+	if p == "" {
+		p = DefaultTogglePTTHotkey
+	}
+	if s == "" {
+		s = DefaultEmergencyStopHotkey
+	}
+	if err := ValidateHotkeyPair(p, s); err != nil {
 		return err
 	}
-	if conflict, owner := DetectHotkeyConflict(ca); conflict {
-		return fmt.Errorf("%w: circle-to-ask hotkey conflicts with %s", ErrInvalidHotkeyFormat, owner)
+	ca := strings.TrimSpace(circle)
+	if ca != "" {
+		if err := ValidateHotkey(ca); err != nil {
+			return err
+		}
+		if conflict, owner := DetectHotkeyConflict(ca); conflict {
+			return fmt.Errorf("%w: circle-to-ask hotkey conflicts with %s", ErrInvalidHotkeyFormat, owner)
+		}
+		if HotkeysCollide(p, ca) {
+			return fmt.Errorf("%w: circle-to-ask hotkey collides with toggle voice hotkey", ErrHotkeyCollision)
+		}
+		if HotkeysCollide(s, ca) {
+			return fmt.Errorf("%w: circle-to-ask hotkey collides with emergency stop hotkey", ErrHotkeyCollision)
+		}
 	}
-	if HotkeysCollide(ptt, ca) {
-		return fmt.Errorf("%w: circle-to-ask hotkey collides with toggle voice hotkey", ErrHotkeyCollision)
-	}
-	if HotkeysCollide(stop, ca) {
-		return fmt.Errorf("%w: circle-to-ask hotkey collides with emergency stop hotkey", ErrHotkeyCollision)
+	dk := strings.TrimSpace(dictation)
+	if dk != "" {
+		if err := ValidateHotkey(dk); err != nil {
+			return err
+		}
+		if conflict, owner := DetectHotkeyConflict(dk); conflict {
+			return fmt.Errorf("%w: dictation hotkey conflicts with %s", ErrInvalidHotkeyFormat, owner)
+		}
+		if HotkeysCollide(p, dk) {
+			return fmt.Errorf("%w: dictation hotkey collides with toggle voice hotkey", ErrHotkeyCollision)
+		}
+		if HotkeysCollide(s, dk) {
+			return fmt.Errorf("%w: dictation hotkey collides with emergency stop hotkey", ErrHotkeyCollision)
+		}
+		if ca != "" && HotkeysCollide(ca, dk) {
+			return fmt.Errorf("%w: dictation hotkey collides with circle-to-ask hotkey", ErrHotkeyCollision)
+		}
 	}
 	return nil
 }

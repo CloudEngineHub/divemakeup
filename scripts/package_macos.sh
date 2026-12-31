@@ -195,6 +195,10 @@ CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" "$GO" build \
 chmod 0755 "${MACOS_DIR}/dive-launcher"
 
 NOTARIZED=0
+APP_SIGNED=0
+APP_NOTARIZED=0
+DMG_SIGNED=0
+DMG_NOTARIZED=0
 # Strict bottom-up codesign on macOS (NEVER codesign --deep!) with per-binary least-privilege entitlements (Codex 7.2).
 if [[ "$IS_DARWIN" -eq 1 ]]; then
   ENT_DIVE="${ROOT_DIR}/packaging/macos/entitlements.plist"
@@ -234,6 +238,9 @@ if [[ "$IS_DARWIN" -eq 1 ]]; then
   echo "  -> Verifying strict bottom-up code signatures"
   codesign --verify --strict --verbose=2 "${MACOS_DIR}/dive-launcher"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+  if [[ "$SIGNED_DEV_ID" -eq 1 ]]; then
+    APP_SIGNED=1
+  fi
 
   # Notarize & staple DiveMakeup.app BEFORE creating .app.tar.gz so standalone tarballs carry stapled tickets (Codex 7.2 P1).
   if [[ "$SIGNED_DEV_ID" -eq 1 ]]; then
@@ -257,6 +264,7 @@ if [[ "$IS_DARWIN" -eq 1 ]]; then
       echo "  -> Verifying Gatekeeper assessment for DiveMakeup.app (spctl)"
       spctl -a -vvv -t exec "$APP_DIR"
       NOTARIZED=1
+      APP_NOTARIZED=1
     elif [[ "$REQUIRE_NOTARIZATION" == "1" ]]; then
       echo "FAIL: REQUIRE_NOTARIZATION=1 but Apple notarization credentials are missing" >&2
       exit 1
@@ -306,12 +314,14 @@ if [[ "$IS_DARWIN" -eq 1 ]] && command -v hdiutil >/dev/null 2>&1; then
   if [[ "$SIGNED_DEV_ID" -eq 1 ]]; then
     run_codesign --force --timestamp --sign "$SIGNING_ID" "$DMG_PATH"
     codesign --verify --strict --verbose=2 "$DMG_PATH"
-    if [[ "$NOTARIZED" -eq 1 ]]; then
+    DMG_SIGNED=1
+    if [[ "$APP_NOTARIZED" -eq 1 ]]; then
       submit_notary "$DMG_PATH" "dmg"
       xcrun stapler staple "$DMG_PATH"
       xcrun stapler validate "$DMG_PATH"
       echo "  -> Verifying Gatekeeper assessment for DMG (spctl)"
       spctl -a -vvv -t open --context context:primary-signature "$DMG_PATH"
+      DMG_NOTARIZED=1
     fi
   fi
   echo "  -> Wrote ${DMG_PATH}"
@@ -334,3 +344,63 @@ SUM_FILE="${OUT_ABS}/${SUM_NAME}"
 )
 echo "  -> Wrote ${SUM_FILE}"
 cat "$SUM_FILE"
+
+META_NAME="release-meta-darwin-${ARCH}${FLAVOR_SUFFIX}.json"
+META_FILE="${OUT_ABS}/${META_NAME}"
+python3 - "$OUT_ABS" "$META_FILE" "$VERSION" "$ARCH" "$BUNDLE_MODE" "$APP_SIGNED" "$APP_NOTARIZED" "$DMG_SIGNED" "$DMG_NOTARIZED" "${ARTIFACTS[@]}" <<'PY'
+import hashlib, json, os, sys
+
+out_abs, meta_file, version, arch, bundle_mode = sys.argv[1:6]
+app_signed = sys.argv[6] == "1"
+app_notarized = sys.argv[7] == "1"
+dmg_signed = sys.argv[8] == "1"
+dmg_notarized = sys.argv[9] == "1"
+artifacts = sys.argv[10:]
+has_dmg = any(a.endswith(".dmg") for a in artifacts)
+
+records = []
+for name in artifacts:
+    path = os.path.join(out_abs, name)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    size_bytes = os.path.getsize(path)
+    if name.endswith(".dmg"):
+        fmt = "dmg"
+        artifact_signed = dmg_signed
+        payload_signed = app_signed
+        notarized = dmg_notarized
+        primary = (bundle_mode == "thin")
+    elif name.endswith(".app.tar.gz"):
+        fmt = "app-tar-gz"
+        artifact_signed = app_signed
+        payload_signed = app_signed
+        notarized = app_notarized
+        primary = (bundle_mode == "thin" and not has_dmg)
+    else:
+        raise SystemExit(f"FAIL: unexpected macOS artifact name: {name}")
+    records.append({
+        "filename": name,
+        "format": fmt,
+        "sha256": h.hexdigest(),
+        "size_bytes": size_bytes,
+        "artifact_signed": artifact_signed,
+        "payload_signed": payload_signed,
+        "notarized": notarized,
+        "primary": primary,
+    })
+
+doc = {
+    "schema_version": 1,
+    "os": "darwin",
+    "arch": arch,
+    "bundle_mode": bundle_mode,
+    "version": version,
+    "artifacts": records,
+}
+with open(meta_file, "w", encoding="utf-8", newline="\n") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+PY
+echo "  -> Wrote ${META_FILE}"

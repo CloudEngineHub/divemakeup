@@ -240,6 +240,7 @@ type PlanRequest struct {
 	AdvisoryHint     string                                      // Optional non-authoritative harness advisory (e.g. unchanged screen after verified step).
 	SkillGuidance    string                                      // Optional bounded (<=800 rune) non-authoritative built-in starter skill reference steps.
 	OmitScreenshot   bool                                        // When true (e.g. inline schema-repair retry), planners MUST omit screenshots.
+	RequireTools     bool                                        // When true, CooldownRouter skips fallback routes with CapabilitiesKnown && !Capabilities.Tools.
 	OnStreamPreHover func(kind string, x, y float64, elemID int) // Optional read-only anticipation callback invoked at most once per turn mid-stream.
 }
 
@@ -251,13 +252,16 @@ type PlanDecision struct {
 	WorkingMemory    string // Optional concise sanitized scratchpad preserved across compactions.
 	RecallStep       int    // Optional 1-based prior step number to recall its archived screenshot read-only.
 	ClarifyQuestion  string
-	Refused          bool            // Set when planner refuses BEFORE any OS action is submitted.
-	InspectROI       *domain.Rect    // Optional read-only 2x zoom inspect request (zero OS write; v0.5.3).
-	Action           *domain.Action  // First action (always populated for backward compatibility when Actions is non-empty).
-	TargetElementID  int             // Optional 1-based AX element_id for Action.
-	Actions          []domain.Action // Optional 1..4 micro-batch actions (capped at MaxBatchActions).
-	ActionElementIDs []int           // Optional 1-based AX element_ids aligned with Actions.
-	ExtraContent     json.RawMessage // Preserved vendor-specific extension metadata (e.g. Google thought_signature).
+	Refused          bool             // Set when planner refuses BEFORE any OS action is submitted.
+	InspectROI       *domain.Rect     // Optional read-only 2x zoom inspect request (zero OS write; v0.5.3).
+	Action           *domain.Action   // First action (always populated for backward compatibility when Actions is non-empty).
+	TargetElementID  int              // Optional 1-based AX element_id for Action.
+	Actions          []domain.Action  // Optional 1..4 micro-batch actions (capped at MaxBatchActions).
+	ActionElementIDs []int            // Optional 1-based AX element_ids aligned with Actions.
+	ExtraContent     json.RawMessage  // Preserved vendor-specific extension metadata (e.g. Google thought_signature).
+	FallbackUsed     bool             // True when CooldownRouter served this decision via a fallback route.
+	ActualModel      string           // Effective model ID that served this decision.
+	ActualTarget     PlannerTargetKey // Effective normalized target key that served this decision.
 }
 
 // Planner generates the next discrete desktop action or completion signal from an observation.

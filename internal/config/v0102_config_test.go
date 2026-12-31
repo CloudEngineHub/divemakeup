@@ -160,3 +160,82 @@ func TestV0102LegacyHotkeyUpgradeMigration(t *testing.T) {
 		t.Fatalf("ParseStoreJSON with explicit colliding circle_ask_hotkey = %v, want ErrInvalidConfig wrapping ErrHotkeyCollision", err)
 	}
 }
+
+func TestWaveA3HotkeyQuadrupleAndDictationDefaults(t *testing.T) {
+	cfg := DefaultConfig()
+	if DefaultDictationHotkey != "CmdOrCtrl+Alt+Space" {
+		t.Fatalf("DefaultDictationHotkey = %q, want CmdOrCtrl+Alt+Space", DefaultDictationHotkey)
+	}
+	if got := cfg.UI.EffectiveDictationHotkey(); got != DefaultDictationHotkey {
+		t.Fatalf("EffectiveDictationHotkey() = %q, want %q", got, DefaultDictationHotkey)
+	}
+	if err := ValidateHotkeyQuadruple(DefaultTogglePTTHotkey, DefaultEmergencyStopHotkey, DefaultCircleAskHotkey, DefaultDictationHotkey); err != nil {
+		t.Fatalf("default quadruple should be valid: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultConfig().Validate() failed: %v", err)
+	}
+
+	// Windows Window Menu reserved shortcut is detected and rejected.
+	if conflict, owner := DetectHotkeyConflict("Alt+Space"); !conflict || owner == "" {
+		t.Fatalf("expected Alt+Space conflict, got conflict=%v owner=%q", conflict, owner)
+	}
+	if err := ValidateHotkeyQuadruple(DefaultTogglePTTHotkey, DefaultEmergencyStopHotkey, DefaultCircleAskHotkey, "Alt+Space"); !errors.Is(err, ErrInvalidHotkeyFormat) {
+		t.Fatalf("expected ErrInvalidHotkeyFormat for Alt+Space, got %v", err)
+	}
+
+	// All new dictation pairwise collisions rejected.
+	if err := ValidateHotkeyQuadruple(DefaultTogglePTTHotkey, DefaultEmergencyStopHotkey, DefaultCircleAskHotkey, DefaultTogglePTTHotkey); !errors.Is(err, ErrHotkeyCollision) {
+		t.Fatalf("expected PTT/Dictation collision, got %v", err)
+	}
+	if err := ValidateHotkeyQuadruple(DefaultTogglePTTHotkey, DefaultEmergencyStopHotkey, DefaultCircleAskHotkey, DefaultEmergencyStopHotkey); !errors.Is(err, ErrHotkeyCollision) {
+		t.Fatalf("expected Stop/Dictation collision, got %v", err)
+	}
+	if err := ValidateHotkeyQuadruple(DefaultTogglePTTHotkey, DefaultEmergencyStopHotkey, DefaultCircleAskHotkey, DefaultCircleAskHotkey); !errors.Is(err, ErrHotkeyCollision) {
+		t.Fatalf("expected Circle/Dictation collision, got %v", err)
+	}
+	if err := ValidateHotkeyQuadruple(DefaultTogglePTTHotkey, DefaultEmergencyStopHotkey, DefaultCircleAskHotkey, "Ctrl+Alt+Space"); err != nil {
+		t.Fatalf("unexpected error for non-colliding Ctrl+Alt+Space: %v", err)
+	}
+	if err := ValidateHotkeyQuadruple("CmdOrCtrl+Alt+Space", DefaultEmergencyStopHotkey, DefaultCircleAskHotkey, "Ctrl+Alt+Space"); !errors.Is(err, ErrHotkeyCollision) {
+		t.Fatalf("expected alias PTT/Dictation collision, got %v", err)
+	}
+
+	// Disabled & unset collision auto-disable behavior.
+	ui := cfg.UI
+	ui.DictationHotkey = "  CmdOrCtrl+Alt+D  "
+	if got := ui.EffectiveDictationHotkey(); got != "CmdOrCtrl+Alt+D" {
+		t.Fatalf("trimmed EffectiveDictationHotkey() = %q", got)
+	}
+	ui.DictationHotkeyDisabled = true
+	if got := ui.EffectiveDictationHotkey(); got != "" {
+		t.Fatalf("disabled EffectiveDictationHotkey() = %q, want empty", got)
+	}
+	legacy := DefaultConfig()
+	legacy.UI.TogglePTTHotkey = DefaultDictationHotkey
+	if got := legacy.UI.EffectiveDictationHotkey(); got != "" {
+		t.Fatalf("expected unset colliding dictation hotkey auto-disabled, got %q", got)
+	}
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("legacy config colliding with new default dictation hotkey should validate: %v", err)
+	}
+	legacy.UI.DictationHotkey = DefaultDictationHotkey
+	if err := legacy.Validate(); !errors.Is(err, ErrHotkeyCollision) {
+		t.Fatalf("explicit colliding dictation hotkey must fail, got %v", err)
+	}
+
+	// Clone deep-copies UI.Glossary and unknown DictationPolishMode does not fail Validate.
+	cfg.UI.DictationPolishMode = "future_unknown_mode"
+	cfg.UI.Glossary = []GlossaryEntry{{Spoken: "go lang", Canonical: "Golang"}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unknown DictationPolishMode must not break Validate: %v", err)
+	}
+	if got := cfg.UI.EffectiveDictationPolishMode(); got != DictationPolishSmartScene {
+		t.Fatalf("EffectiveDictationPolishMode() = %q, want %q", got, DictationPolishSmartScene)
+	}
+	cloned := cfg.Clone()
+	cloned.UI.Glossary[0].Canonical = "Mutated"
+	if cfg.UI.Glossary[0].Canonical != "Golang" {
+		t.Fatal("Config.Clone() did not deep-copy UI.Glossary")
+	}
+}

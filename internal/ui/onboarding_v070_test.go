@@ -2,10 +2,12 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"image"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
 
+	mygoadapter "github.com/web-casa/divemakeup/internal/adapters/mygo"
 	"github.com/web-casa/divemakeup/internal/buildflags"
 	"github.com/web-casa/divemakeup/internal/config"
 	"github.com/web-casa/divemakeup/internal/control"
@@ -1004,16 +1007,16 @@ func TestOnboardingV070_All8LocalesRenderedAndClean(t *testing.T) {
 
 func TestOnboardingV070_GaugeOrderFullHeightRailFooterPinAndVersion(t *testing.T) {
 	mygoui.TakeTurn(t)
-	if AppVersion != "0.11.2" {
-		t.Fatalf("expected AppVersion='0.11.2', got %q", AppVersion)
+	if AppVersion != "0.12.0" {
+		t.Fatalf("expected AppVersion='0.12.0', got %q", AppVersion)
 	}
 
-	// Gauge index order MUST match OnboardingMachine progression monotonically.
+	// Gauge index order MUST match v2 OnboardingMachine progression monotonically.
 	steps := []control.OnboardingStep{
 		control.OnboardingStepWelcome,
+		control.OnboardingStepConnectAI,
 		control.OnboardingStepPermissions,
-		control.OnboardingStepProviderSetup,
-		control.OnboardingStepPractice,
+		control.OnboardingStepLiveTry,
 		control.OnboardingStepComplete,
 	}
 	for i, step := range steps {
@@ -1028,6 +1031,7 @@ func TestOnboardingV070_GaugeOrderFullHeightRailFooterPinAndVersion(t *testing.T
 		Microphone:      "not_determined",
 	})
 	st.showFinderRevealForTest = true
+	st.disableAutoDiscovery = true
 	tt := mygoui.NewTester(func() { RenderOnboarding(st) }, 720, 620)
 	defer tt.Close()
 
@@ -1036,9 +1040,9 @@ func TestOnboardingV070_GaugeOrderFullHeightRailFooterPinAndVersion(t *testing.T
 		cta  string
 	}{
 		{control.OnboardingStepWelcome, copyFor(LangEN).OnbStartBtn},
+		{control.OnboardingStepConnectAI, v070For(LangEN).OnbCTAMultiPlatform},
 		{control.OnboardingStepPermissions, copyFor(LangEN).OnbNextBtn},
-		{control.OnboardingStepProviderSetup, v070For(LangEN).OnbCTAMultiPlatform},
-		{control.OnboardingStepPractice, copyFor(LangEN).OnbFinishBtn},
+		{control.OnboardingStepLiveTry, copyFor(LangEN).OnbFinishBtn},
 		{control.OnboardingStepComplete, copyFor(LangEN).OnbFinishBtn},
 	}
 	for _, tc := range stepCTAs {
@@ -1064,15 +1068,15 @@ func TestOnboardingV070_GaugeOrderFullHeightRailFooterPinAndVersion(t *testing.T
 				tc.step, tc.cta, ctaRect.Y, ctaRect.H, bottom)
 		}
 		if tc.step == control.OnboardingStepWelcome {
-			pR, ok1 := tt.Find(v090Label(LangEN, "onb_route_2"))
-			cR, ok2 := tt.Find(v090Label(LangEN, "onb_route_1"))
+			cR, ok1 := tt.Find(v090Label(LangEN, "onb_route_1"))
+			pR, ok2 := tt.Find(v090Label(LangEN, "onb_route_2"))
 			tR, ok3 := tt.Find(v090Label(LangEN, "onb_route_3"))
 			if !ok1 || !ok2 || !ok3 {
 				t.Fatalf("missing 3 horizontal Wayfinding route stops: %v %v %v", ok1, ok2, ok3)
 			}
-			if !(pR.X < cR.X && cR.X < tR.X) {
-				t.Fatalf("route stops horizontal order wrong: perms=%.1f connect=%.1f try=%.1f",
-					pR.X, cR.X, tR.X)
+			if !(cR.X < pR.X && pR.X < tR.X) {
+				t.Fatalf("route stops horizontal order wrong (want Connect AI -> Permissions -> Try one): connect=%.1f perms=%.1f try=%.1f",
+					cR.X, pR.X, tR.X)
 			}
 		}
 	}
@@ -1435,5 +1439,481 @@ func TestOnboardingSea_BandPerStepAndStillUnderReduceMotion(t *testing.T) {
 		if diff := pixelDiffRatio(first, later, image.Rectangle{}, 8); diff != 0 {
 			t.Fatalf("%s: the page moves under Reduce Motion (diff=%.5f)", step, diff)
 		}
+	}
+}
+
+func TestWaveB2_OnboardingV2OrderAndFallbacks(t *testing.T) {
+	mygoui.TakeTurn(t)
+	if onboardingWayfindingStep(control.OnboardingStepWelcome) != 0 ||
+		onboardingWayfindingStep(control.OnboardingStepConnectAI) != 0 ||
+		onboardingWayfindingStep(control.OnboardingStepPermissions) != 1 ||
+		onboardingWayfindingStep(control.OnboardingStepLiveTry) != 2 ||
+		onboardingWayfindingStep(control.OnboardingStepComplete) != 3 {
+		t.Fatal("onboardingWayfindingStep does not match v2 order")
+	}
+
+	st := NewOnboardingUIState(mygoui.NewSignal(LangEN), control.OnboardingState{Step: control.OnboardingStepWelcome}, control.PermissionSnapshot{})
+	st.disableAutoDiscovery = true
+	tt := mygoui.NewTester(func() { RenderOnboarding(st) }, 720, 620)
+	defer tt.Close()
+	tt.Frame()
+
+	// Welcome CTA without OnStart advances directly to ConnectAI (v2).
+	if err := tt.Click(copyFor(LangEN).OnbStartBtn); err != nil {
+		t.Fatalf("click Start on Welcome: %v", err)
+	}
+	tt.Frame()
+	if st.Step.Get() != control.OnboardingStepConnectAI {
+		t.Fatalf("Welcome fallback went to %q, want %q", st.Step.Get(), control.OnboardingStepConnectAI)
+	}
+
+	// Complete Reset without OnResetGuide returns to ConnectAI (v2).
+	st.Step.Set(control.OnboardingStepComplete)
+	tt.Frame()
+	if err := tt.Click(copyFor(LangEN).OnbResetGuideBtn); err != nil {
+		t.Fatalf("click Reset on Complete: %v", err)
+	}
+	tt.Frame()
+	if st.Step.Get() != control.OnboardingStepConnectAI {
+		t.Fatalf("Complete reset fallback went to %q, want %q", st.Step.Get(), control.OnboardingStepConnectAI)
+	}
+}
+
+func TestWaveB2_OnboardingStartupSyncAndRollbackOnPersistError(t *testing.T) {
+	// 1. Stale config.json(completed=true) is reconciled down to false when onboarding.json says incomplete.
+	dir1 := t.TempDir()
+	cfgPath1 := filepath.Join(dir1, "config.json")
+	onbPath1 := filepath.Join(dir1, "onboarding.json")
+	cfgStore1, err := config.NewStore(cfgPath1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onbStore1, err := config.NewOnboardingStore(onbPath1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleCfg := config.DefaultConfig()
+	staleCfg.UI.OnboardingCompleted = true
+	if err := cfgStore1.Save(staleCfg); err != nil {
+		t.Fatal(err)
+	}
+	incomplete := control.OnboardingState{
+		SchemaVersion:      control.OnboardingSchemaVersion,
+		Step:               control.OnboardingStepConnectAI,
+		Completed:          false,
+		CompletedSandboxes: []string{},
+	}
+	if err := onbStore1.Save(incomplete); err != nil {
+		t.Fatal(err)
+	}
+	core1 := NewSessionCore(SessionCoreOptions{ConfigStore: cfgStore1, OnboardingStore: onbStore1, Secrets: newFakeSecretStore()})
+	defer core1.Close()
+	if core1.Config().UI.OnboardingCompleted {
+		t.Fatal("stale config.json OnboardingCompleted=true must reconcile to false when onboarding.json is incomplete")
+	}
+	reloaded1, err := cfgStore1.Load()
+	if err != nil || reloaded1.Config.UI.OnboardingCompleted {
+		t.Fatalf("reconciled config.json should persist false, got %+v err=%v", reloaded1.Config.UI.OnboardingCompleted, err)
+	}
+
+	// 2. Authoritative onboarding.json(completed=true) reconciles config.json(completed=false) up to true.
+	dir2 := t.TempDir()
+	cfgStore2, _ := config.NewStore(filepath.Join(dir2, "config.json"))
+	onbStore2, _ := config.NewOnboardingStore(filepath.Join(dir2, "onboarding.json"))
+	incCfg := config.DefaultConfig()
+	incCfg.UI.OnboardingCompleted = false
+	_ = cfgStore2.Save(incCfg)
+	_ = onbStore2.Save(control.OnboardingState{
+		SchemaVersion:      control.OnboardingSchemaVersion,
+		Step:               control.OnboardingStepComplete,
+		Completed:          true,
+		CompletedSandboxes: []string{},
+	})
+	core2 := NewSessionCore(SessionCoreOptions{ConfigStore: cfgStore2, OnboardingStore: onbStore2, Secrets: newFakeSecretStore()})
+	defer core2.Close()
+	if !core2.Config().UI.OnboardingCompleted {
+		t.Fatal("authoritative onboarding.json completed=true must reconcile config.json to true")
+	}
+
+	// 3. Persist failure rolls back state on every onboarding transition instead of silently advancing.
+	dir3 := t.TempDir()
+	failOnbPath := filepath.Join(dir3, "onboarding_dir_blocker")
+	failStore, err := config.NewOnboardingStore(failOnbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore3, _ := config.NewStore(filepath.Join(dir3, "config.json"))
+	core3 := NewSessionCore(SessionCoreOptions{
+		ConfigStore:     cfgStore3,
+		OnboardingStore: failStore,
+		Secrets:         newFakeSecretStore(),
+		Permissions:     fakePermInspector{snap: control.PermissionSnapshot{ScreenRecording: "granted", Microphone: "granted"}},
+	})
+	defer core3.Close()
+	// Turn onboarding.json target path into a directory so atomic rename fails deterministically.
+	if err := os.MkdirAll(failOnbPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if step := core3.AdvanceOnboardingFromWelcome(); step != control.OnboardingStepWelcome {
+		t.Fatalf("AdvanceOnboardingFromWelcome did not roll back on persist failure: got %q", step)
+	}
+	if core3.LastOnboardingPersistError() == "" {
+		t.Fatal("expected LastOnboardingPersistError to be recorded on write failure")
+	}
+	if step := core3.AdvanceOnboardingFromProvider(true); step != control.OnboardingStepWelcome {
+		t.Fatalf("AdvanceOnboardingFromProvider did not roll back on persist failure: got %q", step)
+	}
+	if ok, _ := core3.CheckAndAdvanceOnboardingPermissions(false, false); ok || core3.OnboardingState().Step != control.OnboardingStepWelcome {
+		t.Fatalf("CheckAndAdvanceOnboardingPermissions did not roll back on persist failure: ok=%v step=%q", ok, core3.OnboardingState().Step)
+	}
+	if step, ok, err := core3.CheckAndAdvanceOnboardingPermissionsForCapability(control.CapabilityVoiceCard); ok || err == nil || step != control.OnboardingStepWelcome {
+		t.Fatalf("CheckAndAdvanceOnboardingPermissionsForCapability did not roll back: step=%q ok=%v err=%v", step, ok, err)
+	}
+	if err := core3.CompleteOnboardingWithError(); err == nil || core3.OnboardingState().Completed || core3.Config().UI.OnboardingCompleted {
+		t.Fatalf("CompleteOnboardingWithError did not roll back: err=%v state=%+v cfg=%v", err, core3.OnboardingState(), core3.Config().UI.OnboardingCompleted)
+	}
+
+	// 4. Legacy AdvanceOnboardingFromProvider guard preserves LiveTry.
+	dir4 := t.TempDir()
+	onbStore4, _ := config.NewOnboardingStore(filepath.Join(dir4, "onboarding.json"))
+	core4 := NewSessionCore(SessionCoreOptions{
+		OnboardingStore: onbStore4,
+		Secrets:         newFakeSecretStore(),
+		Permissions:     fakePermInspector{snap: control.PermissionSnapshot{ScreenRecording: "granted", Microphone: "granted"}},
+	})
+	defer core4.Close()
+	core4.AdvanceOnboardingFromWelcome()
+	core4.AdvanceOnboardingFromProvider(false)
+	if ok, _ := core4.CheckAndAdvanceOnboardingPermissions(false, false); !ok {
+		t.Fatal("expected permissions advance to LiveTry")
+	}
+	if step := core4.AdvanceOnboardingFromProvider(true); step != control.OnboardingStepLiveTry {
+		t.Fatalf("AdvanceOnboardingFromProvider from LiveTry must preserve LiveTry, got %q", step)
+	}
+}
+
+func TestWaveB2_ZeroKeyLoopbackHardeningAndBanner(t *testing.T) {
+	mygoui.TakeTurn(t)
+	client := newZeroKeyLoopbackHTTPClient(zeroKeyLoopbackTimeout)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil || !tr.DisableKeepAlives {
+		t.Fatalf("loopback HTTP transport must disable Proxy and KeepAlives: %+v", client.Transport)
+	}
+	if err := client.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
+		t.Fatalf("loopback HTTP CheckRedirect must return ErrUseLastResponse, got %v", err)
+	}
+	if client.Timeout != 1500*time.Millisecond {
+		t.Fatalf("loopback HTTP Timeout = %v, want 1.5s", client.Timeout)
+	}
+
+	// 1. Ollama mock skips :cloud tag and selects local model.
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"llama4:cloud"},{"name":"remote-x","remote_host":"https://remote.example"},{"name":"qwen3-vl:4b"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ollamaSrv.Close()
+
+	// 2. Redirect server MUST be rejected by CheckRedirect.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, ollamaSrv.URL+"/api/tags", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	// 3. Oversized body (>64KiB) MUST be bounded & fail JSON parsing cleanly.
+	hugeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"` + strings.Repeat("a", 70<<10) + `"}]}`))
+	}))
+	defer hugeSrv.Close()
+
+	saved := config.LocalLLMConfig{
+		OllamaBaseURL:   ollamaSrv.URL + "/v1",
+		LMStudioBaseURL: redirSrv.URL + "/v1",
+		LemonadeBaseURL: hugeSrv.URL + "/v1",
+		OMLXBaseURL:     "http://127.0.0.1:1/v1",
+	}
+	found := discoverZeroKeyLocalEndpoints(context.Background(), saved, client)
+	if len(found) != 1 || found[0].Backend != "ollama" || found[0].Model != "qwen3-vl:4b" {
+		t.Fatalf("unexpected zero-key discovery results: %+v", found)
+	}
+
+	// Tier-2 CLI banner preserves explicit opt-in caveat; never auto-selects Tier 2.
+	tier2Only := pickBestZeroKeyBanner(nil, []OnboardingCLIAgent{{ID: "agy", DisplayName: "Antigravity agy", Tier: 2, Installed: true}}, false)
+	if tier2Only == nil || tier2Only.Kind != "cli_tier2" {
+		t.Fatalf("expected cli_tier2 banner candidate, got %+v", tier2Only)
+	}
+	if pickBestZeroKeyBanner(nil, []OnboardingCLIAgent{{ID: "codex", DisplayName: "Codex", Tier: 1, Installed: true}}, true) != nil {
+		t.Fatal("Store mode must never suggest CLI zero-key banners")
+	}
+
+	// Render ConnectAI banner with 1-click enable & continue.
+	st := NewOnboardingUIState(mygoui.NewSignal(LangEN), control.OnboardingState{Step: control.OnboardingStepConnectAI}, control.PermissionSnapshot{})
+	st.disableAutoDiscovery = true
+	st.ZeroKeyCandidates.Set(found)
+	var appliedBackend, appliedModel string
+	contCalls := 0
+	st.OnApplyLocalBackend = func(backend, _, _, model string) { appliedBackend, appliedModel = backend, model }
+	st.OnContinueProvider = func() { contCalls++ }
+
+	tt := mygoui.NewTester(func() { RenderOnboarding(st) }, 720, 620)
+	defer tt.Close()
+	tt.Frame()
+	if !tt.HasText(waveB2Label(LangEN, "zero_key_banner_title")) {
+		t.Fatalf("missing zero-key banner on ConnectAI, texts=%v", tt.Texts())
+	}
+	if err := tt.Click(waveB2Label(LangEN, "zero_key_enable_btn")); err != nil {
+		t.Fatalf("click Enable & Continue: %v", err)
+	}
+	if appliedBackend != "ollama" || appliedModel != "qwen3-vl:4b" || contCalls != 1 || !st.ProviderReady.Get() {
+		t.Fatalf("unexpected 1-click enable state: backend=%q model=%q cont=%d ready=%v", appliedBackend, appliedModel, contCalls, st.ProviderReady.Get())
+	}
+}
+
+func TestWaveB2_OpenRouterPKCEOnboardingAndSettings(t *testing.T) {
+	mygoui.TakeTurn(t)
+	if isAllowedOpenRouterAuthURL("https://evil.example/auth") || isAllowedOpenRouterAuthURL("http://openrouter.ai/auth") {
+		t.Fatal("isAllowedOpenRouterAuthURL accepted non-openrouter or non-https URL")
+	}
+	if !isAllowedOpenRouterAuthURL("https://openrouter.ai/auth?code_challenge=abc") {
+		t.Fatal("isAllowedOpenRouterAuthURL rejected valid OpenRouter URL")
+	}
+
+	for _, okStatus := range []string{"succeeded", "authorized"} {
+		pollCount := 0
+		cancelCalled := false
+		bridge := &openRouterPKCEBridge{
+			Start: func(context.Context) (pkceStatusView, error) {
+				return pkceStatusView{Status: "waiting", AuthURL: "https://openrouter.ai/auth?state=s1"}, nil
+			},
+			Poll: func(context.Context) (pkceStatusView, error) {
+				pollCount++
+				if pollCount >= 1 {
+					return pkceStatusView{Status: okStatus}, nil
+				}
+				return pkceStatusView{Status: "waiting"}, nil
+			},
+			Cancel: func(context.Context) (pkceStatusView, error) {
+				cancelCalled = true
+				return pkceStatusView{Status: "cancelled"}, nil
+			},
+		}
+
+		// Onboarding OpenRouter subview with PKCE bridge.
+		st := NewOnboardingUIState(mygoui.NewSignal(LangEN), control.OnboardingState{Step: control.OnboardingStepConnectAI}, control.PermissionSnapshot{})
+		st.disableAutoDiscovery = true
+		st.ChooseAISubview.Set("multi_platform")
+		setOnboardingPlatform(st, config.PlatformOpenRouter)
+		st.pkceBridge = func() *openRouterPKCEBridge { return bridge }
+		ctrl := st.ensurePKCEController()
+		ctrl.pollInterval = 15 * time.Millisecond
+		ctrl.pollTimeout = 2 * time.Second
+		succeeded := 0
+		st.OnPKCESucceeded = func() { succeeded++ }
+
+		tt := mygoui.NewTester(func() { RenderOnboarding(st) }, 720, 620)
+		tt.Frame()
+		if err := tt.Click(waveB2Label(LangEN, "pkce_connect_btn")); err != nil {
+			tt.Close()
+			t.Fatalf("status=%s click Connect OpenRouter: %v", okStatus, err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if st.ProviderReady.Get() && succeeded == 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !st.ProviderReady.Get() || succeeded != 1 || cancelCalled {
+			tt.Close()
+			t.Fatalf("status=%s PKCE did not complete cleanly: ready=%v succeeded=%d cancelled=%v", okStatus, st.ProviderReady.Get(), succeeded, cancelCalled)
+		}
+		tt.Close()
+	}
+
+	// Standalone fallback (no launcher bridge) guides to openrouter.ai/settings/keys.
+	stManual := NewOnboardingUIState(mygoui.NewSignal(LangEN), control.OnboardingState{Step: control.OnboardingStepConnectAI}, control.PermissionSnapshot{})
+	stManual.disableAutoDiscovery = true
+	stManual.ChooseAISubview.Set("multi_platform")
+	setOnboardingPlatform(stManual, config.PlatformOpenRouter)
+	stManual.pkceBridge = func() *openRouterPKCEBridge { return nil }
+	var openedURL string
+	stManual.OnOpenURL = func(raw string) { openedURL = raw }
+	ttManual := mygoui.NewTester(func() { RenderOnboarding(stManual) }, 720, 620)
+	defer ttManual.Close()
+	ttManual.Frame()
+	if err := ttManual.Click(waveB2Label(LangEN, "pkce_manual_guide")); err != nil {
+		t.Fatalf("click manual OpenRouter link: %v", err)
+	}
+	if openedURL != openRouterKeysPageURL {
+		t.Fatalf("openedURL = %q, want %q", openedURL, openRouterKeysPageURL)
+	}
+
+	// Settings Key Vault displays the OpenRouter PKCE strip cleanly.
+	cfg := config.DefaultConfig()
+	cfg.Provider.Active = config.ProviderCustom
+	cfg.Provider.CustomBaseURL = "https://openrouter.ai/api/v1"
+	setSt := NewSettingsState(mygoui.NewSignal(LangEN), cfg, false, nil)
+	setSt.ActiveTab.Set(TabModels)
+	setSt.AdvancedAIExpanded.Set(true)
+	setSt.ModelsSub.Set(ModelsSubKeys)
+	refreshed := false
+	setSt.OnRefreshKeychain = func() { refreshed = true }
+	setCtrl := settingsOpenRouterPKCE(setSt)
+	setCtrl.pollInterval = 15 * time.Millisecond
+	setCtrl.bridgeFn = func() *openRouterPKCEBridge {
+		return &openRouterPKCEBridge{
+			Start: func(context.Context) (pkceStatusView, error) { return pkceStatusView{Status: "authorized"}, nil },
+		}
+	}
+	ttSet := mygoui.NewTester(func() { RenderSettings(setSt) }, 960, 720)
+	defer ttSet.Close()
+	ttSet.Frame()
+	if !ttSet.HasText(waveB2Label(LangEN, "pkce_connect_btn")) {
+		t.Fatalf("Settings Key Vault missing OpenRouter PKCE button")
+	}
+	if err := ttSet.Click(waveB2Label(LangEN, "pkce_connect_btn")); err != nil {
+		t.Fatalf("click Settings Connect OpenRouter: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ttSet.Frame()
+		if refreshed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !refreshed {
+		t.Fatal("expected Settings OnRefreshKeychain after OpenRouter PKCE success")
+	}
+}
+
+func TestWaveB2_CapabilityScopedPermissionsAndVoiceCard(t *testing.T) {
+	mygoui.TakeTurn(t)
+	st := NewOnboardingUIState(
+		mygoui.NewSignal(LangEN),
+		control.OnboardingState{Step: control.OnboardingStepPermissions},
+		control.PermissionSnapshot{ScreenRecording: "denied", Microphone: "granted"},
+	)
+	st.disableAutoDiscovery = true
+	st.ShowExecPermRows = true
+	tt := mygoui.NewTester(func() { RenderOnboarding(st) }, 720, 620)
+	defer tt.Close()
+	tt.Frame()
+
+	// Selecting Voice Card hides Screen Recording & Accessibility rows and advances straight to LiveTry.
+	if err := tt.Click(waveB2Label(LangEN, "cap_voice_title")); err != nil {
+		t.Fatalf("click Voice Card scope pill: %v", err)
+	}
+	tt.Frame()
+	if _, found := tt.Find(copyFor(LangEN).OnbOpenScreenBtn); found {
+		t.Fatalf("Voice Card scope must hide Screen Recording row button, texts=%v", tt.Texts())
+	}
+	if _, found := tt.Find("Open Settings " + v076For(LangEN).AccessAccessibilityLabel); found {
+		t.Fatalf("Voice Card scope must hide Accessibility row, texts=%v", tt.Texts())
+	}
+	if tt.HasText(copyFor(LangEN).OnbPermHeading) {
+		t.Fatalf("Voice Card scope must not show Screen Recording heading, texts=%v", tt.Texts())
+	}
+	if err := tt.Click(copyFor(LangEN).OnbNextBtn); err != nil {
+		t.Fatalf("click Next on Voice Card with mic granted: %v", err)
+	}
+	tt.Frame()
+	if st.Step.Get() != control.OnboardingStepLiveTry {
+		t.Fatalf("Voice Card with mic granted should advance to LiveTry, got %q", st.Step.Get())
+	}
+
+	// Denied mic blocks Voice Card advance cleanly with actionable message.
+	st.Step.Set(control.OnboardingStepPermissions)
+	st.MicPermStatus.Set("denied")
+	tt.Frame()
+	if err := tt.Click(copyFor(LangEN).OnbNextBtn); err != nil {
+		t.Fatalf("click Next on Voice Card with mic denied: %v", err)
+	}
+	tt.Frame()
+	if st.Step.Get() != control.OnboardingStepPermissions || st.StatusMessage.Get() != waveB2Label(LangEN, "cap_mic_required") {
+		t.Fatalf("expected denied mic to block Voice Card: step=%q msg=%q", st.Step.Get(), st.StatusMessage.Get())
+	}
+}
+
+func TestWaveB2_QuickSettingsMicSelectorAndStrictProbePauseRestore(t *testing.T) {
+	mygoui.TakeTurn(t)
+	qs := NewQuickSettingsState(LangEN)
+	devs := []MicDeviceChoice{
+		{ID: "usb-mic-1", Name: "Studio USB Mic"},
+		{ID: "loopback:0", Name: "Forbidden Loopback"},
+	}
+	qs.MicDevices.Set(&devs)
+	qs.MicDeviceID.Set("")
+	qs.goPage(QSVoice)
+	tt := mygoui.NewTester(func() { RenderQuickSettings(qs) }, QuickSettingsDrawerWidth, float32(QuickSettingsDesiredHeight(QSVoice)))
+	defer tt.Close()
+	tt.Frame()
+	if !tt.HasText(v0715Label(LangEN, "mic_device_label")) {
+		t.Fatalf("QuickSettings Voice page missing mic device selector, texts=%v", tt.Texts())
+	}
+	codes, _ := buildMicDeviceOptions(LangEN, "", &devs)
+	for _, c := range codes {
+		if config.IsForbiddenAudioDeviceID(c) {
+			t.Fatalf("forbidden loopback ID %q leaked into mic selector options", c)
+		}
+	}
+
+	// Strict mic probe MUST NEVER fall back to "" when explicit targetID fails.
+	var seenIDs []string
+	paused := 0
+	restored := 0
+	diag, err := runStrictMicProbeWithPause(
+		context.Background(),
+		"usb-mic-1",
+		time.Second,
+		LangEN,
+		nil,
+		func() bool { paused++; return true },
+		func(_ context.Context, devID string, _ time.Duration, _ func(float64)) (mygoadapter.MicLocalProbeResult, error) {
+			seenIDs = append(seenIDs, devID)
+			return mygoadapter.MicLocalProbeResult{}, mygoadapter.ErrDisallowedAudioDevice
+		},
+		func() { restored++ },
+	)
+	if err == nil || len(seenIDs) != 1 || seenIDs[0] != "usb-mic-1" || paused != 1 || restored != 1 || diag.Code != "device_unavailable" {
+		t.Fatalf("strict probe fallback/pause mismatch: seen=%v paused=%d restored=%d diag=%+v err=%v", seenIDs, paused, restored, diag, err)
+	}
+
+	// Diagnosis strings cover zero-RMS, zero-frames, and Bluetooth HFP/A2DP switching.
+	if d := classifyMicProbeOutcome(LangEN, "bt-headset", mygoadapter.MicLocalProbeResult{}, errors.New("WASAPI Bluetooth HFP/A2DP profile switch")); d.Code != "bluetooth_profile_switch" {
+		t.Fatalf("expected bluetooth_profile_switch, got %+v", d)
+	}
+	if d := classifyMicProbeOutcome(LangEN, "usb-mic-1", mygoadapter.MicLocalProbeResult{FrameCount: 0}, nil); d.Code != "zero_frames" {
+		t.Fatalf("expected zero_frames, got %+v", d)
+	}
+	if d := classifyMicProbeOutcome(LangEN, "usb-mic-1", mygoadapter.MicLocalProbeResult{FrameCount: 20, PeakRMS: 0, Silent: true}, nil); d.Code != "silent_or_muted" {
+		t.Fatalf("expected silent_or_muted, got %+v", d)
+	}
+	if d := classifyMicProbeOutcome(LangEN, "loopback:0", mygoadapter.MicLocalProbeResult{}, mygoadapter.ErrDisallowedAudioDevice); d.Code != "forbidden_device" {
+		t.Fatalf("expected forbidden_device, got %+v", d)
+	}
+}
+
+func TestWaveB2_SessionCoreSetMicDeviceIDValidation(t *testing.T) {
+	store, err := config.NewStore(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := NewSessionCore(SessionCoreOptions{ConfigStore: store, Secrets: newFakeSecretStore()})
+	defer core.Close()
+
+	if err := core.SetMicDeviceID("loopback:0"); err == nil {
+		t.Fatal("SetMicDeviceID must reject forbidden loopback device IDs")
+	}
+	if err := core.SetMicDeviceID("usb-mic-42"); err != nil {
+		t.Fatalf("SetMicDeviceID(usb-mic-42): %v", err)
+	}
+	if got := core.Config().Audio.MicDeviceID; got != "usb-mic-42" {
+		t.Fatalf("persisted MicDeviceID = %q, want usb-mic-42", got)
 	}
 }

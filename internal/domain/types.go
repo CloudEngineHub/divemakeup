@@ -342,20 +342,24 @@ func (a Action) Validate() error {
 
 // ActionProposal wraps an Action with strict epoch, observation, and policy versioning.
 type ActionProposal struct {
-	SessionID          string
-	Epoch              uint64
-	TurnID             string
-	ActionID           string
-	PrincipalID        string
-	PrincipalRole      PrincipalRole
-	ObservationID      string
-	DisplayRevision    uint64
-	TargetRevision     uint64
-	PolicyRevision     uint64
-	ObservedTargetGrid string `json:"observed_target_grid,omitempty"`
-	ObservedAtUnixNano int64  `json:"observed_at_unix_nano,omitempty"`
-	Action             Action
-	Deadline           time.Time
+	SessionID           string
+	Epoch               uint64
+	TurnID              string
+	ActionID            string
+	PrincipalID         string
+	PrincipalRole       PrincipalRole
+	ObservationID       string
+	DisplayRevision     uint64
+	TargetRevision      uint64
+	PolicyRevision      uint64
+	ObservedTargetGrid  string `json:"observed_target_grid,omitempty"`
+	ObservedAtUnixNano  int64  `json:"observed_at_unix_nano,omitempty"`
+	DictationSafeInsert bool   `json:"dictation_safe_insert,omitempty"`
+	TargetRole          string `json:"target_role,omitempty"`
+	TargetName          string `json:"target_name,omitempty"`
+	NeighborFingerprint string `json:"neighbor_fingerprint,omitempty"`
+	Action              Action
+	Deadline            time.Time
 }
 
 // Normalized machine-readable error codes shared across SafetyBroker, authenticated IPC, and MCP.
@@ -366,8 +370,10 @@ const (
 	ErrCodeWriteLeaseBusy           = "WRITE_LEASE_BUSY"
 	ErrCodeApprovalDenied           = "APPROVAL_DENIED"
 	ErrCodeApprovalExpired          = "APPROVAL_EXPIRED"
+	ErrCodeApprovalTimeout          = "APPROVAL_TIMEOUT"
 	ErrCodeApprovalChannelUnavail   = "APPROVAL_CHANNEL_UNAVAILABLE"
 	ErrCodeSensitiveSurfaceRedacted = "SENSITIVE_SURFACE_REDACTED"
+	ErrCodeDictationFallbackCard    = "DICTATION_FALLBACK_CARD"
 	ErrCodeLedgerDegraded           = "LEDGER_DEGRADED"
 	ErrCodeReadOnlyMode             = "READ_ONLY_MODE"
 )

@@ -26,8 +26,11 @@ import (
 // onto every tutor.AudioFrame (Pi P1-1), and aborts fail-closed if maxMicBufferedFrames is exceeded (Pi P2-9).
 type mygoMicAdapter struct {
 	mu                        sync.Mutex
+	probeMu                   sync.Mutex
 	sysToggleMu               sync.Mutex
 	capturer                  *mygoadapter.MicCapturer
+	pausedForProbe            bool
+	probeLocalFn              func(context.Context, string, time.Duration, func(float64)) (mygoadapter.MicLocalProbeResult, error)
 	desiredDeviceID           string
 	activeDeviceID            string
 	desiredIncludeSystemAudio bool
@@ -42,6 +45,7 @@ type mygoMicAdapter struct {
 	onRMSNotify               func(epoch uint64)
 	onRawRMS                  func(epoch uint64, rms float64)
 	curSessionID              string
+	curEpoch                  uint64
 	captureGen                uint64
 	buf                       []tutor.AudioFrame
 	streamSink                chan tutor.AudioFrame
@@ -430,6 +434,7 @@ func (a *mygoMicAdapter) Start(sessionID string, epoch uint64) error {
 		return err
 	}
 	a.curSessionID = sessionID
+	a.curEpoch = epoch
 	a.captureGen++
 	a.buf = nil
 	if a.streamSink != nil {
@@ -481,6 +486,7 @@ func (a *mygoMicAdapter) StartHandsFreeStream(sessionID string, epoch uint64) (<
 	}
 	ch := make(chan tutor.AudioFrame, 64)
 	a.curSessionID = sessionID
+	a.curEpoch = epoch
 	a.captureGen++
 	a.buf = nil
 	a.streamSink = ch
@@ -499,6 +505,7 @@ func (a *mygoMicAdapter) StartHandsFreeStream(sessionID string, epoch uint64) (<
 			close(a.streamSink)
 			a.streamSink = nil
 			a.curSessionID = ""
+			a.curEpoch = 0
 		}
 		a.ensureRMSMeterLocked().Reset(0)
 		a.ensureSeaBandsLocked().Reset(0)
@@ -529,6 +536,16 @@ func (a *mygoMicAdapter) StopAndCommit() ([]tutor.AudioFrame, error) {
 	a.mu.Unlock()
 	if capHandle == nil {
 		a.mu.Lock()
+		if a.pausedForProbe {
+			a.curSessionID = ""
+			a.captureGen++
+			a.buf = nil
+			if a.streamSink != nil {
+				close(a.streamSink)
+				a.streamSink = nil
+			}
+			a.capExceeded = false
+		}
 		a.ensureRMSMeterLocked().Reset(0)
 		a.ensureSeaBandsLocked().Reset(0)
 		notifyFn := a.onRMSNotify
@@ -679,6 +696,272 @@ func (a *mygoMicAdapter) Close() error {
 		}
 	}
 	return err
+}
+
+// MicProbeDiagnosis holds a structured classification code, UI tone, raw metrics, and plain-language
+// message for a strict local microphone self-test (no silent fallback to default mic).
+type MicProbeDiagnosis struct {
+	Code    string
+	Tone    string // "ok" | "warn" | "err"
+	Message string
+	Result  mygoadapter.MicLocalProbeResult
+}
+
+func isBluetoothProfileSwitchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"bluetooth", "hfp", "a2dp", "hands-free", "headset",
+		"wasapi", "device invalidated", "profile", "sample rate",
+		"format", "busy", "in use", "device unavailable",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMicPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"permission", "not authorized", "denied", "access"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyMicProbeOutcome translates probe metrics or OS audio errors into actionable plain-language copy.
+func classifyMicProbeOutcome(lang Language, targetID string, res mygoadapter.MicLocalProbeResult, err error) MicProbeDiagnosis {
+	targetID = strings.TrimSpace(targetID)
+	if err != nil {
+		switch {
+		case targetID != "" && config.IsForbiddenAudioDeviceID(targetID):
+			return MicProbeDiagnosis{
+				Code:    "forbidden_device",
+				Tone:    "err",
+				Message: waveB2Label(lang, "mic_diag_forbidden"),
+				Result:  res,
+			}
+		case errors.Is(err, mygoadapter.ErrDisallowedAudioDevice):
+			msg := waveB2Label(lang, "mic_diag_unavailable")
+			if targetID == "" {
+				msg = v0715Label(lang, "mic_test_failed")
+			}
+			return MicProbeDiagnosis{
+				Code:    "device_unavailable",
+				Tone:    "err",
+				Message: msg,
+				Result:  res,
+			}
+		case isBluetoothProfileSwitchError(err):
+			return MicProbeDiagnosis{
+				Code:    "bluetooth_profile_switch",
+				Tone:    "warn",
+				Message: waveB2Label(lang, "mic_diag_bt_switch"),
+				Result:  res,
+			}
+		case isMicPermissionError(err):
+			return MicProbeDiagnosis{
+				Code:    "permission_denied",
+				Tone:    "err",
+				Message: waveB2Label(lang, "mic_diag_perm_denied"),
+				Result:  res,
+			}
+		default:
+			msg := v0715Label(lang, "mic_test_failed")
+			if targetID != "" {
+				msg = waveB2Label(lang, "mic_diag_unavailable")
+			}
+			return MicProbeDiagnosis{
+				Code:    "open_failed",
+				Tone:    "err",
+				Message: msg,
+				Result:  res,
+			}
+		}
+	}
+	switch {
+	case res.FrameCount == 0:
+		return MicProbeDiagnosis{
+			Code:    "zero_frames",
+			Tone:    "warn",
+			Message: waveB2Label(lang, "mic_diag_zero_frames"),
+			Result:  res,
+		}
+	case res.Silent || res.PeakRMS <= 0:
+		return MicProbeDiagnosis{
+			Code:    "silent_or_muted",
+			Tone:    "warn",
+			Message: waveB2Label(lang, "mic_diag_silent_muted"),
+			Result:  res,
+		}
+	case res.LowVolume:
+		return MicProbeDiagnosis{
+			Code:    "low_volume",
+			Tone:    "warn",
+			Message: v0715Label(lang, "mic_test_low_volume"),
+			Result:  res,
+		}
+	default:
+		return MicProbeDiagnosis{
+			Code:    "ok",
+			Tone:    "ok",
+			Message: v0715Label(lang, "mic_test_ok"),
+			Result:  res,
+		}
+	}
+}
+
+func runStrictMicProbeWithPause(
+	ctx context.Context,
+	targetID string,
+	duration time.Duration,
+	lang Language,
+	onLevel func(rms float64),
+	pauseFn func() (wasActive bool),
+	probeFn func(ctx context.Context, strictDeviceID string, duration time.Duration, onLevel func(rms float64)) (mygoadapter.MicLocalProbeResult, error),
+	restoreFn func(),
+) (MicProbeDiagnosis, error) {
+	trimmed := strings.TrimSpace(targetID)
+	if trimmed != "" && config.IsForbiddenAudioDeviceID(trimmed) {
+		return classifyMicProbeOutcome(lang, trimmed, mygoadapter.MicLocalProbeResult{}, mygoadapter.ErrDisallowedAudioDevice), mygoadapter.ErrDisallowedAudioDevice
+	}
+	wasActive := false
+	if pauseFn != nil {
+		wasActive = pauseFn()
+	}
+	if wasActive && restoreFn != nil {
+		defer restoreFn()
+	}
+	if probeFn == nil {
+		probeFn = func(pCtx context.Context, devID string, dur time.Duration, lvl func(float64)) (mygoadapter.MicLocalProbeResult, error) {
+			return mygoadapter.ProbeMicrophoneLocal(pCtx, devID, dur, nil, lvl)
+		}
+	}
+	// Strictly probe ONLY trimmed (no silent fallback to "" default mic when trimmed != "").
+	res, err := probeFn(ctx, trimmed, duration, onLevel)
+	return classifyMicProbeOutcome(lang, trimmed, res, err), err
+}
+
+// ProbeDeviceStrict probes strictly targetID with zero silent fallback to the OS default microphone
+// when targetID != "". If a live capture session is active, it pauses the underlying hardware
+// capturer before probing and restores it afterward only if the session is still active.
+func (a *mygoMicAdapter) ProbeDeviceStrict(
+	ctx context.Context,
+	targetID string,
+	duration time.Duration,
+	lang Language,
+	onLevel func(rms float64),
+) (MicProbeDiagnosis, error) {
+	if a == nil {
+		return runStrictMicProbeWithPause(ctx, targetID, duration, lang, onLevel, nil, nil, nil)
+	}
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+
+	var (
+		savedSession string
+		savedGen     uint64
+		savedEpoch   uint64
+		probeFn      func(context.Context, string, time.Duration, func(float64)) (mygoadapter.MicLocalProbeResult, error)
+	)
+	a.mu.Lock()
+	probeFn = a.probeLocalFn
+	a.mu.Unlock()
+
+	pauseFn := func() bool {
+		a.mu.Lock()
+		if a.closed || a.curSessionID == "" || a.capturer == nil {
+			a.mu.Unlock()
+			return false
+		}
+		savedSession = a.curSessionID
+		savedGen = a.captureGen
+		oldCap := a.capturer
+		oldStop := a.capStopCh
+		oldDone := a.capDoneCh
+		a.capturer = nil
+		a.activeDeviceID = ""
+		a.activeIncludeSystemAudio = false
+		a.openedWithFallback = false
+		a.capStopCh = nil
+		a.capFlushCh = nil
+		a.capDoneCh = nil
+		a.pausedForProbe = true
+		a.mu.Unlock()
+
+		savedEpoch = oldCap.Stats().ActiveEpoch
+		if savedEpoch == 0 {
+			a.mu.Lock()
+			savedEpoch = a.curEpoch
+			a.mu.Unlock()
+		}
+		if oldStop != nil {
+			close(oldStop)
+		}
+		_ = oldCap.Close()
+		if oldDone != nil {
+			<-oldDone
+		}
+		return true
+	}
+
+	restoreFn := func() {
+		a.mu.Lock()
+		a.pausedForProbe = false
+		stillActive := !a.closed && a.curSessionID == savedSession && a.captureGen == savedGen && a.capturer == nil
+		if !stillActive {
+			a.mu.Unlock()
+			return
+		}
+		targetEpoch := savedEpoch
+		if targetEpoch == 0 {
+			targetEpoch = a.curEpoch
+		}
+		if err := a.ensureOpenedLocked(); err != nil {
+			onErr := a.onError
+			a.ensureRMSMeterLocked().Reset(0)
+			a.ensureSeaBandsLocked().Reset(0)
+			notifyFn := a.onRMSNotify
+			a.mu.Unlock()
+			if notifyFn != nil {
+				notifyFn(0)
+			}
+			if onErr != nil {
+				onErr(err)
+			}
+			return
+		}
+		capHandle := a.capturer
+		a.mu.Unlock()
+		if capHandle != nil && targetEpoch != 0 {
+			if err := capHandle.Start(targetEpoch); err != nil {
+				a.mu.Lock()
+				onErr := a.onError
+				a.ensureRMSMeterLocked().Reset(0)
+				a.ensureSeaBandsLocked().Reset(0)
+				notifyFn := a.onRMSNotify
+				a.mu.Unlock()
+				if notifyFn != nil {
+					notifyFn(0)
+				}
+				if onErr != nil {
+					onErr(err)
+				}
+			}
+		}
+		a.notifyAudioStateChange()
+	}
+
+	diag, err := runStrictMicProbeWithPause(ctx, targetID, duration, lang, onLevel, pauseFn, probeFn, restoreFn)
+	return diag, err
 }
 
 func (a *DesktopApp) cancelVADPrestart(abortSpec bool) {

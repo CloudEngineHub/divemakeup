@@ -152,8 +152,12 @@ func TestW1DataClearCardInlineConfirmCountsRetryAndOffline(t *testing.T) {
 	if !st.DataClear.ErrorByKey[dataClearScopeSharedMemory].Get() {
 		t.Fatal("expected error flag when ClearDataScope fails")
 	}
-	if !strings.Contains(st.DataClear.StatusByKey[dataClearScopeSharedMemory].Get(), "db locked") {
-		t.Fatalf("expected error detail in status, got %q", st.DataClear.StatusByKey[dataClearScopeSharedMemory].Get())
+	gotStatus := st.DataClear.StatusByKey[dataClearScopeSharedMemory].Get()
+	if strings.Contains(gotStatus, "db locked") {
+		t.Fatalf("status must NOT leak raw error detail, got %q", gotStatus)
+	}
+	if !strings.Contains(gotStatus, v0120Text(LangZH, "data_clear_generic_reason")) {
+		t.Fatalf("expected safe localized error copy in status, got %q", gotStatus)
 	}
 	// Retry succeeds.
 	st.DataClear.HandleRowClick(dataClearScopeSharedMemory, LangZH, post, st.OnClearDataScope, st.OnPruneCompletedCheckpoints)
