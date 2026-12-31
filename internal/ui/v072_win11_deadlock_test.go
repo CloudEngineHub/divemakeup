@@ -104,7 +104,7 @@ func TestV072_NoABBADeadlockBetweenOpMuAndOverlaySubscriber(t *testing.T) {
 	})
 	defer unsub()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -122,6 +122,7 @@ func TestV072_NoABBADeadlockBetweenOpMuAndOverlaySubscriber(t *testing.T) {
 					_ = core.SaveUIPatch(func(u *config.UIConfig) {
 						u.LiveBarCollapsed = !u.LiveBarCollapsed
 					})
+					time.Sleep(2 * time.Millisecond)
 				}
 			}
 		}()

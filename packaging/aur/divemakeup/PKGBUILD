@@ -1,7 +1,7 @@
 # Maintainer: WebCasa <opensource@webcasa.dev>
 
 pkgname=divemakeup
-pkgver=0.11.2
+pkgver=0.12.0
 pkgrel=1
 pkgdesc='Real-time visual desktop AI companion and computer-use agent harness'
 arch=('x86_64' 'aarch64')
@@ -24,7 +24,7 @@ options=('!strip' '!debug')
 
 source=("divemakeup-${pkgver}.tar.gz::https://github.com/web-casa/divemakeup/archive/refs/tags/v${pkgver}.tar.gz")
 # Checksum is stamped automatically by scripts/render_aur.sh during tagged GitHub Releases.
-sha256sums=('4615b689e55fed619035fb2035c769562afab92a85518fbc23e0ad4cd00ce4a9')
+sha256sums=('c34a94914b60c9bf3e0c4af3ac7af8d329d4e013e4c7111679194aedfd379791')
 
 build() {
   cd "${srcdir}/divemakeup-${pkgver}"

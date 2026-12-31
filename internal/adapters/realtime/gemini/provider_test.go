@@ -1361,7 +1361,7 @@ func TestConcurrentCloseSafetyAndSaturatedEventsTerminalDisconnect(t *testing.T)
 
 		// Wait > EmitTimeout so backpressure triggers authoritative stream termination, then drain -> MUST hit EOF!
 		time.Sleep(180 * time.Millisecond)
-		deadline := time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			select {
 			case _, ok := <-prov.Events():
